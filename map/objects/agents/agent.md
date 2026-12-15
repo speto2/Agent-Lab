@@ -24,8 +24,8 @@ Persisting only `AgentConfig` keeps SQLite clean across restarts while allowing 
 - `EffortLevel`: `Low | Medium | High | XHigh | Max` (`src/model/agent.rs:118-154`).
 - `AvatarShape`: `Circle | Hexagon | Diamond | RoundedSquare` (`src/model/agent.rs:157-180`).
 - `AgentConfig` (`src/model/agent.rs:183-228`): `id`, `lab_id`, `name`, `role`, `provider`, `model: Option<String>`, `permission_mode`, `effort: Option<EffortLevel>`, `system_prompt`, `extra_dirs`, `avatar_color`, `avatar_shape`, `session_id: Option<String>` (CLI resume handle), `created_at`.
-- `AgentStatus` (`src/model/agent.rs:231-278`): `Idle`, `Thinking`, `RunningTool { tool_name, summary, target_station }`, `NeedsApproval { reason, pending_prompt }`, `Error(String)`. `target_station()` drives where the avatar walks.
-- `AgentSimState` (`src/model/agent.rs:281-303`): Lab-local `local_pos`, `target_pos`, `bob_phase`, `roam_timer`, `pulse_phase`, `active_station`, `activity_label`.
+- `AgentStatus` (`src/model/agent.rs:231-281`): `Idle`, `Thinking`, `RunningTool { tool_name, summary, target_station }`, `NeedsApproval { reason, pending_prompt }`, `Error(String)`. `target_station()` drives where the avatar walks.
+- `AgentSimState` (`src/model/agent.rs:284-306`): Lab-local `local_pos`, `target_pos`, `bob_phase`, `roam_timer`, `pulse_phase`, `active_station`, `activity_label`.
 
 ## Connected to
 

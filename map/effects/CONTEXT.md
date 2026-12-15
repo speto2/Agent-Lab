@@ -18,10 +18,10 @@ Before editing `src/`, find the change class below, open only the listed cards, 
 
 ## Cross-cutting invariants to watch
 
-- **Append-only schema migrations:** `Store::init_schema()` (`src/db/store.rs:51-160`) creates the baseline tables, then `run_migrations` applies pending entries of `MIGRATIONS` (`src/db/store.rs:840-871`), tracked by `PRAGMA user_version`. Change an existing table only by appending a migration (use `add_column_if_missing`, `src/db/store.rs:874`); never edit or reorder a shipped entry.
-- **Partial discovery overwrite guard:** `spawn_usage_refresh()` emits `RuntimeEvent::DiscoveryUpdated` with empty `agy_models` and `mcps` (`src/runtime/manager.rs:372-391`); `AgentLabApp::drain_runtime_events` (`src/app.rs:295-300`) must keep guarding non-empty lists from being wiped.
-- **Cascading deletes are manual:** tables declare no `FOREIGN KEY ... ON DELETE CASCADE`. `Store::delete_lab()` (`src/db/store.rs:268-290`) and `Store::delete_agent()` (`src/db/store.rs:469-478`) delete child rows (`messages`, `usage_stats`, `lab_links`, `agents`) in one transaction; a new per-agent table must be added to both. In memory, `AgentLabApp::forget_agent` (`src/app.rs:416`) cancels the agent's turn and drops its state.
-- **Single-owner UI mutation:** Background tasks never mutate `AgentLabApp` directly; every state change crosses `RuntimeEvent` -> `drain_runtime_events` (`src/app.rs:146-326`).
+- **Append-only schema migrations:** `Store::init_schema()` (`src/db/store.rs:51-154`) creates the baseline tables, then `run_migrations` applies pending entries of `MIGRATIONS` (`src/db/store.rs:841-870`), tracked by `PRAGMA user_version`. Change an existing table only by appending a migration (use `add_column_if_missing`, `src/db/store.rs:875`); never edit or reorder a shipped entry.
+- **Partial discovery overwrite guard:** `spawn_usage_refresh()` emits `RuntimeEvent::DiscoveryUpdated` with empty `agy_models` and `mcps` (`src/runtime/manager.rs:372-390`); `AgentLabApp::drain_runtime_events` (`src/app.rs:307-312`) must keep guarding non-empty lists from being wiped.
+- **Cascading deletes are manual:** tables declare no `FOREIGN KEY ... ON DELETE CASCADE`. `Store::delete_lab()` (`src/db/store.rs:269-289`) and `Store::delete_agent()` (`src/db/store.rs:470-479`) delete child rows (`messages`, `usage_stats`, `lab_links`, `agents`) in one transaction; a new per-agent table must be added to both. In memory, `AgentLabApp::forget_agent` (`src/app.rs:416`) cancels the agent's turn and drops its state.
+- **Single-owner UI mutation:** Background tasks never mutate `AgentLabApp` directly; every state change crosses `RuntimeEvent` -> `drain_runtime_events` (`src/app.rs:150-372`).
 
 ## Backwards walk (outside consumers & runtime boundaries)
 

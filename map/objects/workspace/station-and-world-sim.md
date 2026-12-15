@@ -21,13 +21,13 @@ Separating pure 2D simulation (`src/sim/world.rs`) from `egui` painting (`src/ui
 
 - `StationKind` (`src/model/lab.rs:126-153`): `IdleLounge`, `ThinkingDesk`, `Folder(PathBuf)`, `Mcp(String)`, `ToolCode`, `ToolTerminal`, `ToolWeb`, `ToolGit`.
 - `StationLayout` (`src/sim/world.rs:11-28`): Lab-local `local_min`, `local_size`, `label`, `sublabel`, optional `McpStatus` dot.
-- `compute_lab_stations()` (`src/sim/world.rs:287-425`) lays out 4 zones per Lab: left column Folders (up to 6: root + `extra_dirs` + `linked_dirs`), right column deduplicated MCPs (up to 6, preferring `Connected`), bottom bay 4 core tool workbenches, center `ThinkingDesk` + `IdleLounge`.
-- `WorldSim` (`src/sim/world.rs:51-204`): holds `agents: HashMap<Uuid, AgentSimState>`, `packets: Vec<HandoffPacket>`, `elapsed: f32`. `step()` clamps `dt` to `0.001..=0.1`, steers idle avatars randomly (`42.0` u/s) and busy avatars toward `find_station_anchor()` + `approach_point()` (`230.0` u/s), and prunes deleted agents.
+- `compute_lab_stations()` (`src/sim/world.rs:288-426`) lays out 4 zones per Lab: left column Folders (up to 6: root + `extra_dirs` + `linked_dirs`), right column deduplicated MCPs (up to 6, preferring `Connected`), bottom bay 4 core tool workbenches, center `ThinkingDesk` + `IdleLounge`.
+- `WorldSim` (`src/sim/world.rs:51-205`): holds `agents: HashMap<Uuid, AgentSimState>`, `packets: Vec<HandoffPacket>`, `elapsed: f32`. `step()` clamps `dt` to `0.001..=0.1`, steers idle avatars randomly (`42.0` u/s) and busy avatars toward `find_station_anchor()` + `approach_point()` (`230.0` u/s), and prunes deleted agents.
 
 ## Connected to
 
 - **owns:** `AgentSimState` map, active `HandoffPacket` list
-- **owned-by:** `AgentLabApp.sim` (`src/app.rs:53`)
+- **owned-by:** `AgentLabApp.sim` (`src/app.rs:54`)
 - **joins:** [agent.md](../agents/agent.md) (`AgentStatus::target_station()`), [stream-protocol.md](../runtime/stream-protocol.md) (`classify_tool_station()`), [world-canvas.md](../ui/world-canvas.md) (renders stations & avatars)
 - **looks-like-but-is-not:** `StationLayout` is recomputed from current Lab/MCP state rather than persisted in SQLite.
 

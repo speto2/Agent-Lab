@@ -19,10 +19,10 @@ Three distinct telemetry models: per-agent accumulated token stats (`AgentUsageS
 
 ## Shape
 
-- `TurnUsage` & `AgentUsageStats` (`src/model/stats.rs:8-69`): per-agent `input_tokens`, `output_tokens`, `thinking_tokens`, `cache_read_tokens`, `total_turns`, `total_tool_calls`, `total_duration_secs`, `last_active`; `record_turn()` saturating-adds every turn.
-- `AgyQuotaSnapshot` -> `QuotaGroup` -> `QuotaBucket` (`src/model/stats.rs:72-106`): `remaining_fraction` guarded by `is_finite().clamp(0.0, 1.0)` to avoid NaN UI geometry.
-- `ModelOption` (`src/model/stats.rs:109-113`): discovered/selectable `(id, label, provider)`.
-- `ClaudeUsageSnapshot` (`src/model/stats.rs:116-182`): `prompts_today`, `sessions_today`, `prompts_7d`, `sessions_7d`, `recent_days: Vec<ClaudeDailyActivity>`, and `rate_limits: Vec<ClaudeRateLimitWindow>` (`active_rate_limits(now)` filters expired windows).
+- `TurnUsage` & `AgentUsageStats` (`src/model/stats.rs:8-71`): per-agent `input_tokens`, `output_tokens`, `thinking_tokens`, `cache_read_tokens`, `total_turns`, `total_tool_calls`, `total_duration_secs`, `last_active`; `record_turn()` saturating-adds every turn.
+- `AgyQuotaSnapshot` -> `QuotaGroup` -> `QuotaBucket` (`src/model/stats.rs:74-108`): `remaining_fraction` guarded by `is_finite().clamp(0.0, 1.0)` to avoid NaN UI geometry.
+- `ModelOption` (`src/model/stats.rs:111-115`): discovered/selectable `(id, label, provider)`.
+- `ClaudeUsageSnapshot` (`src/model/stats.rs:118-184`): `prompts_today`, `sessions_today`, `prompts_7d`, `sessions_7d`, `recent_days: Vec<ClaudeDailyActivity>`, and `rate_limits: Vec<ClaudeRateLimitWindow>` (`active_rate_limits(now)` filters expired windows).
 
 ## Connected to
 

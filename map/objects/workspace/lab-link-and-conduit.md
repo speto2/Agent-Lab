@@ -20,8 +20,8 @@ Only explicit user-created links belong in SQLite, while shared-folder overlaps 
 ## Shape
 
 - `LinkKind`: `Manual | SharedFolder | WorkflowHandoff` (`src/model/lab.rs:51-65`).
-- `LabLink` (persisted): `id`, `from_lab_id`, `to_lab_id`, `kind`, `label`, `share_workspace_dir: bool` (`src/model/lab.rs:68-95`). When `share_workspace_dir` is true, agents in `from_lab_id` receive `to_lab_id`'s `root_path` via `--add-dir` (`src/sim/world.rs:268-284`, `src/runtime/scheduler.rs:90-106`).
-- `EffectiveConduit` (derived): merges explicit `LabLink`s (`is_auto: false`, `id: Some`), auto-detected consecutive cross-Lab workflow steps (`is_auto: true`), and auto-detected Labs sharing any folder path (`src/sim/world.rs:31-39`, `428-521`).
+- `LabLink` (persisted): `id`, `from_lab_id`, `to_lab_id`, `kind`, `label`, `share_workspace_dir: bool` (`src/model/lab.rs:68-95`). When `share_workspace_dir` is true, agents in `from_lab_id` receive `to_lab_id`'s `root_path` via `--add-dir` (`src/sim/world.rs:269-285`, `src/runtime/scheduler.rs:90-106`).
+- `EffectiveConduit` (derived): merges explicit `LabLink`s (`is_auto: false`, `id: Some`), auto-detected consecutive cross-Lab workflow steps (`is_auto: true`), and auto-detected Labs sharing any folder path (`src/sim/world.rs:31-39`, `429-522`).
 - `HandoffPacket` (ephemeral animation): `from_lab`, `to_lab`, `from_agent`, `to_agent`, `label`, `progress: 0.0..1.0` advancing at `dt * 0.65` (`src/sim/world.rs:42-49`, `68-102`).
 
 ## Connected to

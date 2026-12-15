@@ -21,7 +21,7 @@ Agent Lab intentionally avoids API keys and SDK wrappers, driving the user's ins
 
 - **`agy` adapter (`src/runtime/agy.rs`):**
   - `build_agy_args` (`src/runtime/agy.rs:20-70`) builds the argument list; `run_agy_turn` (`src/runtime/agy.rs:72-304`) spawns it. Flags: `agy -p --output-format stream-json`, `--conversation <sid>`, `--model`, `--effort`, permission flags (`--mode plan|accept-edits|auto`, `--sandbox --mode auto`, or `--dangerously-skip-permissions`), `--add-dir`, and prepends `[System Persona & Instructions]` into the first turn prompt when `session_id.is_none()`.
-  - Discovery (`src/runtime/agy.rs:306-357`): `agy usage --json`, `agy models`, `agy mcp list` plus plugin directories scanned from `~/.gemini/antigravity-cli/mcp/`.
+  - Discovery (`src/runtime/agy.rs:306-354`): `agy usage --json`, `agy models`, `agy mcp list` plus plugin directories scanned from `~/.gemini/antigravity-cli/mcp/`.
 - **`claude` adapter (`src/runtime/claude.rs`):**
   - `build_claude_args` (`src/runtime/claude.rs:21-87`) builds the argument list; `run_claude_turn` (`src/runtime/claude.rs:89-313`) spawns it. Flags: `claude -p --output-format stream-json --verbose --include-partial-messages`, `--resume <sid>`, `--model`, `--effort`, `--append-system-prompt`, permission flags (`--permission-mode plan|acceptEdits|auto`, Sandbox = `--settings CLAUDE_SANDBOX_SETTINGS --permission-mode auto` to match agy's `--sandbox --mode auto`, or `--dangerously-skip-permissions`), `--add-dir`. Not `--restricted`: that flag removes Bash/WebFetch instead of sandboxing them.
   - Discovery (`src/runtime/claude.rs:315-360`): `claude mcp list`, plus local stats preferring `~/.claude/history.jsonl` enriched with tool-call counts from `~/.claude/stats-cache.json`.

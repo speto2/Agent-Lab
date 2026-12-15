@@ -19,12 +19,12 @@ Both `agy` and `claude` emit variations of NDJSON `stream-json` and plain-text/J
 
 ## Shape
 
-- `TurnRequest` (`src/runtime/protocol.rs:14-55`): `agent`, `lab`, `linked_dirs`, `prompt`, `permission_override`, `timeout_secs`, `is_workflow`. `extra_dirs_dedup()` combines `lab.extra_dirs + linked_dirs + agent.extra_dirs`, filtering out `lab.root_path` and non-existent paths.
-- `TurnOutcome` (`src/runtime/protocol.rs:58-64`): `final_text`, `session_id`, `usage`, `duration_secs`, `permission_blocked`.
-- `RuntimeEvent` (`src/runtime/protocol.rs:67-129`): 13 variants carrying streaming text, tool lifecycle, session binding, permission blocks, turn completion/failure, discovery updates, Claude rate-limit windows, workflow runs, and handoff packets.
-- `classify_tool_station()` (`src/runtime/protocol.rs:159-257`): priority order is (1) MCP tools (`call_mcp_tool`, `mcp__*`, `mcp_*`, `server:tool`), (2) Git commands, (3) Terminal/shell, (4) Web/browser/HTTP, (5) File tools -> longest matching folder via `find_matching_folder()` (relative paths map to root folder), fallback `ToolCode`.
-- `parse_stream_json_line()` (`src/runtime/protocol.rs:367-575`): handles Claude (`stream_event`, `assistant`, `user` tool_result, `rate_limit_event`, `result`) and `agy` (`tool_call`, `text_delta`, untyped final envelope with `conversation_id`/`response`/`usage`).
-- Discovery parsers (`src/runtime/protocol.rs:795-1142`): `parse_agy_usage_json` (tolerates banner lines), `parse_agy_models_output`, `parse_agy_mcp_list`, `parse_claude_mcp_list`, `parse_claude_stats_json_as_of`, `parse_claude_history_jsonl_as_of`.
+- `TurnRequest` (`src/runtime/protocol.rs:14-56`): `agent`, `lab`, `linked_dirs`, `prompt`, `permission_override`, `timeout_secs`, `is_workflow`. `extra_dirs_dedup()` combines `lab.extra_dirs + linked_dirs + agent.extra_dirs`, filtering out `lab.root_path` and non-existent paths.
+- `TurnOutcome` (`src/runtime/protocol.rs:59-65`): `final_text`, `session_id`, `usage`, `duration_secs`, `permission_blocked`.
+- `RuntimeEvent` (`src/runtime/protocol.rs:68-130`): 13 variants carrying streaming text, tool lifecycle, session binding, permission blocks, turn completion/failure, discovery updates, Claude rate-limit windows, workflow runs, and handoff packets.
+- `classify_tool_station()` (`src/runtime/protocol.rs:160-261`): priority order is (1) MCP tools (`call_mcp_tool`, `mcp__*`, `mcp_*`, `server:tool`), (2) Git commands, (3) Terminal/shell, (4) Web/browser/HTTP, (5) File tools -> longest matching folder via `find_matching_folder()` (relative paths map to root folder), fallback `ToolCode`.
+- `parse_stream_json_line()` (`src/runtime/protocol.rs:368-573`): handles Claude (`stream_event`, `assistant`, `user` tool_result, `rate_limit_event`, `result`) and `agy` (`tool_call`, `text_delta`, untyped final envelope with `conversation_id`/`response`/`usage`).
+- Discovery parsers (`src/runtime/protocol.rs:796-1143`): `parse_agy_usage_json` (tolerates banner lines), `parse_agy_models_output`, `parse_agy_mcp_list`, `parse_claude_mcp_list`, `parse_claude_stats_json_as_of`, `parse_claude_history_jsonl_as_of`.
 
 ## Connected to
 

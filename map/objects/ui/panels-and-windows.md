@@ -22,10 +22,10 @@ Every UI module stays stateless with respect to persistence and async I/O: widge
 - `src/ui/theme.rs`: `ThemeConfig` (presets: `Observatory Void` default, `Phosphor CRT`, `Classic Blueprint`; persisted via `app_settings` key `theme_config_json`), `ThemePalette` (`theme::palette()`), `apply_theme(ctx, &config)`, calibrated `LAB_ACCENT_PALETTE` (6), `AVATAR_COLOR_PALETTE` (8), semantic color mappers, and `pill()` badge helper.
 - `src/ui/theme_dialog.rs`: `show_theme_dialog` modal (`ThemeDialogAction::Update` / `Close`) with presets, sRGB pickers for canvas/pane/grid, Grid Intensity & Text Brightness sliders, Grid Reticles toggle, and Reset to Default.
 - `src/ui/top_bar.rs`: `TopBarAction` (`NewLab`, `ConnectLabs`, `ToggleWorkflows`, `FitView`, `RefreshDiscovery`, `ToggleSidebar`, `ToggleThemeSettings`, `SetSchedulerEnabled`), Night Shift toggle, active/attention pills, Claude usage/rate-limit pill, and `format_agy_quota_pill()` (orders `5h` before `weekly`).
-- `src/ui/sidebar.rs:9-225`: `SidebarAction` (`FocusLab`, `OpenAgent`, `OpenAddAgent`, `RunWorkflow`, `OpenWorkflowPanel`); lists Labs with agents, saved workflows, and 5 most recent runs.
-- `src/ui/agent_window.rs:14-936`: floating `egui::Window` per open agent (`520x560`, min `400x380`) with 4 tabs: `Chat` (streaming transcript + tool chips + approval bar + prompt box), `Status & Activity` (live `ActivityEntry` feed), `Usage & Stats` (per-agent tokens + `agy` quota bars + Claude stats/rate limits), and `Config` (edits `AgentConfig` draft, provider, model, permission, effort, extra dirs, reset/delete).
-- `src/ui/lab_dialog.rs:13-775`: 3 modal windows — `show_lab_dialog` (with built-in `FolderPickerState` directory browser and MCP pinning), `show_add_agent_dialog`, and `show_connect_labs_dialog` (lists both explicit and auto-derived conduits).
-- `src/ui/workflow_panel.rs:11-608`: `WorkflowPanelTab::Editor` (builder with trigger editor, `preview_cron_runs`, step list) and `WorkflowPanelTab::History` (expandable `WorkflowRun` & `StepRun` inspector).
+- `src/ui/sidebar.rs:9-234`: `SidebarAction` (`FocusLab`, `OpenAgent`, `OpenAddAgent`, `RunWorkflow`, `OpenWorkflowPanel`); lists Labs with agents, saved workflows, and 5 most recent runs.
+- `src/ui/agent_window.rs:14-951`: floating `egui::Window` per open agent (`520x560`, min `400x380`) with 4 tabs: `Chat` (streaming transcript + tool chips + approval bar + prompt box), `Status & Activity` (live `ActivityEntry` feed), `Usage & Stats` (per-agent tokens + `agy` quota bars + Claude stats/rate limits), and `Config` (edits `AgentConfig` draft, provider, model, permission, effort, extra dirs, reset/delete).
+- `src/ui/lab_dialog.rs:13-785`: 3 modal windows — `show_lab_dialog` (with built-in `FolderPickerState` directory browser and MCP pinning), `show_add_agent_dialog`, and `show_connect_labs_dialog` (lists both explicit and auto-derived conduits).
+- `src/ui/workflow_panel.rs:11-609`: `WorkflowPanelTab::Editor` (builder with trigger editor, `preview_cron_runs`, step list) and `WorkflowPanelTab::History` (expandable `WorkflowRun` & `StepRun` inspector).
 
 ## Connected to
 
@@ -43,7 +43,7 @@ Every UI module stays stateless with respect to persistence and async I/O: widge
 
 | Surface | Role |
 |---|---|
-| `AgentLabApp::update` (`src/app.rs:477-843`) | invokes every view and handles emitted actions |
+| `AgentLabApp::update` (`src/app.rs:474-894`) | invokes every view and handles emitted actions |
 | `tests/ui_rendering.rs` | headless egui smoke test for top bar & agent usage tab |
 
 ## See

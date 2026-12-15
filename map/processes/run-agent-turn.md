@@ -22,13 +22,13 @@ Cancelling any prior run for the same `agent_id` inside `TurnRunner::run_turn` p
 
 ## Steps
 
-1. UI submits `AgentWindowAction::SendPrompt`; `AgentLabApp::send_prompt_to_agent` persists the user `ChatMessage`, resolves `linked_dirs` via `resolve_linked_dirs`, and sends `RuntimeCommand::SendPrompt(TurnRequest)` (`src/app.rs:402-433`).
+1. UI submits `AgentWindowAction::SendPrompt`; `AgentLabApp::send_prompt_to_agent` persists the user `ChatMessage`, resolves `linked_dirs` via `resolve_linked_dirs`, and sends `RuntimeCommand::SendPrompt(TurnRequest)` (`src/app.rs:428-459`).
 2. `spawn_runtime` dispatches `TurnRunner::run_turn` on a Tokio task (`src/runtime/manager.rs:290-295`).
 3. `TurnRunner::run_turn` cancels any active turn for `agent_id`, registers a new `oneshot` cancel token, emits `AgentStatus::Thinking`, and spawns an event forwarder that persists `SessionBound` immediately and calls `request_repaint()` (`src/runtime/manager.rs:84-123`).
 4. Dispatches by `Provider` to `run_agy_turn` (`src/runtime/agy.rs:72-304`) or `run_claude_turn` (`src/runtime/claude.rs:89-313`), spawning the CLI inside `lab.root_path` with arguments from `build_agy_args` / `build_claude_args` (`--add-dir` from `TurnRequest::extra_dirs_dedup()`).
-5. Each stdout line passes through `parse_stream_json_line` (`src/runtime/protocol.rs:367-575`); `ToolUse` items call `classify_tool_station` (`src/runtime/protocol.rs:159-257`) and emit `StatusChanged(RunningTool)` + `ToolStarted`, moving the avatar via `WorldSim::step` (`src/sim/world.rs:86-203`).
-6. On exit (or timeout/cancel), `TurnRunner` persists `session_id` and `AgentUsageStats`, emits `TurnCompleted` (or `TurnFailed`), schedules `spawn_usage_refresh`, and sets status to `NeedsApproval` or `Idle` (`src/runtime/manager.rs:149-202`).
-7. `AgentLabApp::drain_runtime_events` finalizes and persists the streaming assistant `ChatMessage`, updates in-memory `usage_stats`, and appends to `activities` (`src/app.rs:138-285`).
+5. Each stdout line passes through `parse_stream_json_line` (`src/runtime/protocol.rs:368-573`); `ToolUse` items call `classify_tool_station` (`src/runtime/protocol.rs:160-261`) and emit `StatusChanged(RunningTool)` + `ToolStarted`, moving the avatar via `WorldSim::step` (`src/sim/world.rs:86-204`).
+6. On exit (or timeout/cancel), `TurnRunner` persists `session_id` and `AgentUsageStats`, emits `TurnCompleted` (or `TurnFailed`), schedules `spawn_usage_refresh`, and sets status to `NeedsApproval` or `Idle` (`src/runtime/manager.rs:149-205`).
+7. `AgentLabApp::drain_runtime_events` finalizes and persists the streaming assistant `ChatMessage`, updates in-memory `usage_stats`, and appends to `activities` (`src/app.rs:150-297`).
 
 ## If you change this
 
