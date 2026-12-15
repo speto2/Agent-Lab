@@ -8,8 +8,9 @@ use uuid::Uuid;
 use crate::db::Store;
 use crate::model::{
     ActivityEntry, AgentConfig, AgentStatus, AgentUsageStats, AgyQuotaSnapshot, ChatMessage,
-    ClaudeRateLimitWindow, ClaudeUsageSnapshot, DiscoveredMcp, Lab, LabLink, MessageRole,
-    ModelOption, PermissionMode, ToolCallRecord, ToolCallStatus, Workflow, WorkflowRun,
+    ClaudeRateLimitWindow, ClaudeUsageSnapshot, DiscoveredMcp, Lab, LabGitStatus, LabLink,
+    MessageRole, ModelOption, PermissionMode, ToolCallRecord, ToolCallStatus, Workflow,
+    WorkflowRun,
 };
 use crate::runtime::agy::build_agy_interactive_args;
 use crate::runtime::claude::build_claude_interactive_args;
@@ -18,7 +19,9 @@ use crate::runtime::terminal::{GridSize, TerminalSession};
 use crate::runtime::{RuntimeCommand, RuntimeEvent, RuntimeHandle, TurnRequest};
 use crate::sim::WorldSim;
 use crate::ui::agent_window::{show_agent_window, AgentWindowAction, AgentWindowState};
-use crate::ui::canvas::{show_world_canvas, CanvasAction, CanvasCamera, CanvasInteraction};
+use crate::ui::canvas::{
+    show_world_canvas, CanvasAction, CanvasCamera, CanvasInteraction, CanvasTelemetry,
+};
 use crate::ui::lab_dialog::{
     show_add_agent_dialog, show_connect_labs_dialog, show_lab_dialog, AddAgentAction,
     AddAgentDialogState, ConnectLabsAction, ConnectLabsDialogState, LabDialogAction,
@@ -54,7 +57,8 @@ pub fn runtime_event_agent(ev: &RuntimeEvent) -> Option<Uuid> {
         RuntimeEvent::DiscoveryUpdated { .. }
         | RuntimeEvent::ClaudeRateLimitUpdated(_)
         | RuntimeEvent::WorkflowRunUpdated(_)
-        | RuntimeEvent::HandoffPacketFired { .. } => None,
+        | RuntimeEvent::HandoffPacketFired { .. }
+        | RuntimeEvent::LabGitStatusesUpdated(_) => None,
     }
 }
 
@@ -138,6 +142,7 @@ pub struct AgentLabApp {
     mcps: Vec<DiscoveredMcp>,
     claude_stats: Option<ClaudeUsageSnapshot>,
     claude_rate_limits: Vec<ClaudeRateLimitWindow>,
+    git_statuses: HashMap<Uuid, LabGitStatus>,
 
     // Simulation & canvas state
     sim: WorldSim,
@@ -224,6 +229,7 @@ impl AgentLabApp {
             mcps: Vec::new(),
             claude_stats: None,
             claude_rate_limits,
+            git_statuses: HashMap::new(),
             sim: WorldSim::default(),
             camera: CanvasCamera::default(),
             canvas_interaction: CanvasInteraction::default(),
@@ -265,6 +271,7 @@ impl AgentLabApp {
                     }
                 }
                 RuntimeEvent::StatusChanged { agent_id, status } => {
+                    self.sim.record_status_changed(agent_id, &status);
                     self.push_activity(
                         agent_id,
                         "STATUS",
@@ -284,6 +291,21 @@ impl AgentLabApp {
                     summary,
                     station,
                 } => {
+                    if let Some(lab_id) = self
+                        .agents
+                        .iter()
+                        .find(|a| a.id == agent_id)
+                        .map(|a| a.lab_id)
+                    {
+                        self.sim.record_tool_started(
+                            lab_id,
+                            agent_id,
+                            &call_id,
+                            &tool_name,
+                            &summary,
+                            &station,
+                        );
+                    }
                     let detail = format!("{} -> {}", summary, station.short_label());
                     let msg = self.ensure_streaming_assistant_message(agent_id);
                     // The runtime may re-report a call id with richer input; update
@@ -325,6 +347,7 @@ impl AgentLabApp {
                     ok,
                     summary,
                 } => {
+                    self.sim.record_tool_finished(agent_id, &call_id);
                     if let Some(msgs) = self.messages.get_mut(&agent_id) {
                         if let Some(last) = msgs.iter_mut().rev().find(|m| m.streaming) {
                             if let Some(tc) =
@@ -351,6 +374,7 @@ impl AgentLabApp {
                     reason,
                     pending_prompt,
                 } => {
+                    self.sim.record_status_changed(agent_id, &AgentStatus::Idle);
                     if let Some(msgs) = self.messages.get_mut(&agent_id) {
                         if let Some(last) = msgs.iter_mut().rev().find(|m| m.streaming) {
                             if let Some(tc) = last.tool_calls.last_mut() {
@@ -374,6 +398,7 @@ impl AgentLabApp {
                     duration_secs,
                     is_workflow: _,
                 } => {
+                    self.sim.record_status_changed(agent_id, &AgentStatus::Idle);
                     let msg = self.ensure_streaming_assistant_message(agent_id);
                     if msg.content.trim().is_empty() {
                         msg.content = final_text;
@@ -407,6 +432,7 @@ impl AgentLabApp {
                     );
                 }
                 RuntimeEvent::TurnFailed { agent_id, error } => {
+                    self.sim.record_status_changed(agent_id, &AgentStatus::Idle);
                     // Close any open streaming message first
                     if let Some(msgs) = self.messages.get_mut(&agent_id) {
                         if let Some(last) = msgs.iter_mut().rev().find(|m| m.streaming) {
@@ -491,6 +517,9 @@ impl AgentLabApp {
                     let _ = self.store.upsert_message(&msg);
                     self.messages.entry(agent_id).or_default().push(msg);
                 }
+                RuntimeEvent::LabGitStatusesUpdated(map) => {
+                    self.git_statuses = map;
+                }
             }
         }
     }
@@ -554,6 +583,8 @@ impl AgentLabApp {
         self.activities.remove(&agent_id);
         self.usage_stats.remove(&agent_id);
         self.sim.agents.remove(&agent_id);
+        self.sim.agent_chips.remove(&agent_id);
+        self.sim.turn_started_at.remove(&agent_id);
     }
 
     fn send_prompt_to_agent(
@@ -901,6 +932,10 @@ impl eframe::App for AgentLabApp {
                     &self.mcps,
                     &self.sim,
                     &self.open_agent_windows,
+                    CanvasTelemetry {
+                        usage_stats: Some(&self.usage_stats),
+                        git_statuses: Some(&self.git_statuses),
+                    },
                 );
 
                 if !self.initial_fit_done {
@@ -924,6 +959,12 @@ impl eframe::App for AgentLabApp {
                         CanvasAction::LabMovedOrResized(lab_id) => {
                             if let Some(lab) = self.labs.iter().find(|l| l.id == lab_id) {
                                 log_db("save lab", self.store.upsert_lab(lab));
+                            }
+                        }
+                        CanvasAction::ToggleLabCollapsed(lab_id) => {
+                            if let Some(lab) = self.labs.iter_mut().find(|l| l.id == lab_id) {
+                                lab.collapsed = !lab.collapsed;
+                                log_db("save lab collapsed", self.store.upsert_lab(lab));
                             }
                         }
                         CanvasAction::OpenConnectLabs => {
@@ -1064,6 +1105,7 @@ impl eframe::App for AgentLabApp {
                     if let Some(existing) = self.labs.iter().find(|l| l.id == lab.id) {
                         lab.canvas_pos = existing.canvas_pos;
                         lab.canvas_size = existing.canvas_size;
+                        lab.collapsed = existing.collapsed;
                     }
                     log_db("save lab", self.store.upsert_lab(&lab));
                     if let Some(existing) = self.labs.iter_mut().find(|l| l.id == lab.id) {
@@ -1071,12 +1113,14 @@ impl eframe::App for AgentLabApp {
                     } else {
                         self.labs.push(lab);
                     }
+                    self.runtime.send(RuntimeCommand::RefreshGitStatuses);
                 }
                 Some(LabDialogAction::DeleteLab(lab_id)) => {
                     if let Err(e) = self.store.delete_lab(lab_id) {
                         tracing::error!(%lab_id, "Failed to delete lab: {e}");
                     }
                     self.labs.retain(|l| l.id != lab_id);
+                    self.git_statuses.remove(&lab_id);
                     self.links
                         .retain(|lk| lk.from_lab_id != lab_id && lk.to_lab_id != lab_id);
                     let removed_agents: Vec<Uuid> = self

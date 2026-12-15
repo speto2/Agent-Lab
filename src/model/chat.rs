@@ -75,3 +75,20 @@ pub struct ActivityEntry {
     pub detail: String,
     pub station: Option<StationKind>,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActivityChipKind {
+    Tool,
+    Skill,
+    Mcp,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ActivityChip {
+    pub call_id: String,
+    pub label: String,
+    pub kind: ActivityChipKind,
+    pub active: bool,
+    /// `WorldSim::elapsed` timestamp of last start/finish for smooth fade-out.
+    pub last_touched: f32,
+}

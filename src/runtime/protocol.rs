@@ -1,14 +1,14 @@
 use chrono::{DateTime, Duration, Local, NaiveDate, TimeZone, Utc};
 use serde_json::Value;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt};
 use uuid::Uuid;
 
 use crate::model::{
     AgentConfig, AgentStatus, AgyQuotaSnapshot, ClaudeDailyActivity, ClaudeRateLimitWindow,
-    ClaudeUsageSnapshot, DiscoveredMcp, Lab, McpStatus, ModelOption, PermissionMode, Provider,
-    QuotaBucket, QuotaGroup, StationKind, TurnUsage, WorkflowRun,
+    ClaudeUsageSnapshot, DiscoveredMcp, Lab, LabGitStatus, McpStatus, ModelOption, PermissionMode,
+    Provider, QuotaBucket, QuotaGroup, StationKind, TurnUsage, WorkflowRun,
 };
 
 #[derive(Debug, Clone)]
@@ -128,6 +128,7 @@ pub enum RuntimeEvent {
         prompt: String,
         workflow_name: String,
     },
+    LabGitStatusesUpdated(HashMap<Uuid, LabGitStatus>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -157,12 +158,106 @@ pub enum ParsedStreamItem {
     },
 }
 
+/// Extracts a skill name when a tool call invokes a Claude Code `Skill` tool
+/// or reads a skill definition (`.../skills/<name>/SKILL.md`) in Antigravity.
+pub fn extract_skill_name(tool_name: &str, args: Option<&Value>) -> Option<String> {
+    let args = args?;
+    if tool_name.eq_ignore_ascii_case("skill") {
+        for key in ["skill", "name"] {
+            if let Some(raw) = args.get(key).and_then(|v| v.as_str()) {
+                let cleaned = raw.trim().trim_start_matches('/').trim();
+                if !cleaned.is_empty() {
+                    return Some(cleaned.to_string());
+                }
+            }
+        }
+        return None;
+    }
+
+    let lower = tool_name.to_lowercase();
+    let is_read_tool = matches!(
+        lower.as_str(),
+        "read_file" | "read" | "view_file" | "read_slices"
+    ) || lower.contains("read");
+    if is_read_tool {
+        let mut paths = Vec::new();
+        collect_path_strings(args, &mut paths);
+        for p in paths {
+            let segments: Vec<&str> = p
+                .split(['/', '\\'])
+                .filter(|seg| !seg.is_empty())
+                .collect();
+            if segments.len() >= 2
+                && segments
+                    .last()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("SKILL.md"))
+            {
+                let parent = segments[segments.len() - 2].trim();
+                if !parent.is_empty() {
+                    return Some(parent.to_string());
+                }
+            }
+        }
+    }
+
+    None
+}
+
+/// Parses `git status --porcelain=v1 --branch` stdout into a `LabGitStatus`.
+pub fn parse_git_status_porcelain(stdout: &str) -> LabGitStatus {
+    let mut lines = stdout.lines();
+    let mut branch = String::new();
+    let mut dirty_count = 0usize;
+
+    if let Some(first) = lines.next() {
+        if let Some(rest) = first.strip_prefix("## ") {
+            let trimmed = rest.trim();
+            let raw_branch = if let Some(b) = trimmed.strip_prefix("No commits yet on ") {
+                b
+            } else if let Some(b) = trimmed.strip_prefix("Initial commit on ") {
+                b
+            } else {
+                trimmed
+            };
+            let base = raw_branch
+                .split("...")
+                .next()
+                .unwrap_or(raw_branch)
+                .trim();
+            branch = if base == "HEAD (no branch)" || base.starts_with("HEAD (") {
+                "detached".to_string()
+            } else {
+                base.to_string()
+            };
+        } else if !first.trim().is_empty() {
+            dirty_count += 1;
+        }
+    }
+
+    for line in lines {
+        if !line.trim().is_empty() {
+            dirty_count += 1;
+        }
+    }
+
+    LabGitStatus {
+        branch,
+        dirty_count,
+        is_git_repo: true,
+    }
+}
+
 /// Maps a tool invocation to the visual station inside a Lab.
 pub fn classify_tool_station(
     tool_name: &str,
     args: Option<&Value>,
     lab_folders: &[PathBuf],
 ) -> StationKind {
+    // 0. Skill invocations (Claude `Skill` tool or Antigravity `SKILL.md` reads)
+    if let Some(skill) = extract_skill_name(tool_name, args) {
+        return StationKind::Skill(skill);
+    }
+
     let lower = tool_name.to_lowercase();
 
     // 1. Direct MCP tool calls (Claude: mcp__server__tool, Agy: mcp_server_tool, call_mcp_tool)
@@ -326,6 +421,10 @@ fn collect_path_strings(val: &Value, out: &mut Vec<String>) {
 }
 
 pub fn summarize_tool_call(tool_name: &str, args: Option<&Value>) -> String {
+    if let Some(skill) = extract_skill_name(tool_name, args) {
+        return format!("skill: {}", truncate_str(&skill, 28));
+    }
+
     let clean_name = if let Some(rest) = tool_name.strip_prefix("mcp__") {
         rest.replace("__", ":")
     } else if let Some(rest) = tool_name.strip_prefix("mcp_") {

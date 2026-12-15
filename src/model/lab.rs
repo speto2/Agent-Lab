@@ -18,6 +18,8 @@ pub struct Lab {
     pub pinned_mcps: Vec<String>,
     pub notes: String,
     pub created_at: DateTime<Utc>,
+    #[serde(default)]
+    pub collapsed: bool,
 }
 
 impl Lab {
@@ -33,6 +35,7 @@ impl Lab {
             pinned_mcps: Vec::new(),
             notes: String::new(),
             created_at: Utc::now(),
+            collapsed: false,
         }
     }
 
@@ -122,12 +125,20 @@ pub struct DiscoveredMcp {
     pub endpoint: String,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LabGitStatus {
+    pub branch: String,
+    pub dirty_count: usize,
+    pub is_git_repo: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub enum StationKind {
     IdleLounge,
     ThinkingDesk,
     Folder(PathBuf),
     Mcp(String),
+    Skill(String),
     ToolCode,
     ToolTerminal,
     ToolWeb,
@@ -144,6 +155,7 @@ impl StationKind {
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_else(|| p.display().to_string()),
             StationKind::Mcp(name) => format!("MCP: {}", name),
+            StationKind::Skill(name) => format!("Skill: {}", name),
             StationKind::ToolCode => "Code Bench".to_string(),
             StationKind::ToolTerminal => "Terminal".to_string(),
             StationKind::ToolWeb => "Web/Net".to_string(),

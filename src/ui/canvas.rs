@@ -1,12 +1,17 @@
-use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, Vec2};
+use chrono::Utc;
+use eframe::egui::{
+    self, Align2, Color32, CornerRadius, CursorIcon, FontId, Pos2, Rect, Sense, Stroke, Vec2,
+};
 use std::collections::HashMap;
 use uuid::Uuid;
 
 use crate::model::{
-    AgentConfig, AgentStatus, AvatarShape, DiscoveredMcp, Lab, LabLink, LinkKind, StationKind,
-    Workflow,
+    ActivityChip, ActivityChipKind, AgentConfig, AgentStatus, AgentUsageStats, AvatarShape,
+    DiscoveredMcp, Lab, LabGitStatus, LabLink, LinkKind, StationKind, Workflow,
 };
-use crate::sim::world::collect_linked_dirs_for_lab;
+use crate::sim::world::{
+    collect_linked_dirs_for_lab, compute_lab_auto_fit_size, effective_lab_size,
+};
 use crate::sim::{compute_lab_stations, derive_effective_conduits, StationLayout, WorldSim};
 use crate::ui::theme;
 
@@ -50,10 +55,11 @@ impl CanvasCamera {
         let mut max_x = f32::MIN;
         let mut max_y = f32::MIN;
         for lab in labs {
+            let eff = effective_lab_size(lab);
             min_x = min_x.min(lab.canvas_pos[0]);
             min_y = min_y.min(lab.canvas_pos[1]);
-            max_x = max_x.max(lab.canvas_pos[0] + lab.canvas_size[0]);
-            max_y = max_y.max(lab.canvas_pos[1] + lab.canvas_size[1]);
+            max_x = max_x.max(lab.canvas_pos[0] + eff[0]);
+            max_y = max_y.max(lab.canvas_pos[1] + eff[1]);
         }
         let world_w = (max_x - min_x).max(200.0);
         let world_h = (max_y - min_y).max(200.0);
@@ -72,13 +78,20 @@ impl CanvasCamera {
 
     pub fn focus_lab(&mut self, viewport: Rect, lab: &Lab) {
         self.zoom = 1.05;
-        let cx = lab.canvas_pos[0] + lab.canvas_size[0] * 0.5;
-        let cy = lab.canvas_pos[1] + lab.canvas_size[1] * 0.5;
+        let eff = effective_lab_size(lab);
+        let cx = lab.canvas_pos[0] + eff[0] * 0.5;
+        let cy = lab.canvas_pos[1] + eff[1] * 0.5;
         self.pan = Vec2::new(
             viewport.width() * 0.5 - cx * self.zoom,
             viewport.height() * 0.5 - cy * self.zoom,
         );
     }
+}
+
+#[derive(Default)]
+pub struct CanvasTelemetry<'a> {
+    pub usage_stats: Option<&'a HashMap<Uuid, AgentUsageStats>>,
+    pub git_statuses: Option<&'a HashMap<Uuid, LabGitStatus>>,
 }
 
 #[derive(Debug, Clone)]
@@ -87,13 +100,93 @@ pub enum CanvasAction {
     OpenAddAgent(Uuid),
     OpenEditLab(Uuid),
     LabMovedOrResized(Uuid),
+    ToggleLabCollapsed(Uuid),
     OpenConnectLabs,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResizeEdge {
+    N,
+    S,
+    E,
+    W,
+    Ne,
+    Nw,
+    Se,
+    Sw,
+}
+
+pub fn hit_test_resize_edge(lab_rect: Rect, pointer: Pos2, collapsed: bool) -> Option<ResizeEdge> {
+    const OUT: f32 = 4.0;
+    const EDGE: f32 = 8.0;
+    const CORNER: f32 = 12.0;
+
+    if !lab_rect.expand(OUT).contains(pointer) {
+        return None;
+    }
+
+    let dx_l = pointer.x - lab_rect.min.x;
+    let dx_r = lab_rect.max.x - pointer.x;
+    let dy_t = pointer.y - lab_rect.min.y;
+    let dy_b = lab_rect.max.y - pointer.y;
+
+    if collapsed {
+        if dx_l <= EDGE {
+            return Some(ResizeEdge::W);
+        }
+        if dx_r <= EDGE {
+            return Some(ResizeEdge::E);
+        }
+        return None;
+    }
+
+    if dx_l <= CORNER && dy_t <= CORNER {
+        return Some(ResizeEdge::Nw);
+    }
+    if dx_r <= CORNER && dy_t <= CORNER {
+        return Some(ResizeEdge::Ne);
+    }
+    if dx_l <= CORNER && dy_b <= CORNER {
+        return Some(ResizeEdge::Sw);
+    }
+    if dx_r <= CORNER && dy_b <= CORNER {
+        return Some(ResizeEdge::Se);
+    }
+
+    if dy_t <= EDGE {
+        return Some(ResizeEdge::N);
+    }
+    if dy_b <= EDGE {
+        return Some(ResizeEdge::S);
+    }
+    if dx_l <= EDGE {
+        return Some(ResizeEdge::W);
+    }
+    if dx_r <= EDGE {
+        return Some(ResizeEdge::E);
+    }
+    None
+}
+
+fn resize_cursor_icon(edge: ResizeEdge) -> CursorIcon {
+    match edge {
+        ResizeEdge::E | ResizeEdge::W => CursorIcon::ResizeHorizontal,
+        ResizeEdge::N | ResizeEdge::S => CursorIcon::ResizeVertical,
+        ResizeEdge::Nw | ResizeEdge::Se => CursorIcon::ResizeNwSe,
+        ResizeEdge::Ne | ResizeEdge::Sw => CursorIcon::ResizeNeSw,
+    }
+}
+
+fn snap_grid(v: f32) -> f32 {
+    (v / 32.0).round() * 32.0
 }
 
 #[derive(Default)]
 pub struct CanvasInteraction {
     dragging_lab: Option<Uuid>,
-    resizing_lab: Option<Uuid>,
+    resizing_lab: Option<(Uuid, ResizeEdge)>,
+    drag_raw_pos: Option<[f32; 2]>,
+    resize_raw_rect: Option<([f32; 2], [f32; 2])>,
     pub last_viewport: Option<Rect>,
 }
 
@@ -110,6 +203,7 @@ pub fn show_world_canvas(
     mcps: &[DiscoveredMcp],
     sim: &WorldSim,
     open_agent_windows: &[Uuid],
+    telemetry: CanvasTelemetry<'_>,
 ) -> Vec<CanvasAction> {
     let mut actions = Vec::new();
     let pal = theme::palette();
@@ -141,13 +235,18 @@ pub fn show_world_canvas(
     let labs_snapshot: HashMap<Uuid, Lab> = labs.iter().map(|l| (l.id, l.clone())).collect();
     let labs_ref_map: HashMap<Uuid, &Lab> = labs_snapshot.iter().map(|(k, v)| (*k, v)).collect();
     let mut stations_by_lab: HashMap<Uuid, Vec<StationLayout>> = HashMap::new();
+    let mut linked_dirs_by_lab: HashMap<Uuid, Vec<std::path::PathBuf>> = HashMap::new();
+    let mut skills_by_lab: HashMap<Uuid, Vec<String>> = HashMap::new();
     for lab in labs.iter() {
         let lab_agents: Vec<&AgentConfig> = agents.iter().filter(|a| a.lab_id == lab.id).collect();
         let linked_dirs = collect_linked_dirs_for_lab(lab.id, &labs_ref_map, links);
+        let active_skills = sim.active_skills_for_lab(lab.id, agents);
         stations_by_lab.insert(
             lab.id,
-            compute_lab_stations(lab, &lab_agents, &linked_dirs, mcps),
+            compute_lab_stations(lab, &lab_agents, &linked_dirs, mcps, &active_skills),
         );
+        linked_dirs_by_lab.insert(lab.id, linked_dirs);
+        skills_by_lab.insert(lab.id, active_skills);
     }
 
     // 2. Draw Cross-Lab Conduits (under labs' headers, clearly visible between rooms)
@@ -188,24 +287,74 @@ pub fn show_world_canvas(
     if primary_pressed {
         interaction.dragging_lab = None;
         interaction.resizing_lab = None;
+        interaction.drag_raw_pos = None;
+        interaction.resize_raw_rect = None;
     }
 
     let mut consumed_click = false;
     let mut hover_tooltip: Option<String> = None;
+    let mut hovered_resize_cursor: Option<CursorIcon> = None;
+
+    // Determine topmost lab under pointer in reverse paint order so overlapping labs
+    // never let a covered lab steal clicks, drags, tooltips, or resize handles.
+    let top_lab_under_pointer: Option<Uuid> = pointer_pos.and_then(|p| {
+        labs.iter().rev().find_map(|lab| {
+            let eff = effective_lab_size(lab);
+            let lmin =
+                camera.world_to_screen(rect, Pos2::new(lab.canvas_pos[0], lab.canvas_pos[1]));
+            let lmax = camera.world_to_screen(
+                rect,
+                Pos2::new(lab.canvas_pos[0] + eff[0], lab.canvas_pos[1] + eff[1]),
+            );
+            Rect::from_min_max(lmin, lmax)
+                .expand(4.0)
+                .contains(p)
+                .then_some(lab.id)
+        })
+    });
 
     for lab in labs.iter_mut() {
+        let lab_pointer = if top_lab_under_pointer == Some(lab.id) {
+            pointer_pos
+        } else {
+            None
+        };
+        let eff_size = effective_lab_size(lab);
         let lab_min = camera.world_to_screen(rect, Pos2::new(lab.canvas_pos[0], lab.canvas_pos[1]));
         let lab_max = camera.world_to_screen(
             rect,
-            Pos2::new(
-                lab.canvas_pos[0] + lab.canvas_size[0],
-                lab.canvas_pos[1] + lab.canvas_size[1],
-            ),
+            Pos2::new(lab.canvas_pos[0] + eff_size[0], lab.canvas_pos[1] + eff_size[1]),
         );
         let lab_rect = Rect::from_min_max(lab_min, lab_max);
         let header_h = 34.0 * camera.zoom;
         let header_rect = Rect::from_min_max(lab_min, Pos2::new(lab_max.x, lab_min.y + header_h));
         let accent = theme::rgb(lab.accent_color);
+
+        let lab_agents: Vec<&AgentConfig> = agents.iter().filter(|a| a.lab_id == lab.id).collect();
+        let mut busy_count = 0usize;
+        let mut any_running_tool = false;
+        let mut longest_turn_secs: f32 = 0.0;
+        let mut approval_agents: Vec<Uuid> = Vec::new();
+        let mut error_agents: Vec<Uuid> = Vec::new();
+        for a in &lab_agents {
+            let st = statuses.get(&a.id);
+            if let Some(st) = st {
+                if st.is_busy() {
+                    busy_count += 1;
+                    if matches!(st, AgentStatus::RunningTool { .. }) {
+                        any_running_tool = true;
+                    }
+                    if let Some(secs) = sim.turn_elapsed_secs(a.id) {
+                        longest_turn_secs = longest_turn_secs.max(secs);
+                    }
+                }
+                match st {
+                    AgentStatus::NeedsApproval { .. } => approval_agents.push(a.id),
+                    AgentStatus::Error(_) => error_agents.push(a.id),
+                    _ => {}
+                }
+            }
+        }
 
         // Lab outer drop shadow & room body
         let shadow_rect = lab_rect.translate(Vec2::new(0.0, 3.0 * camera.zoom));
@@ -241,16 +390,31 @@ pub fn show_world_canvas(
             ],
             Stroke::new(1.0_f32, pal.border_subtle),
         );
+        let top_bar_x0 = lab_rect.min.x + 4.0;
+        let top_bar_x1 = lab_rect.max.x - 4.0;
+        let top_bar_y = lab_rect.min.y + 1.0;
+        let top_bar_w = (top_bar_x1 - top_bar_x0).max(1.0);
+        let top_stroke_w = (2.2 * camera.zoom).clamp(1.2, 3.0);
         painter.line_segment(
-            [
-                Pos2::new(lab_rect.min.x + 4.0, lab_rect.min.y + 1.0),
-                Pos2::new(lab_rect.max.x - 4.0, lab_rect.min.y + 1.0),
-            ],
-            Stroke::new(
-                (2.2 * camera.zoom).clamp(1.2, 3.0),
-                accent.linear_multiply(0.85),
-            ),
+            [Pos2::new(top_bar_x0, top_bar_y), Pos2::new(top_bar_x1, top_bar_y)],
+            Stroke::new(top_stroke_w, accent.linear_multiply(0.85)),
         );
+        // #2 Animated progress shimmer along the top accent bar while any agent is busy
+        if busy_count > 0 && top_bar_w > 16.0 {
+            let t = (sim.elapsed * 0.45) % 1.0;
+            let seg_w = (top_bar_w * 0.28).clamp(10.0, top_bar_w);
+            let sx0 = top_bar_x0 + t * (top_bar_w - seg_w);
+            let pulse_col = if any_running_tool {
+                pal.color_running
+            } else {
+                pal.color_thinking
+            };
+            painter.line_segment(
+                [Pos2::new(sx0, top_bar_y), Pos2::new(sx0 + seg_w, top_bar_y)],
+                Stroke::new(top_stroke_w, pulse_col),
+            );
+        }
+
         draw_corner_brackets(
             &painter,
             lab_rect,
@@ -258,38 +422,14 @@ pub fn show_world_canvas(
             pal.border_strong,
         );
 
-        // Lab title & root folder path
-        if camera.zoom >= 0.45 {
-            painter.text(
-                Pos2::new(
-                    header_rect.min.x + 12.0 * camera.zoom,
-                    header_rect.center().y - 5.0 * camera.zoom,
-                ),
-                Align2::LEFT_CENTER,
-                &lab.name,
-                FontId::proportional((13.0 * camera.zoom).clamp(8.0, 17.0)),
-                pal.text_primary,
-            );
-            let path_display = lab
-                .root_path
-                .file_name()
-                .map(|n| format!("~/{}", n.to_string_lossy()))
-                .unwrap_or_else(|| lab.root_path.display().to_string());
-            painter.text(
-                Pos2::new(
-                    header_rect.min.x + 12.0 * camera.zoom,
-                    header_rect.center().y + 7.5 * camera.zoom,
-                ),
-                Align2::LEFT_CENTER,
-                path_display,
-                FontId::monospace((9.5 * camera.zoom).clamp(7.0, 13.0)),
-                pal.text_muted,
-            );
-        }
-
-        // Header mini buttons: [+ Agent] and [Edit]
+        // Header interactive control rects (take priority over top-edge resize & header drag)
+        let mut header_control_rects: Vec<Rect> = Vec::new();
         let btn_h = 20.0 * camera.zoom;
         let btn_y = header_rect.center().y - btn_h * 0.5;
+        let collapse_btn = Rect::from_min_size(
+            Pos2::new(header_rect.min.x + 6.0 * camera.zoom, btn_y),
+            Vec2::new(18.0 * camera.zoom, btn_h),
+        );
         let edit_btn = Rect::from_min_size(
             Pos2::new(header_rect.max.x - 46.0 * camera.zoom, btn_y),
             Vec2::new(38.0 * camera.zoom, btn_h),
@@ -299,13 +439,58 @@ pub fn show_world_canvas(
             Vec2::new(56.0 * camera.zoom, btn_h),
         );
 
+        // #4 Collapse toggle button (▾ / ▸)
+        if camera.zoom >= 0.45 {
+            header_control_rects.push(collapse_btn);
+            let glyph = if lab.collapsed { "▸" } else { "▾" };
+            let col_hovered = lab_pointer
+                .map(|p| collapse_btn.contains(p))
+                .unwrap_or(false);
+            if col_hovered {
+                painter.rect_filled(
+                    collapse_btn,
+                    CornerRadius::same(3),
+                    Color32::from_rgba_unmultiplied(
+                        pal.accent_brand.r(),
+                        pal.accent_brand.g(),
+                        pal.accent_brand.b(),
+                        32,
+                    ),
+                );
+                hover_tooltip = Some(if lab.collapsed {
+                    "Expand Lab room".to_string()
+                } else {
+                    "Collapse Lab room to compact card".to_string()
+                });
+            }
+            painter.text(
+                collapse_btn.center(),
+                Align2::CENTER_CENTER,
+                glyph,
+                FontId::monospace((11.0 * camera.zoom).clamp(7.5, 14.0)),
+                if col_hovered {
+                    pal.text_primary
+                } else {
+                    pal.text_muted
+                },
+            );
+            if response.clicked() && !consumed_click && col_hovered {
+                actions.push(CanvasAction::ToggleLabCollapsed(lab.id));
+                consumed_click = true;
+            }
+        }
+
+        // Header right-side buttons & #3 Summary pills
+        let mut right_used_x = header_rect.max.x - 8.0 * camera.zoom;
         if camera.zoom >= 0.55 {
+            header_control_rects.push(add_btn);
+            header_control_rects.push(edit_btn);
             draw_canvas_button(
                 &painter,
                 add_btn,
                 "+ Agent",
                 accent,
-                pointer_pos,
+                lab_pointer,
                 camera.zoom,
                 &pal,
             );
@@ -314,13 +499,13 @@ pub fn show_world_canvas(
                 edit_btn,
                 "Edit",
                 pal.text_muted,
-                pointer_pos,
+                lab_pointer,
                 camera.zoom,
                 &pal,
             );
 
-            if response.clicked() {
-                if let Some(p) = pointer_pos {
+            if response.clicked() && !consumed_click {
+                if let Some(p) = lab_pointer {
                     if add_btn.contains(p) {
                         actions.push(CanvasAction::OpenAddAgent(lab.id));
                         consumed_click = true;
@@ -330,211 +515,654 @@ pub fn show_world_canvas(
                     }
                 }
             }
+
+            right_used_x = add_btn.min.x - 6.0 * camera.zoom;
+            let min_pills_x = header_rect.min.x + (eff_size[0] * 0.42) * camera.zoom;
+            let pill_h = 17.0 * camera.zoom;
+            let pill_y = header_rect.center().y - pill_h * 0.5;
+
+            // Priority 1: NeedsApproval clickable badge
+            if let Some(&first_blocked) = approval_agents.first() {
+                let label = format!("{} approval", approval_agents.len());
+                if let Some(prect) = draw_header_pill(
+                    &painter,
+                    right_used_x,
+                    min_pills_x,
+                    pill_y,
+                    pill_h,
+                    &label,
+                    pal.color_warn,
+                    lab_pointer,
+                    camera.zoom,
+                ) {
+                    header_control_rects.push(prect);
+                    right_used_x = prect.min.x - 5.0 * camera.zoom;
+                    if let Some(p) = lab_pointer {
+                        if prect.contains(p) {
+                            hover_tooltip =
+                                Some("Click to jump to agent waiting for approval".to_string());
+                            if response.clicked() && !consumed_click {
+                                actions.push(CanvasAction::OpenAgent(first_blocked));
+                                consumed_click = true;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Priority 2: Active count + longest turn timer (#2 + #3)
+            if busy_count > 0 {
+                let label = if longest_turn_secs >= 1.0 {
+                    format!(
+                        "{}/{} · {}",
+                        busy_count,
+                        lab_agents.len(),
+                        format_elapsed_mmss(longest_turn_secs)
+                    )
+                } else {
+                    format!("{}/{} active", busy_count, lab_agents.len())
+                };
+                if let Some(prect) = draw_header_pill(
+                    &painter,
+                    right_used_x,
+                    min_pills_x,
+                    pill_y,
+                    pill_h,
+                    &label,
+                    if any_running_tool {
+                        pal.color_running
+                    } else {
+                        pal.color_thinking
+                    },
+                    lab_pointer,
+                    camera.zoom,
+                ) {
+                    right_used_x = prect.min.x - 5.0 * camera.zoom;
+                }
+            }
+
+            // Priority 3: Error clickable badge
+            if let Some(&first_err) = error_agents.first() {
+                let label = format!("{} err", error_agents.len());
+                if let Some(prect) = draw_header_pill(
+                    &painter,
+                    right_used_x,
+                    min_pills_x,
+                    pill_y,
+                    pill_h,
+                    &label,
+                    pal.color_error,
+                    lab_pointer,
+                    camera.zoom,
+                ) {
+                    header_control_rects.push(prect);
+                    right_used_x = prect.min.x - 5.0 * camera.zoom;
+                    if let Some(p) = lab_pointer {
+                        if prect.contains(p) {
+                            hover_tooltip = Some("Click to open agent with error".to_string());
+                            if response.clicked() && !consumed_click {
+                                actions.push(CanvasAction::OpenAgent(first_err));
+                                consumed_click = true;
+                            }
+                        }
+                    }
+                }
+            }
         }
 
-        // Zone section labels
-        if camera.zoom >= 0.55 {
-            let z_font = FontId::monospace((8.5 * camera.zoom).clamp(6.5, 11.0));
-            painter.text(
-                camera.world_to_screen(
-                    rect,
-                    Pos2::new(lab.canvas_pos[0] + 14.0, lab.canvas_pos[1] + 50.0),
-                ),
-                Align2::LEFT_CENTER,
-                "FOLDERS",
-                z_font.clone(),
-                pal.text_muted.linear_multiply(0.85),
+        // Lab title, root folder path & #1 Live Git Status Badge (clipped before right controls)
+        if camera.zoom >= 0.45 {
+            let title_x = header_rect.min.x + 28.0 * camera.zoom;
+            let title_clip = Rect::from_min_max(
+                Pos2::new(title_x, header_rect.min.y),
+                Pos2::new((right_used_x - 4.0 * camera.zoom).max(title_x + 10.0), header_rect.max.y),
             );
-            painter.text(
-                camera.world_to_screen(
+            let title_painter = painter.with_clip_rect(title_clip);
+            let show_sub = camera.zoom >= 0.55;
+            let title_y = if show_sub {
+                header_rect.center().y - 5.0 * camera.zoom
+            } else {
+                header_rect.center().y
+            };
+            title_painter.text(
+                Pos2::new(title_x, title_y),
+                Align2::LEFT_CENTER,
+                &lab.name,
+                FontId::proportional((13.0 * camera.zoom).clamp(8.0, 17.0)),
+                pal.text_primary,
+            );
+            if show_sub {
+                let path_display = lab
+                    .root_path
+                    .file_name()
+                    .map(|n| format!("~/{}", n.to_string_lossy()))
+                    .unwrap_or_else(|| lab.root_path.display().to_string());
+                let git_status = telemetry.git_statuses.and_then(|m| m.get(&lab.id));
+                let sub_text = match git_status {
+                    Some(gs) if gs.is_git_repo && !gs.branch.is_empty() => {
+                        format!("{} · {}", path_display, gs.branch)
+                    }
+                    _ => path_display,
+                };
+                let sub_font = FontId::monospace((9.5 * camera.zoom).clamp(7.0, 13.0));
+                let sub_y = header_rect.center().y + 7.5 * camera.zoom;
+                let sub_galley =
+                    title_painter.layout_no_wrap(sub_text, sub_font.clone(), pal.text_muted);
+                let sub_w = sub_galley.size().x;
+                let sub_h = sub_galley.size().y;
+                title_painter.galley(
+                    Pos2::new(title_x, sub_y - sub_h * 0.5),
+                    sub_galley,
+                    pal.text_muted,
+                );
+                if let Some(gs) = git_status {
+                    if gs.is_git_repo && gs.dirty_count > 0 {
+                        title_painter.text(
+                            Pos2::new(title_x + sub_w + 4.0 * camera.zoom, sub_y),
+                            Align2::LEFT_CENTER,
+                            format!("*{}", gs.dirty_count),
+                            sub_font,
+                            pal.color_warn,
+                        );
+                    }
+                }
+            }
+        }
+
+        let mut hovered_collapsed_chip = false;
+        if lab.collapsed {
+            // #4 Compact collapsed body: agent status chips on left, live ticker or telemetry on right
+            let body_rect = Rect::from_min_max(
+                Pos2::new(lab_rect.min.x, header_rect.max.y),
+                lab_rect.max,
+            );
+            let (clicked_agent, any_chip_hovered) = draw_collapsed_lab_body(
+                &painter,
+                body_rect,
+                &lab_agents,
+                statuses,
+                sim,
+                telemetry.usage_stats,
+                lab_pointer,
+                response.clicked() && !consumed_click,
+                camera.zoom,
+                &pal,
+                &mut hover_tooltip,
+            );
+            hovered_collapsed_chip = any_chip_hovered;
+            if let Some(clicked_agent) = clicked_agent {
+                actions.push(CanvasAction::OpenAgent(clicked_agent));
+                consumed_click = true;
+            }
+        } else {
+            // Expanded Lab room body
+            let notes_offset = if lab.notes.trim().is_empty() { 0.0 } else { 18.0 };
+
+            // #5 Quick-Peek Notes / Mission Banner
+            if notes_offset > 0.0 && camera.zoom >= 0.55 {
+                let notes_min = camera.world_to_screen(
+                    rect,
+                    Pos2::new(lab.canvas_pos[0] + 1.0, lab.canvas_pos[1] + 34.0),
+                );
+                let notes_max = camera.world_to_screen(
+                    rect,
+                    Pos2::new(
+                        lab.canvas_pos[0] + lab.canvas_size[0] - 1.0,
+                        lab.canvas_pos[1] + 52.0,
+                    ),
+                );
+                let notes_rect = Rect::from_min_max(notes_min, notes_max);
+                painter.rect_filled(notes_rect, CornerRadius::ZERO, pal.bg_pad);
+                painter.line_segment(
+                    [
+                        Pos2::new(notes_rect.min.x, notes_rect.max.y),
+                        Pos2::new(notes_rect.max.x, notes_rect.max.y),
+                    ],
+                    Stroke::new(1.0_f32, pal.border_subtle),
+                );
+                let first_line = lab
+                    .notes
+                    .lines()
+                    .map(str::trim)
+                    .find(|l| !l.is_empty())
+                    .unwrap_or("");
+                let n_clip = notes_rect.shrink2(Vec2::new(10.0 * camera.zoom, 0.0));
+                painter.with_clip_rect(n_clip).text(
+                    Pos2::new(n_clip.min.x, notes_rect.center().y),
+                    Align2::LEFT_CENTER,
+                    first_line,
+                    FontId::proportional((9.5 * camera.zoom).clamp(7.0, 12.0)),
+                    pal.text_secondary,
+                );
+                if let Some(p) = lab_pointer {
+                    if notes_rect.contains(p) {
+                        hover_tooltip = Some(lab.notes.trim().to_string());
+                    }
+                }
+            }
+
+            let stations = stations_by_lab
+                .get(&lab.id)
+                .map(|v| v.as_slice())
+                .unwrap_or(&[]);
+
+            // Zone section labels
+            if camera.zoom >= 0.55 {
+                let z_font = FontId::monospace((8.5 * camera.zoom).clamp(6.5, 11.0));
+                painter.text(
+                    camera.world_to_screen(
+                        rect,
+                        Pos2::new(
+                            lab.canvas_pos[0] + 14.0,
+                            lab.canvas_pos[1] + 50.0 + notes_offset,
+                        ),
+                    ),
+                    Align2::LEFT_CENTER,
+                    "FOLDERS",
+                    z_font.clone(),
+                    pal.text_muted.linear_multiply(0.85),
+                );
+                painter.text(
+                    camera.world_to_screen(
+                        rect,
+                        Pos2::new(
+                            lab.canvas_pos[0] + lab.canvas_size[0] - 14.0,
+                            lab.canvas_pos[1] + 50.0 + notes_offset,
+                        ),
+                    ),
+                    Align2::RIGHT_CENTER,
+                    "MCPS & SERVICES",
+                    z_font.clone(),
+                    pal.text_muted.linear_multiply(0.85),
+                );
+
+                // #6 SKILLS bay sub-header above any Skill stations in the right column
+                if let Some(first_skill) = stations
+                    .iter()
+                    .find(|s| matches!(s.kind, StationKind::Skill(_)))
+                {
+                    painter.text(
+                        camera.world_to_screen(
+                            rect,
+                            Pos2::new(
+                                lab.canvas_pos[0] + lab.canvas_size[0] - 14.0,
+                                lab.canvas_pos[1] + first_skill.local_min[1] - 8.0,
+                            ),
+                        ),
+                        Align2::RIGHT_CENTER,
+                        "SKILLS",
+                        z_font,
+                        pal.color_handoff.linear_multiply(0.85),
+                    );
+                }
+            }
+
+            // Determine which stations are actively occupied by agents in this lab
+            let active_stations: Vec<StationKind> = lab_agents
+                .iter()
+                .filter_map(|a| {
+                    let st = statuses.get(&a.id)?;
+                    if st.is_busy() {
+                        Some(st.target_station())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+
+            // Draw interior stations (with #7 Tool Call Heat / Afterglow)
+            for station in stations {
+                let smin = camera.world_to_screen(
+                    rect,
+                    Pos2::new(
+                        lab.canvas_pos[0] + station.local_min[0],
+                        lab.canvas_pos[1] + station.local_min[1],
+                    ),
+                );
+                let smax = camera.world_to_screen(
+                    rect,
+                    Pos2::new(
+                        lab.canvas_pos[0] + station.local_min[0] + station.local_size[0],
+                        lab.canvas_pos[1] + station.local_min[1] + station.local_size[1],
+                    ),
+                );
+                let srect = Rect::from_min_max(smin, smax);
+                let is_active = active_stations
+                    .iter()
+                    .any(|k| station_matches(k, &station.kind));
+                let heat = sim.station_heat_info(lab.id, &station.kind);
+
+                draw_station(
+                    &painter,
+                    srect,
+                    station,
+                    is_active,
+                    heat,
+                    accent,
+                    camera.zoom,
+                    &pal,
+                );
+
+                if let Some(p) = lab_pointer {
+                    if srect.contains(p) {
+                        hover_tooltip = Some(station_tooltip(station));
+                    }
+                }
+            }
+
+            // Option B — Live Lab Activity Strip + #8 Session Telemetry
+            if camera.zoom >= 0.48 {
+                let strip_min = camera.world_to_screen(
+                    rect,
+                    Pos2::new(
+                        lab.canvas_pos[0] + 14.0,
+                        lab.canvas_pos[1] + lab.canvas_size[1] - 68.0,
+                    ),
+                );
+                let strip_max = camera.world_to_screen(
                     rect,
                     Pos2::new(
                         lab.canvas_pos[0] + lab.canvas_size[0] - 14.0,
-                        lab.canvas_pos[1] + 50.0,
+                        lab.canvas_pos[1] + lab.canvas_size[1] - 48.0,
                     ),
-                ),
-                Align2::RIGHT_CENTER,
-                "MCPS & SERVICES",
-                z_font,
-                pal.text_muted.linear_multiply(0.85),
-            );
-        }
-
-        // Determine which stations are actively occupied by agents in this lab
-        let lab_agents: Vec<&AgentConfig> = agents.iter().filter(|a| a.lab_id == lab.id).collect();
-        let active_stations: Vec<StationKind> = lab_agents
-            .iter()
-            .filter_map(|a| {
-                let st = statuses.get(&a.id)?;
-                if st.is_busy() {
-                    Some(st.target_station())
-                } else {
-                    None
-                }
-            })
-            .collect();
-
-        // Draw interior stations
-        let stations = stations_by_lab
-            .get(&lab.id)
-            .map(|v| v.as_slice())
-            .unwrap_or(&[]);
-
-        for station in stations {
-            let smin = camera.world_to_screen(
-                rect,
-                Pos2::new(
-                    lab.canvas_pos[0] + station.local_min[0],
-                    lab.canvas_pos[1] + station.local_min[1],
-                ),
-            );
-            let smax = camera.world_to_screen(
-                rect,
-                Pos2::new(
-                    lab.canvas_pos[0] + station.local_min[0] + station.local_size[0],
-                    lab.canvas_pos[1] + station.local_min[1] + station.local_size[1],
-                ),
-            );
-            let srect = Rect::from_min_max(smin, smax);
-            let is_active = active_stations
-                .iter()
-                .any(|k| station_matches(k, &station.kind));
-
-            draw_station(
-                &painter,
-                srect,
-                station,
-                is_active,
-                accent,
-                camera.zoom,
-                &pal,
-            );
-
-            if let Some(p) = pointer_pos {
-                if srect.contains(p) {
-                    hover_tooltip = Some(station_tooltip(station));
-                }
+                );
+                let strip_rect = Rect::from_min_max(strip_min, strip_max);
+                draw_activity_strip(
+                    &painter,
+                    strip_rect,
+                    &lab_agents,
+                    sim,
+                    telemetry.usage_stats,
+                    camera.zoom,
+                    &pal,
+                );
             }
-        }
 
-        // Draw Agent Avatars inside this Lab
-        for agent in &lab_agents {
-            let sim_state = sim.agents.get(&agent.id);
-            let local_pos = sim_state
-                .map(|s| s.local_pos)
-                .unwrap_or([lab.canvas_size[0] * 0.5, lab.canvas_size[1] * 0.5]);
-            let bob = sim_state
-                .map(|s| s.bob_phase.sin() * 2.4 * camera.zoom)
-                .unwrap_or(0.0);
-            let pulse = sim_state.map(|s| s.pulse_phase).unwrap_or(0.0);
-            let status = statuses
-                .get(&agent.id)
-                .cloned()
-                .unwrap_or(AgentStatus::Idle);
+            // Draw Agent Avatars inside this Lab
+            for agent in &lab_agents {
+                let sim_state = sim.agents.get(&agent.id);
+                let local_pos = sim_state
+                    .map(|s| s.local_pos)
+                    .unwrap_or([lab.canvas_size[0] * 0.5, lab.canvas_size[1] * 0.5]);
+                let bob = sim_state
+                    .map(|s| s.bob_phase.sin() * 2.4 * camera.zoom)
+                    .unwrap_or(0.0);
+                let pulse = sim_state.map(|s| s.pulse_phase).unwrap_or(0.0);
+                let status = statuses
+                    .get(&agent.id)
+                    .cloned()
+                    .unwrap_or(AgentStatus::Idle);
 
-            let center = camera.world_to_screen(
-                rect,
-                Pos2::new(
-                    lab.canvas_pos[0] + local_pos[0],
-                    lab.canvas_pos[1] + local_pos[1],
-                ),
-            ) + Vec2::new(0.0, bob);
-
-            // Draw tether beam to active station when running a tool
-            if matches!(status, AgentStatus::RunningTool { .. }) {
-                let target_kind = status.target_station();
-                let anchor_local =
-                    crate::sim::world::find_station_anchor(stations, &target_kind, lab.canvas_size);
-                let anchor_screen = camera.world_to_screen(
+                let center = camera.world_to_screen(
                     rect,
                     Pos2::new(
-                        lab.canvas_pos[0] + anchor_local[0],
-                        lab.canvas_pos[1] + anchor_local[1],
+                        lab.canvas_pos[0] + local_pos[0],
+                        lab.canvas_pos[1] + local_pos[1],
                     ),
-                );
-                draw_dashed_line(
+                ) + Vec2::new(0.0, bob);
+
+                // Draw tether beam to active station when running a tool (Nebula Violet for skills)
+                if matches!(status, AgentStatus::RunningTool { .. }) {
+                    let target_kind = status.target_station();
+                    let anchor_local = crate::sim::world::find_station_anchor(
+                        stations,
+                        &target_kind,
+                        lab.canvas_size,
+                    );
+                    let anchor_screen = camera.world_to_screen(
+                        rect,
+                        Pos2::new(
+                            lab.canvas_pos[0] + anchor_local[0],
+                            lab.canvas_pos[1] + anchor_local[1],
+                        ),
+                    );
+                    let tether_col = if matches!(target_kind, StationKind::Skill(_)) {
+                        pal.color_handoff
+                    } else {
+                        pal.color_running
+                    };
+                    draw_dashed_line(
+                        &painter,
+                        center,
+                        anchor_screen,
+                        Stroke::new(1.6 * camera.zoom, tether_col),
+                        6.0 * camera.zoom,
+                        4.0 * camera.zoom,
+                        sim.elapsed * 26.0,
+                    );
+                }
+
+                let radius_px = 16.0 * camera.zoom;
+                let is_open = open_agent_windows.contains(&agent.id);
+                let is_hovered = lab_pointer
+                    .map(|p| p.distance(center) <= radius_px + 6.0)
+                    .unwrap_or(false);
+
+                draw_agent_avatar(
                     &painter,
                     center,
-                    anchor_screen,
-                    Stroke::new(1.6 * camera.zoom, pal.color_running),
-                    6.0 * camera.zoom,
-                    4.0 * camera.zoom,
-                    sim.elapsed * 26.0,
+                    radius_px,
+                    agent,
+                    &status,
+                    pulse,
+                    is_open,
+                    is_hovered,
+                    camera.zoom,
+                    &pal,
                 );
-            }
 
-            let radius_px = 16.0 * camera.zoom;
-            let is_open = open_agent_windows.contains(&agent.id);
-            let is_hovered = pointer_pos
-                .map(|p| p.distance(center) <= radius_px + 6.0)
-                .unwrap_or(false);
-
-            draw_agent_avatar(
-                &painter,
-                center,
-                radius_px,
-                agent,
-                &status,
-                pulse,
-                is_open,
-                is_hovered,
-                camera.zoom,
-                &pal,
-            );
-
-            if is_hovered {
-                hover_tooltip = Some(format!(
-                    "{} ({}) — {}\nStatus: {}\nClick to open Inspector & Chat",
-                    agent.name,
-                    agent.provider.short_badge(),
-                    agent.role,
-                    status.short_text()
-                ));
-                if response.clicked() && !consumed_click {
-                    actions.push(CanvasAction::OpenAgent(agent.id));
-                    consumed_click = true;
+                if is_hovered {
+                    hover_tooltip = Some(format!(
+                        "{} ({}) — {}\nStatus: {}\nClick to open Inspector & Chat",
+                        agent.name,
+                        agent.provider.short_badge(),
+                        agent.role,
+                        status.short_text()
+                    ));
+                    if response.clicked() && !consumed_click {
+                        actions.push(CanvasAction::OpenAgent(agent.id));
+                        consumed_click = true;
+                    }
                 }
             }
         }
 
-        // Resize handle at bottom-right corner
-        let resize_handle = Rect::from_min_max(
-            Pos2::new(lab_rect.max.x - 14.0, lab_rect.max.y - 14.0),
-            lab_rect.max,
-        );
-        painter.line_segment(
-            [
-                Pos2::new(lab_rect.max.x - 10.0, lab_rect.max.y - 3.0),
-                Pos2::new(lab_rect.max.x - 3.0, lab_rect.max.y - 10.0),
-            ],
-            Stroke::new(1.2_f32, pal.border_strong),
-        );
+        // 8-way resize hit-testing (header controls & collapsed agent chips take priority)
+        let on_interactive_control = hovered_collapsed_chip
+            || lab_pointer
+                .map(|p| header_control_rects.iter().any(|r| r.contains(p)))
+                .unwrap_or(false);
+        let hovered_edge = if on_interactive_control {
+            None
+        } else {
+            lab_pointer.and_then(|p| hit_test_resize_edge(lab_rect, p, lab.collapsed))
+        };
 
-        // Start dragging or resizing Lab
+        let active_edge = match interaction.resizing_lab {
+            Some((id, edge)) if id == lab.id => Some(edge),
+            _ => hovered_edge,
+        };
+        if let Some(edge) = active_edge {
+            draw_resize_highlight(
+                &painter,
+                lab_rect,
+                edge,
+                pal.accent_brand.linear_multiply(0.85),
+                camera.zoom,
+            );
+            if hovered_edge.is_some() {
+                hovered_resize_cursor = Some(resize_cursor_icon(edge));
+            }
+        }
+
+        // Double-click any resize edge/corner on an expanded lab to Auto-Fit
+        if response.double_clicked() && !consumed_click && !lab.collapsed && hovered_edge.is_some() {
+            let linked_dirs = linked_dirs_by_lab
+                .get(&lab.id)
+                .map(|v| v.as_slice())
+                .unwrap_or(&[]);
+            let active_skills = skills_by_lab
+                .get(&lab.id)
+                .map(|v| v.as_slice())
+                .unwrap_or(&[]);
+            lab.canvas_size =
+                compute_lab_auto_fit_size(lab, &lab_agents, linked_dirs, mcps, active_skills);
+            interaction.resizing_lab = None;
+            interaction.resize_raw_rect = None;
+            actions.push(CanvasAction::LabMovedOrResized(lab.id));
+            consumed_click = true;
+        }
+
+        // Start dragging or 8-way resizing Lab
         if primary_pressed && !consumed_click {
-            if let Some(p) = pointer_pos {
-                if resize_handle.contains(p) {
-                    interaction.resizing_lab = Some(lab.id);
+            if let Some(p) = lab_pointer {
+                if let Some(edge) = hovered_edge {
+                    interaction.resizing_lab = Some((lab.id, edge));
+                    interaction.resize_raw_rect = Some((lab.canvas_pos, lab.canvas_size));
                     consumed_click = true;
-                } else if header_rect.contains(p) && !add_btn.contains(p) && !edit_btn.contains(p) {
+                } else if header_rect.contains(p) && !on_interactive_control {
                     interaction.dragging_lab = Some(lab.id);
+                    interaction.drag_raw_pos = Some(lab.canvas_pos);
                     consumed_click = true;
                 }
             }
         }
     }
 
-    // Apply Lab drag / resize or Canvas pan
+    // Set OS resize cursor when hovering or actively resizing a Lab edge/corner
+    if let Some((_, edge)) = interaction.resizing_lab {
+        ui.ctx().set_cursor_icon(resize_cursor_icon(edge));
+    } else if let Some(icon) = hovered_resize_cursor {
+        ui.ctx().set_cursor_icon(icon);
+    }
+
+    // Apply Lab drag / 8-way resize (with optional Shift-drag 32px grid snap) or Canvas pan
+    let shift_held = ui.input(|i| i.modifiers.shift);
     if primary_down {
         if let Some(drag_id) = interaction.dragging_lab {
             if let Some(lab) = labs.iter_mut().find(|l| l.id == drag_id) {
-                lab.canvas_pos[0] += drag_delta.x / camera.zoom;
-                lab.canvas_pos[1] += drag_delta.y / camera.zoom;
+                let raw = interaction.drag_raw_pos.get_or_insert(lab.canvas_pos);
+                raw[0] += drag_delta.x / camera.zoom;
+                raw[1] += drag_delta.y / camera.zoom;
+                if shift_held {
+                    lab.canvas_pos = [snap_grid(raw[0]), snap_grid(raw[1])];
+                } else {
+                    lab.canvas_pos = *raw;
+                }
             }
-        } else if let Some(res_id) = interaction.resizing_lab {
+        } else if let Some((res_id, edge)) = interaction.resizing_lab {
             if let Some(lab) = labs.iter_mut().find(|l| l.id == res_id) {
-                lab.canvas_size[0] = (lab.canvas_size[0] + drag_delta.x / camera.zoom).max(380.0);
-                lab.canvas_size[1] = (lab.canvas_size[1] + drag_delta.y / camera.zoom).max(270.0);
+                const MIN_W: f32 = 380.0;
+                const MIN_H: f32 = 290.0;
+                let (raw_pos, raw_size) = interaction
+                    .resize_raw_rect
+                    .get_or_insert((lab.canvas_pos, lab.canvas_size));
+                let dx = drag_delta.x / camera.zoom;
+                let dy = drag_delta.y / camera.zoom;
+
+                match edge {
+                    ResizeEdge::E => {
+                        raw_size[0] = (raw_size[0] + dx).max(MIN_W);
+                    }
+                    ResizeEdge::S => {
+                        raw_size[1] = (raw_size[1] + dy).max(MIN_H);
+                    }
+                    ResizeEdge::Se => {
+                        raw_size[0] = (raw_size[0] + dx).max(MIN_W);
+                        raw_size[1] = (raw_size[1] + dy).max(MIN_H);
+                    }
+                    ResizeEdge::W => {
+                        let right = raw_pos[0] + raw_size[0];
+                        let new_x = (raw_pos[0] + dx).min(right - MIN_W);
+                        raw_pos[0] = new_x;
+                        raw_size[0] = right - new_x;
+                    }
+                    ResizeEdge::N => {
+                        let bottom = raw_pos[1] + raw_size[1];
+                        let new_y = (raw_pos[1] + dy).min(bottom - MIN_H);
+                        raw_pos[1] = new_y;
+                        raw_size[1] = bottom - new_y;
+                    }
+                    ResizeEdge::Nw => {
+                        let right = raw_pos[0] + raw_size[0];
+                        let new_x = (raw_pos[0] + dx).min(right - MIN_W);
+                        raw_pos[0] = new_x;
+                        raw_size[0] = right - new_x;
+
+                        let bottom = raw_pos[1] + raw_size[1];
+                        let new_y = (raw_pos[1] + dy).min(bottom - MIN_H);
+                        raw_pos[1] = new_y;
+                        raw_size[1] = bottom - new_y;
+                    }
+                    ResizeEdge::Ne => {
+                        raw_size[0] = (raw_size[0] + dx).max(MIN_W);
+
+                        let bottom = raw_pos[1] + raw_size[1];
+                        let new_y = (raw_pos[1] + dy).min(bottom - MIN_H);
+                        raw_pos[1] = new_y;
+                        raw_size[1] = bottom - new_y;
+                    }
+                    ResizeEdge::Sw => {
+                        let right = raw_pos[0] + raw_size[0];
+                        let new_x = (raw_pos[0] + dx).min(right - MIN_W);
+                        raw_pos[0] = new_x;
+                        raw_size[0] = right - new_x;
+
+                        raw_size[1] = (raw_size[1] + dy).max(MIN_H);
+                    }
+                }
+
+                if shift_held {
+                    let mut pos = *raw_pos;
+                    let mut size = *raw_size;
+                    match edge {
+                        ResizeEdge::E => {
+                            size[0] = snap_grid(size[0]).max(MIN_W);
+                        }
+                        ResizeEdge::S => {
+                            size[1] = snap_grid(size[1]).max(MIN_H);
+                        }
+                        ResizeEdge::Se => {
+                            size[0] = snap_grid(size[0]).max(MIN_W);
+                            size[1] = snap_grid(size[1]).max(MIN_H);
+                        }
+                        ResizeEdge::W => {
+                            let right = raw_pos[0] + raw_size[0];
+                            pos[0] = snap_grid(raw_pos[0]).min(right - MIN_W);
+                            size[0] = (right - pos[0]).max(MIN_W);
+                        }
+                        ResizeEdge::N => {
+                            let bottom = raw_pos[1] + raw_size[1];
+                            pos[1] = snap_grid(raw_pos[1]).min(bottom - MIN_H);
+                            size[1] = (bottom - pos[1]).max(MIN_H);
+                        }
+                        ResizeEdge::Nw => {
+                            let right = raw_pos[0] + raw_size[0];
+                            pos[0] = snap_grid(raw_pos[0]).min(right - MIN_W);
+                            size[0] = (right - pos[0]).max(MIN_W);
+                            let bottom = raw_pos[1] + raw_size[1];
+                            pos[1] = snap_grid(raw_pos[1]).min(bottom - MIN_H);
+                            size[1] = (bottom - pos[1]).max(MIN_H);
+                        }
+                        ResizeEdge::Ne => {
+                            size[0] = snap_grid(size[0]).max(MIN_W);
+                            let bottom = raw_pos[1] + raw_size[1];
+                            pos[1] = snap_grid(raw_pos[1]).min(bottom - MIN_H);
+                            size[1] = (bottom - pos[1]).max(MIN_H);
+                        }
+                        ResizeEdge::Sw => {
+                            let right = raw_pos[0] + raw_size[0];
+                            pos[0] = snap_grid(raw_pos[0]).min(right - MIN_W);
+                            size[0] = (right - pos[0]).max(MIN_W);
+                            size[1] = snap_grid(size[1]).max(MIN_H);
+                        }
+                    }
+                    lab.canvas_pos = pos;
+                    lab.canvas_size = size;
+                } else {
+                    lab.canvas_pos = *raw_pos;
+                    lab.canvas_size = *raw_size;
+                }
             }
         } else if response.dragged_by(egui::PointerButton::Primary)
             || response.dragged_by(egui::PointerButton::Middle)
@@ -549,10 +1177,12 @@ pub fn show_world_canvas(
     }
 
     if primary_released {
+        interaction.drag_raw_pos = None;
+        interaction.resize_raw_rect = None;
         if let Some(id) = interaction.dragging_lab.take() {
             actions.push(CanvasAction::LabMovedOrResized(id));
         }
-        if let Some(id) = interaction.resizing_lab.take() {
+        if let Some((id, _)) = interaction.resizing_lab.take() {
             actions.push(CanvasAction::LabMovedOrResized(id));
         }
     }
@@ -564,16 +1194,23 @@ pub fn show_world_canvas(
             labs_snapshot.get(&pkt.to_lab),
         ) {
             let (p0, p1, p2, p3) = if pkt.from_lab == pkt.to_lab {
-                let a_pos = sim
-                    .agents
-                    .get(&pkt.from_agent)
-                    .map(|s| s.local_pos)
-                    .unwrap_or([120.0, 120.0]);
-                let b_pos = sim
-                    .agents
-                    .get(&pkt.to_agent)
-                    .map(|s| s.local_pos)
-                    .unwrap_or([260.0, 180.0]);
+                let (a_pos, b_pos) = if from_lab.collapsed {
+                    (
+                        [from_lab.canvas_size[0] * 0.25, 56.0],
+                        [from_lab.canvas_size[0] * 0.75, 56.0],
+                    )
+                } else {
+                    (
+                        sim.agents
+                            .get(&pkt.from_agent)
+                            .map(|s| s.local_pos)
+                            .unwrap_or([120.0, 120.0]),
+                        sim.agents
+                            .get(&pkt.to_agent)
+                            .map(|s| s.local_pos)
+                            .unwrap_or([260.0, 180.0]),
+                    )
+                };
                 let s0 = camera.world_to_screen(
                     rect,
                     Pos2::new(
@@ -588,9 +1225,10 @@ pub fn show_world_canvas(
                         to_lab.canvas_pos[1] + b_pos[1],
                     ),
                 );
+                let arc_lift = if from_lab.collapsed { 18.0 } else { 35.0 };
                 let mid = Pos2::new(
                     (s0.x + s3.x) * 0.5,
-                    (s0.y + s3.y) * 0.5 - 35.0 * camera.zoom,
+                    (s0.y + s3.y) * 0.5 - arc_lift * camera.zoom,
                 );
                 (s0, mid, mid, s3)
             } else {
@@ -647,6 +1285,9 @@ fn station_matches(a: &StationKind, b: &StationKind) -> bool {
         let yl = y.to_lowercase();
         return xl == yl || xl.contains(&yl) || yl.contains(&xl);
     }
+    if let (StationKind::Skill(x), StationKind::Skill(y)) = (a, b) {
+        return x.eq_ignore_ascii_case(y);
+    }
     false
 }
 
@@ -660,6 +1301,7 @@ fn station_tooltip(st: &StationLayout) -> String {
                 name, st.sublabel, status_s
             )
         }
+        StationKind::Skill(name) => format!("Active Skill: {}\nInvoked by agent in this Lab", name),
         StationKind::ToolCode => "Code & File Editing Workbench".to_string(),
         StationKind::ToolTerminal => "Terminal / Shell Command Workbench".to_string(),
         StationKind::ToolWeb => "Web Search & Network Workbench".to_string(),
@@ -790,11 +1432,13 @@ fn draw_canvas_button(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_station(
     painter: &egui::Painter,
     rect: Rect,
     station: &StationLayout,
     is_active: bool,
+    heat: Option<(u32, f32)>,
     lab_accent: Color32,
     zoom: f32,
     pal: &theme::ThemePalette,
@@ -803,20 +1447,27 @@ fn draw_station(
         station.kind,
         StationKind::ThinkingDesk | StationKind::IdleLounge
     );
-    let fill = if is_active {
-        Color32::from_rgba_unmultiplied(
-            pal.color_running.r(),
-            pal.color_running.g(),
-            pal.color_running.b(),
-            28,
-        )
-    } else if is_pad {
-        pal.bg_pad
+    let is_skill = matches!(station.kind, StationKind::Skill(_));
+    let glow_col = if is_skill {
+        pal.color_handoff
     } else {
-        pal.bg_station
+        pal.color_running
+    };
+    let glow = heat.map(|(_, g)| g).unwrap_or(0.0);
+    let hits = heat.map(|(h, _)| h).unwrap_or(0);
+
+    let base_fill = if is_pad { pal.bg_pad } else { pal.bg_station };
+    let fill = if is_active {
+        Color32::from_rgba_unmultiplied(glow_col.r(), glow_col.g(), glow_col.b(), 28)
+    } else {
+        base_fill
     };
     let border = if is_active {
-        Stroke::new(1.4_f32, pal.color_running)
+        Stroke::new(1.4_f32, glow_col)
+    } else if glow > 0.02 {
+        Stroke::new(1.0_f32, theme::blend(pal.border_subtle, glow_col, glow * 0.65))
+    } else if is_skill {
+        Stroke::new(1.0_f32, pal.color_handoff.linear_multiply(0.55))
     } else if matches!(station.kind, StationKind::Folder(_)) && station.sublabel == "root" {
         Stroke::new(1.0_f32, lab_accent.linear_multiply(0.65))
     } else {
@@ -825,6 +1476,14 @@ fn draw_station(
 
     let rad = (3.5 * zoom).clamp(2.0, 5.0) as u8;
     painter.rect_filled(rect, CornerRadius::same(rad), fill);
+    if !is_active && glow > 0.02 {
+        let alpha = (glow * 24.0).clamp(0.0, 24.0) as u8;
+        painter.rect_filled(
+            rect,
+            CornerRadius::same(rad),
+            Color32::from_rgba_unmultiplied(glow_col.r(), glow_col.g(), glow_col.b(), alpha),
+        );
+    }
     painter.rect_stroke(
         rect,
         CornerRadius::same(rad),
@@ -838,6 +1497,12 @@ fn draw_station(
 
     let font = FontId::monospace((9.5 * zoom).clamp(7.0, 12.0));
     let small_font = FontId::monospace((8.0 * zoom).clamp(6.0, 10.0));
+    let show_hits = hits > 0 && zoom >= 0.6;
+    let hits_text = if show_hits {
+        Some(format!("· {}", hits))
+    } else {
+        None
+    };
 
     match &station.kind {
         StationKind::Folder(_) => {
@@ -853,8 +1518,24 @@ fn draw_station(
                 CornerRadius::same(1),
                 lab_accent.linear_multiply(0.8),
             );
-            let label = crate::runtime::protocol::truncate_str(&station.label, 12);
-            painter.text(
+            let mut label_right = rect.max.x - 4.0 * zoom;
+            if let Some(ref ht) = hits_text {
+                let hg = painter.layout_no_wrap(
+                    ht.clone(),
+                    small_font.clone(),
+                    glow_col.linear_multiply(0.85),
+                );
+                let hx = rect.max.x - 5.0 * zoom - hg.size().x;
+                let hy = rect.center().y - hg.size().y * 0.5;
+                painter.galley(Pos2::new(hx, hy), hg, glow_col.linear_multiply(0.85));
+                label_right = (hx - 3.0 * zoom).max(rect.min.x + 19.0 * zoom);
+            }
+            let label = crate::runtime::protocol::truncate_str(&station.label, 14);
+            let clip = Rect::from_min_max(
+                Pos2::new(rect.min.x + 19.0 * zoom, rect.min.y),
+                Pos2::new(label_right, rect.max.y),
+            );
+            painter.with_clip_rect(clip).text(
                 Pos2::new(rect.min.x + 19.0 * zoom, rect.center().y),
                 Align2::LEFT_CENTER,
                 label,
@@ -872,8 +1553,24 @@ fn draw_station(
                 3.2 * zoom,
                 dot_color,
             );
-            let label = crate::runtime::protocol::truncate_str(&station.label, 13);
-            painter.text(
+            let mut label_right = rect.max.x - 4.0 * zoom;
+            if let Some(ref ht) = hits_text {
+                let hg = painter.layout_no_wrap(
+                    ht.clone(),
+                    small_font.clone(),
+                    glow_col.linear_multiply(0.85),
+                );
+                let hx = rect.max.x - 5.0 * zoom - hg.size().x;
+                let hy = rect.center().y - hg.size().y * 0.5;
+                painter.galley(Pos2::new(hx, hy), hg, glow_col.linear_multiply(0.85));
+                label_right = (hx - 3.0 * zoom).max(rect.min.x + 17.0 * zoom);
+            }
+            let label = crate::runtime::protocol::truncate_str(&station.label, 14);
+            let clip = Rect::from_min_max(
+                Pos2::new(rect.min.x + 17.0 * zoom, rect.min.y),
+                Pos2::new(label_right, rect.max.y),
+            );
+            painter.with_clip_rect(clip).text(
                 Pos2::new(rect.min.x + 17.0 * zoom, rect.center().y),
                 Align2::LEFT_CENTER,
                 label,
@@ -881,8 +1578,45 @@ fn draw_station(
                 pal.text_primary,
             );
         }
-        StationKind::ThinkingDesk | StationKind::IdleLounge => {
+        StationKind::Skill(_) => {
             painter.text(
+                Pos2::new(rect.min.x + 8.0 * zoom, rect.center().y),
+                Align2::LEFT_CENTER,
+                "✦",
+                font.clone(),
+                pal.color_handoff,
+            );
+            let mut label_right = rect.max.x - 4.0 * zoom;
+            if let Some(ref ht) = hits_text {
+                let hg = painter.layout_no_wrap(
+                    ht.clone(),
+                    small_font.clone(),
+                    pal.color_handoff.linear_multiply(0.85),
+                );
+                let hx = rect.max.x - 5.0 * zoom - hg.size().x;
+                let hy = rect.center().y - hg.size().y * 0.5;
+                painter.galley(Pos2::new(hx, hy), hg, pal.color_handoff.linear_multiply(0.85));
+                label_right = (hx - 3.0 * zoom).max(rect.min.x + 19.0 * zoom);
+            }
+            let label = crate::runtime::protocol::truncate_str(&station.label, 14);
+            let clip = Rect::from_min_max(
+                Pos2::new(rect.min.x + 19.0 * zoom, rect.min.y),
+                Pos2::new(label_right, rect.max.y),
+            );
+            painter.with_clip_rect(clip).text(
+                Pos2::new(rect.min.x + 19.0 * zoom, rect.center().y),
+                Align2::LEFT_CENTER,
+                label,
+                font,
+                if is_active {
+                    pal.color_handoff
+                } else {
+                    pal.text_primary
+                },
+            );
+        }
+        StationKind::ThinkingDesk | StationKind::IdleLounge => {
+            painter.with_clip_rect(rect.shrink2(Vec2::new(2.0 * zoom, 0.0))).text(
                 rect.center(),
                 Align2::CENTER_CENTER,
                 &station.label,
@@ -896,10 +1630,16 @@ fn draw_station(
         }
         _ => {
             // Tool workbenches
-            painter.text(
+            let title_text = if let Some(ref ht) = hits_text {
+                format!("{} {}", station.label, ht)
+            } else {
+                station.label.clone()
+            };
+            let tp = painter.with_clip_rect(rect.shrink2(Vec2::new(3.0 * zoom, 0.0)));
+            tp.text(
                 Pos2::new(rect.center().x, rect.center().y - 4.0 * zoom),
                 Align2::CENTER_CENTER,
-                &station.label,
+                title_text,
                 font,
                 if is_active {
                     pal.color_running
@@ -907,7 +1647,7 @@ fn draw_station(
                     pal.text_primary
                 },
             );
-            painter.text(
+            tp.text(
                 Pos2::new(rect.center().x, rect.center().y + 6.5 * zoom),
                 Align2::CENTER_CENTER,
                 &station.sublabel,
@@ -1068,13 +1808,15 @@ fn conduit_bezier_points(
     from_lab: &Lab,
     to_lab: &Lab,
 ) -> (Pos2, Pos2, Pos2, Pos2) {
+    let from_eff = effective_lab_size(from_lab);
+    let to_eff = effective_lab_size(to_lab);
     let from_center = Pos2::new(
-        from_lab.canvas_pos[0] + from_lab.canvas_size[0] * 0.5,
-        from_lab.canvas_pos[1] + from_lab.canvas_size[1] * 0.5,
+        from_lab.canvas_pos[0] + from_eff[0] * 0.5,
+        from_lab.canvas_pos[1] + from_eff[1] * 0.5,
     );
     let to_center = Pos2::new(
-        to_lab.canvas_pos[0] + to_lab.canvas_size[0] * 0.5,
-        to_lab.canvas_pos[1] + to_lab.canvas_size[1] * 0.5,
+        to_lab.canvas_pos[0] + to_eff[0] * 0.5,
+        to_lab.canvas_pos[1] + to_eff[1] * 0.5,
     );
 
     let dx = to_center.x - from_center.x;
@@ -1083,10 +1825,7 @@ fn conduit_bezier_points(
     let (w0, dir0, w3, dir3) = if dx.abs() >= dy.abs() {
         if dx >= 0.0 {
             (
-                Pos2::new(
-                    from_lab.canvas_pos[0] + from_lab.canvas_size[0],
-                    from_center.y,
-                ),
+                Pos2::new(from_lab.canvas_pos[0] + from_eff[0], from_center.y),
                 Vec2::new(1.0, 0.0),
                 Pos2::new(to_lab.canvas_pos[0], to_center.y),
                 Vec2::new(-1.0, 0.0),
@@ -1095,16 +1834,13 @@ fn conduit_bezier_points(
             (
                 Pos2::new(from_lab.canvas_pos[0], from_center.y),
                 Vec2::new(-1.0, 0.0),
-                Pos2::new(to_lab.canvas_pos[0] + to_lab.canvas_size[0], to_center.y),
+                Pos2::new(to_lab.canvas_pos[0] + to_eff[0], to_center.y),
                 Vec2::new(1.0, 0.0),
             )
         }
     } else if dy >= 0.0 {
         (
-            Pos2::new(
-                from_center.x,
-                from_lab.canvas_pos[1] + from_lab.canvas_size[1],
-            ),
+            Pos2::new(from_center.x, from_lab.canvas_pos[1] + from_eff[1]),
             Vec2::new(0.0, 1.0),
             Pos2::new(to_center.x, to_lab.canvas_pos[1]),
             Vec2::new(0.0, -1.0),
@@ -1113,7 +1849,7 @@ fn conduit_bezier_points(
         (
             Pos2::new(from_center.x, from_lab.canvas_pos[1]),
             Vec2::new(0.0, -1.0),
-            Pos2::new(to_center.x, to_lab.canvas_pos[1] + to_lab.canvas_size[1]),
+            Pos2::new(to_center.x, to_lab.canvas_pos[1] + to_eff[1]),
             Vec2::new(0.0, 1.0),
         )
     };
@@ -1287,10 +2023,11 @@ fn draw_minimap(
     let mut max_x = f32::MIN;
     let mut max_y = f32::MIN;
     for lab in labs {
+        let eff = effective_lab_size(lab);
         min_x = min_x.min(lab.canvas_pos[0]);
         min_y = min_y.min(lab.canvas_pos[1]);
-        max_x = max_x.max(lab.canvas_pos[0] + lab.canvas_size[0]);
-        max_y = max_y.max(lab.canvas_pos[1] + lab.canvas_size[1]);
+        max_x = max_x.max(lab.canvas_pos[0] + eff[0]);
+        max_y = max_y.max(lab.canvas_pos[1] + eff[1]);
     }
     let pad = 160.0;
     min_x -= pad;
@@ -1314,13 +2051,15 @@ fn draw_minimap(
     let lab_map: HashMap<Uuid, &Lab> = labs.iter().map(|l| (l.id, l)).collect();
     for c in conduits {
         if let (Some(a), Some(b)) = (lab_map.get(&c.from_lab_id), lab_map.get(&c.to_lab_id)) {
+            let a_eff = effective_lab_size(a);
+            let b_eff = effective_lab_size(b);
             let p1 = to_mm(
-                a.canvas_pos[0] + a.canvas_size[0] * 0.5,
-                a.canvas_pos[1] + a.canvas_size[1] * 0.5,
+                a.canvas_pos[0] + a_eff[0] * 0.5,
+                a.canvas_pos[1] + a_eff[1] * 0.5,
             );
             let p2 = to_mm(
-                b.canvas_pos[0] + b.canvas_size[0] * 0.5,
-                b.canvas_pos[1] + b.canvas_size[1] * 0.5,
+                b.canvas_pos[0] + b_eff[0] * 0.5,
+                b.canvas_pos[1] + b_eff[1] * 0.5,
             );
             painter.line_segment([p1, p2], Stroke::new(1.0_f32, theme::link_color(c.kind)));
         }
@@ -1328,11 +2067,9 @@ fn draw_minimap(
 
     // Draw labs & active agent dots
     for lab in labs {
+        let eff = effective_lab_size(lab);
         let p0 = to_mm(lab.canvas_pos[0], lab.canvas_pos[1]);
-        let p1 = to_mm(
-            lab.canvas_pos[0] + lab.canvas_size[0],
-            lab.canvas_pos[1] + lab.canvas_size[1],
-        );
+        let p1 = to_mm(lab.canvas_pos[0] + eff[0], lab.canvas_pos[1] + eff[1]);
         let r = Rect::from_min_max(p0, p1);
         let accent = theme::rgb(lab.accent_color);
         painter.rect_filled(
@@ -1396,7 +2133,7 @@ fn draw_canvas_hud(
     pal: &theme::ThemePalette,
 ) {
     let text = format!(
-        "Zoom: {:.0}%  ·  {} Labs  ·  {} Links  ·  Drag empty space to pan, scroll to zoom, click any avatar to chat",
+        "Zoom: {:.0}%  ·  {} Labs  ·  {} Links  ·  Drag edges to resize (Shift=snap, 2×click=auto-fit)  ·  Click avatar to chat",
         camera.zoom * 100.0,
         lab_count,
         conduit_count
@@ -1423,4 +2160,471 @@ fn draw_canvas_hud(
         galley,
         pal.text_muted,
     );
+}
+
+fn draw_resize_highlight(
+    painter: &egui::Painter,
+    rect: Rect,
+    edge: ResizeEdge,
+    color: Color32,
+    zoom: f32,
+) {
+    let stroke = Stroke::new(2.0_f32, color);
+    let arm = (10.0 * zoom).clamp(6.0, 14.0);
+    match edge {
+        ResizeEdge::N => {
+            painter.line_segment([rect.left_top(), rect.right_top()], stroke);
+        }
+        ResizeEdge::S => {
+            painter.line_segment([rect.left_bottom(), rect.right_bottom()], stroke);
+        }
+        ResizeEdge::W => {
+            painter.line_segment([rect.left_top(), rect.left_bottom()], stroke);
+        }
+        ResizeEdge::E => {
+            painter.line_segment([rect.right_top(), rect.right_bottom()], stroke);
+        }
+        ResizeEdge::Nw => {
+            let c = rect.left_top();
+            painter.line_segment([c, Pos2::new(c.x + arm, c.y)], stroke);
+            painter.line_segment([c, Pos2::new(c.x, c.y + arm)], stroke);
+        }
+        ResizeEdge::Ne => {
+            let c = rect.right_top();
+            painter.line_segment([c, Pos2::new(c.x - arm, c.y)], stroke);
+            painter.line_segment([c, Pos2::new(c.x, c.y + arm)], stroke);
+        }
+        ResizeEdge::Sw => {
+            let c = rect.left_bottom();
+            painter.line_segment([c, Pos2::new(c.x + arm, c.y)], stroke);
+            painter.line_segment([c, Pos2::new(c.x, c.y - arm)], stroke);
+        }
+        ResizeEdge::Se => {
+            let c = rect.right_bottom();
+            painter.line_segment([c, Pos2::new(c.x - arm, c.y)], stroke);
+            painter.line_segment([c, Pos2::new(c.x, c.y - arm)], stroke);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_header_pill(
+    painter: &egui::Painter,
+    right_x: f32,
+    min_x: f32,
+    pill_y: f32,
+    pill_h: f32,
+    label: &str,
+    color: Color32,
+    pointer_pos: Option<Pos2>,
+    zoom: f32,
+) -> Option<Rect> {
+    let font = FontId::monospace((8.8 * zoom).clamp(6.5, 11.5));
+    let galley = painter.layout_no_wrap(label.to_string(), font, color);
+    let pill_w = galley.size().x + 10.0 * zoom;
+    let left_x = right_x - pill_w;
+    if left_x < min_x {
+        return None;
+    }
+    let prect = Rect::from_min_size(Pos2::new(left_x, pill_y), Vec2::new(pill_w, pill_h));
+    let hovered = pointer_pos.map(|p| prect.contains(p)).unwrap_or(false);
+    let alpha = if hovered { 48 } else { 26 };
+    painter.rect_filled(
+        prect,
+        CornerRadius::same(4),
+        Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha),
+    );
+    painter.rect_stroke(
+        prect,
+        CornerRadius::same(4),
+        Stroke::new(
+            1.0_f32,
+            color.linear_multiply(if hovered { 0.95 } else { 0.68 }),
+        ),
+        egui::StrokeKind::Inside,
+    );
+    let g_size = galley.size();
+    painter.galley(
+        Pos2::new(prect.center().x - g_size.x * 0.5, prect.center().y - g_size.y * 0.5),
+        galley,
+        color,
+    );
+    Some(prect)
+}
+
+fn format_elapsed_mmss(secs: f32) -> String {
+    let total = secs.max(0.0) as u64;
+    let mins = total / 60;
+    let rem = total % 60;
+    format!("{:02}:{:02}", mins, rem)
+}
+
+fn format_compact_tokens(tokens: u64) -> String {
+    if tokens >= 1_000_000 {
+        format!("{:.1}M", tokens as f64 / 1_000_000.0)
+    } else if tokens >= 1_000 {
+        format!("{:.0}k", tokens as f64 / 1_000.0)
+    } else {
+        tokens.to_string()
+    }
+}
+
+fn format_lab_telemetry(
+    lab_agents: &[&AgentConfig],
+    usage_stats: Option<&HashMap<Uuid, AgentUsageStats>>,
+    include_age: bool,
+) -> Option<String> {
+    let stats_map = usage_stats?;
+    let mut total_turns = 0u64;
+    let mut total_tokens = 0u64;
+    let mut latest: Option<chrono::DateTime<Utc>> = None;
+    for a in lab_agents {
+        if let Some(st) = stats_map.get(&a.id) {
+            total_turns = total_turns.saturating_add(st.total_turns);
+            total_tokens = total_tokens
+                .saturating_add(st.input_tokens)
+                .saturating_add(st.output_tokens)
+                .saturating_add(st.thinking_tokens);
+            if let Some(dt) = st.last_active {
+                if latest.is_none_or(|cur| dt > cur) {
+                    latest = Some(dt);
+                }
+            }
+        }
+    }
+    if total_turns == 0 && total_tokens == 0 {
+        return None;
+    }
+    let mut base = format!("{}t · {} tok", total_turns, format_compact_tokens(total_tokens));
+    if include_age {
+        if let Some(dt) = latest {
+            let secs = (Utc::now() - dt).num_seconds().max(0);
+            let age = if secs < 60 {
+                format!("{}s ago", secs)
+            } else if secs < 3600 {
+                format!("{}m ago", secs / 60)
+            } else if secs < 86_400 {
+                format!("{}h ago", secs / 3600)
+            } else {
+                format!("{}d ago", secs / 86_400)
+            };
+            base.push_str(&format!(" · {}", age));
+        }
+    }
+    Some(base)
+}
+
+fn chip_style(kind: ActivityChipKind, pal: &theme::ThemePalette) -> (&'static str, Color32) {
+    match kind {
+        ActivityChipKind::Skill => ("✦", pal.color_handoff),
+        ActivityChipKind::Mcp => ("◈", pal.color_thinking),
+        ActivityChipKind::Tool => ("⚙", pal.color_running),
+    }
+}
+
+fn draw_activity_strip(
+    painter: &egui::Painter,
+    strip_rect: Rect,
+    lab_agents: &[&AgentConfig],
+    sim: &WorldSim,
+    usage_stats: Option<&HashMap<Uuid, AgentUsageStats>>,
+    zoom: f32,
+    pal: &theme::ThemePalette,
+) {
+    let rad = (3.0 * zoom).clamp(2.0, 4.0) as u8;
+    painter.rect_filled(strip_rect, CornerRadius::same(rad), pal.bg_pad);
+    painter.rect_stroke(
+        strip_rect,
+        CornerRadius::same(rad),
+        Stroke::new(1.0_f32, pal.border_subtle),
+        egui::StrokeKind::Inside,
+    );
+
+    let font = FontId::monospace((8.5 * zoom).clamp(6.5, 11.0));
+    let pad_x = 6.0 * zoom;
+    let mut right_limit_x = strip_rect.max.x - pad_x;
+
+    // #8 Right-side session telemetry readout
+    if let Some(telem) = format_lab_telemetry(lab_agents, usage_stats, true) {
+        let galley = painter.layout_no_wrap(telem, font.clone(), pal.text_muted);
+        let tw = galley.size().x;
+        let th = galley.size().y;
+        if strip_rect.width() > tw + 24.0 * zoom {
+            let tx = strip_rect.max.x - pad_x - tw;
+            painter.galley(
+                Pos2::new(tx, strip_rect.center().y - th * 0.5),
+                galley,
+                pal.text_muted,
+            );
+            right_limit_x = tx - 8.0 * zoom;
+        }
+    }
+
+    // Left-side live + recent tool/skill chips
+    let clip_rect = Rect::from_min_max(
+        Pos2::new(strip_rect.min.x + 2.0 * zoom, strip_rect.min.y),
+        Pos2::new(right_limit_x.max(strip_rect.min.x + 2.0 * zoom), strip_rect.max.y),
+    );
+    let chip_painter = painter.with_clip_rect(clip_rect);
+
+    let mut entries: Vec<(&str, &ActivityChip)> = Vec::new();
+    for a in lab_agents {
+        if let Some(chips) = sim.agent_chips.get(&a.id) {
+            for chip in chips {
+                entries.push((a.name.as_str(), chip));
+            }
+        }
+    }
+    entries.sort_by(|a, b| {
+        b.1.active
+            .cmp(&a.1.active)
+            .then_with(|| {
+                b.1.last_touched
+                    .partial_cmp(&a.1.last_touched)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+    });
+
+    if entries.is_empty() {
+        chip_painter.text(
+            Pos2::new(strip_rect.min.x + pad_x, strip_rect.center().y),
+            Align2::LEFT_CENTER,
+            "activity: idle",
+            font,
+            pal.text_muted.linear_multiply(0.7),
+        );
+        return;
+    }
+
+    let mut x = strip_rect.min.x + pad_x;
+    let chip_h = (strip_rect.height() - 4.0 * zoom).max(10.0);
+    let chip_y = strip_rect.center().y - chip_h * 0.5;
+    let mut last_agent: Option<&str> = None;
+
+    for (agent_name, chip) in entries {
+        if x >= right_limit_x - 12.0 * zoom {
+            break;
+        }
+        if last_agent != Some(agent_name) {
+            let prefix = format!("{}:", crate::runtime::protocol::truncate_str(agent_name, 10));
+            let pg = chip_painter.layout_no_wrap(prefix, font.clone(), pal.text_secondary);
+            let pw = pg.size().x;
+            let ph = pg.size().y;
+            chip_painter.galley(
+                Pos2::new(x, strip_rect.center().y - ph * 0.5),
+                pg,
+                pal.text_secondary,
+            );
+            x += pw + 4.0 * zoom;
+            last_agent = Some(agent_name);
+        }
+
+        let (glyph, base_col) = chip_style(chip.kind, pal);
+        let fade = if chip.active {
+            1.0
+        } else {
+            (1.0 - (sim.elapsed - chip.last_touched) / 12.0).clamp(0.0, 1.0) * 0.72 + 0.18
+        };
+        let col = base_col.linear_multiply(fade);
+        let text = format!(
+            "{} {}",
+            glyph,
+            crate::runtime::protocol::truncate_str(&chip.label, 18)
+        );
+        let cg = chip_painter.layout_no_wrap(text, font.clone(), col);
+        let cw = cg.size().x + 8.0 * zoom;
+        let ch = cg.size().y;
+        let crect = Rect::from_min_size(Pos2::new(x, chip_y), Vec2::new(cw, chip_h));
+        let fill_alpha = if chip.active { 32 } else { (16.0 * fade) as u8 };
+        chip_painter.rect_filled(
+            crect,
+            CornerRadius::same(3),
+            Color32::from_rgba_unmultiplied(base_col.r(), base_col.g(), base_col.b(), fill_alpha),
+        );
+        chip_painter.rect_stroke(
+            crect,
+            CornerRadius::same(3),
+            Stroke::new(1.0_f32, col.linear_multiply(if chip.active { 0.85 } else { 0.45 })),
+            egui::StrokeKind::Inside,
+        );
+        chip_painter.galley(
+            Pos2::new(crect.min.x + 4.0 * zoom, crect.center().y - ch * 0.5),
+            cg,
+            col,
+        );
+        x += cw + 4.0 * zoom;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_collapsed_lab_body(
+    painter: &egui::Painter,
+    body_rect: Rect,
+    lab_agents: &[&AgentConfig],
+    statuses: &HashMap<Uuid, AgentStatus>,
+    sim: &WorldSim,
+    usage_stats: Option<&HashMap<Uuid, AgentUsageStats>>,
+    pointer_pos: Option<Pos2>,
+    clicked: bool,
+    zoom: f32,
+    pal: &theme::ThemePalette,
+    hover_tooltip: &mut Option<String>,
+) -> (Option<Uuid>, bool) {
+    if zoom < 0.45 {
+        return (None, false);
+    }
+    let font = FontId::monospace((9.0 * zoom).clamp(6.8, 12.0));
+    let pad_x = 10.0 * zoom;
+    let mut right_limit_x = body_rect.max.x - pad_x;
+
+    // Right side: active tool/skill ticker pill if busy, else #8 compact telemetry
+    let mut active_ticker: Option<(String, Color32)> = None;
+    for a in lab_agents {
+        if let Some(chips) = sim.agent_chips.get(&a.id) {
+            if let Some(chip) = chips.iter().rev().find(|c| c.active) {
+                let (glyph, col) = chip_style(chip.kind, pal);
+                active_ticker = Some((
+                    format!(
+                        "{} {}",
+                        glyph,
+                        crate::runtime::protocol::truncate_str(&chip.label, 18)
+                    ),
+                    col,
+                ));
+                break;
+            }
+        }
+    }
+    if active_ticker.is_none() {
+        for a in lab_agents {
+            if let Some(st) = statuses.get(&a.id) {
+                if st.is_busy() {
+                    active_ticker = Some((
+                        crate::runtime::protocol::truncate_str(&st.short_text(), 20),
+                        theme::status_color(st),
+                    ));
+                    break;
+                }
+            }
+        }
+    }
+
+    if let Some((text, col)) = active_ticker {
+        let g = painter.layout_no_wrap(text, font.clone(), col);
+        let pw = g.size().x + 10.0 * zoom;
+        let ph = 18.0 * zoom;
+        if body_rect.width() > pw + 40.0 * zoom {
+            let prect = Rect::from_min_size(
+                Pos2::new(body_rect.max.x - pad_x - pw, body_rect.center().y - ph * 0.5),
+                Vec2::new(pw, ph),
+            );
+            painter.rect_filled(
+                prect,
+                CornerRadius::same(3),
+                Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 26),
+            );
+            painter.rect_stroke(
+                prect,
+                CornerRadius::same(3),
+                Stroke::new(1.0_f32, col.linear_multiply(0.7)),
+                egui::StrokeKind::Inside,
+            );
+            let gs = g.size();
+            painter.galley(
+                Pos2::new(prect.center().x - gs.x * 0.5, prect.center().y - gs.y * 0.5),
+                g,
+                col,
+            );
+            right_limit_x = prect.min.x - 8.0 * zoom;
+        }
+    } else if let Some(telem) = format_lab_telemetry(lab_agents, usage_stats, false) {
+        let g = painter.layout_no_wrap(telem, font.clone(), pal.text_muted);
+        let tw = g.size().x;
+        let th = g.size().y;
+        if body_rect.width() > tw + 30.0 * zoom {
+            let tx = body_rect.max.x - pad_x - tw;
+            painter.galley(
+                Pos2::new(tx, body_rect.center().y - th * 0.5),
+                g,
+                pal.text_muted,
+            );
+            right_limit_x = tx - 8.0 * zoom;
+        }
+    }
+
+    // Left side: clickable agent status chips
+    let clip_rect = Rect::from_min_max(
+        Pos2::new(body_rect.min.x + 4.0 * zoom, body_rect.min.y),
+        Pos2::new(right_limit_x.max(body_rect.min.x + 4.0 * zoom), body_rect.max.y),
+    );
+    let chip_painter = painter.with_clip_rect(clip_rect);
+    let mut x = body_rect.min.x + pad_x;
+    let chip_h = 20.0 * zoom;
+    let chip_y = body_rect.center().y - chip_h * 0.5;
+    let mut clicked_agent = None;
+    let mut any_hovered = false;
+
+    for agent in lab_agents {
+        if x >= right_limit_x - 16.0 * zoom {
+            break;
+        }
+        let status = statuses
+            .get(&agent.id)
+            .cloned()
+            .unwrap_or(AgentStatus::Idle);
+        let scol = theme::status_color(&status);
+        let name = crate::runtime::protocol::truncate_str(&agent.name, 12);
+        let g = chip_painter.layout_no_wrap(name, font.clone(), pal.text_primary);
+        let cw = g.size().x + 18.0 * zoom;
+        let crect = Rect::from_min_size(Pos2::new(x, chip_y), Vec2::new(cw, chip_h));
+        let hovered = pointer_pos
+            .map(|p| crect.contains(p) && clip_rect.contains(p))
+            .unwrap_or(false);
+        chip_painter.rect_filled(
+            crect,
+            CornerRadius::same(4),
+            if hovered { pal.bg_widget_hover } else { pal.bg_station },
+        );
+        chip_painter.rect_stroke(
+            crect,
+            CornerRadius::same(4),
+            Stroke::new(
+                1.0_f32,
+                if hovered {
+                    pal.border_strong
+                } else {
+                    pal.border_subtle
+                },
+            ),
+            egui::StrokeKind::Inside,
+        );
+        chip_painter.circle_filled(
+            Pos2::new(crect.min.x + 7.5 * zoom, crect.center().y),
+            3.2 * zoom,
+            scol,
+        );
+        let gs = g.size();
+        chip_painter.galley(
+            Pos2::new(crect.min.x + 14.0 * zoom, crect.center().y - gs.y * 0.5),
+            g,
+            pal.text_primary,
+        );
+
+        if hovered {
+            any_hovered = true;
+            *hover_tooltip = Some(format!(
+                "{} ({}) — {}\nStatus: {}\nClick to open Inspector & Chat",
+                agent.name,
+                agent.provider.short_badge(),
+                agent.role,
+                status.short_text()
+            ));
+            if clicked {
+                clicked_agent = Some(agent.id);
+            }
+        }
+        x += cw + 5.0 * zoom;
+    }
+
+    (clicked_agent, any_hovered)
 }
