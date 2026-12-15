@@ -1269,6 +1269,18 @@ pub fn show_world_canvas(
     // Hover tooltip
     if let Some(tip) = hover_tooltip {
         egui::show_tooltip_at_pointer(ui.ctx(), ui.layer_id(), egui::Id::new("canvas_tip"), |ui| {
+            // Every canvas tooltip shares one Area id, and an Area keeps the width
+            // of the previous frame. Without an explicit width, a long tip shown
+            // after a short one wraps into a one-word-per-line column. Size it to
+            // the text's natural width, capped so long notes still wrap sensibly.
+            const MAX_TIP_WIDTH: f32 = 420.0;
+            let font_id = egui::TextStyle::Body.resolve(ui.style());
+            let natural_width = ui.fonts(|f| {
+                f.layout_no_wrap(tip.clone(), font_id, egui::Color32::PLACEHOLDER)
+                    .size()
+                    .x
+            });
+            ui.set_width(natural_width.ceil().min(MAX_TIP_WIDTH));
             ui.label(tip);
         });
     }

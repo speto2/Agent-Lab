@@ -408,10 +408,15 @@ fn show_chat_tab(
         .id_salt(("prompt_draft", agent.id))
         .desired_rows(2)
         .desired_width(f32::INFINITY)
-        .hint_text("Message this agent... (Ctrl+Enter to send)");
+        .hint_text("Message this agent... (Enter to send, Shift+Enter for new line)")
+        // Only Shift+Enter inserts a newline; plain Enter is left for sending.
+        .return_key(egui::KeyboardShortcut::new(
+            egui::Modifiers::SHIFT,
+            egui::Key::Enter,
+        ));
     let resp = ui.add(text_edit);
-    let ctrl_enter =
-        resp.has_focus() && ui.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Enter));
+    let enter_send =
+        resp.has_focus() && ui.input(|i| !i.modifiers.shift && i.key_pressed(egui::Key::Enter));
 
     ui.horizontal(|ui| {
         let can_send =
@@ -419,7 +424,7 @@ fn show_chat_tab(
         if ui
             .add_enabled(can_send, egui::Button::new("Send"))
             .clicked()
-            || (ctrl_enter && can_send)
+            || (enter_send && can_send)
         {
             let prompt = win_state.prompt_draft.trim().to_string();
             win_state.prompt_draft.clear();
