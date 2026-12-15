@@ -187,6 +187,15 @@ pub struct AgentLabApp {
     auto_watch_default: bool,
     /// Per-overseer results of its last actions, prepended to its next turn.
     pending_feedback: HashMap<Uuid, Vec<String>>,
+    /// Task origin, chain depth and rate limit of overseer dispatches.
+    dispatch_guard: crate::overseer::guard::DispatchGuard,
+    /// Per overseer: length of its streaming reply when its last tool call
+    /// started. Actions are read only from the text after it.
+    reply_offsets: HashMap<Uuid, usize>,
+    /// Applied, pending and rejected overseer actions (Actions tab).
+    action_log: Vec<crate::overseer::log::ActionLogEntry>,
+    /// The theme was changed outside the theme dialog; apply it next frame.
+    theme_reapply: bool,
 }
 
 impl AgentLabApp {
@@ -275,6 +284,142 @@ impl AgentLabApp {
             overseer_root,
             auto_watch_default,
             pending_feedback: HashMap::new(),
+            dispatch_guard: Default::default(),
+            reply_offsets: HashMap::new(),
+            action_log: Vec::new(),
+            theme_reapply: false,
+        }
+    }
+
+    fn agent_name(&self, agent_id: Uuid) -> String {
+        self.agents
+            .iter()
+            .find(|a| a.id == agent_id)
+            .map(|a| a.name.clone())
+            .unwrap_or_else(|| "?".to_string())
+    }
+
+    /// Parses and applies the actions in an overseer's final reply, logs them,
+    /// queues feedback for its next turn and carries out the effects.
+    fn handle_overseer_reply(&mut self, actor: Uuid, final_reply: &str) {
+        use crate::overseer::executor::{process_reply, OverseerWorld};
+        use crate::overseer::log::{push_entries, ActionLogEntry};
+        let live_terminals: HashSet<Uuid> = self
+            .terminals
+            .iter()
+            .filter(|(_, t)| !t.has_exited())
+            .map(|(id, _)| *id)
+            .collect();
+        let report = {
+            let mut world = OverseerWorld {
+                store: &self.store,
+                labs: &mut self.labs,
+                agents: &mut self.agents,
+                links: &mut self.links,
+                workflows: &mut self.workflows,
+                statuses: &self.statuses,
+                live_terminals: &live_terminals,
+                scheduler_enabled: &mut self.scheduler_enabled,
+                auto_watch_default: &mut self.auto_watch_default,
+                theme: &mut self.theme_config,
+                command_root: &self.overseer_root,
+            };
+            process_reply(
+                &mut world,
+                &mut self.dispatch_guard,
+                actor,
+                final_reply,
+                Instant::now(),
+            )
+        };
+        if report.results.is_empty() && report.parse_errors.is_empty() {
+            return;
+        }
+        let lines = report.feedback_lines();
+        self.push_system_message(actor, format!("Overseer actions:\n- {}", lines.join("\n- ")));
+        self.pending_feedback.entry(actor).or_default().extend(lines);
+        let entries: Vec<ActionLogEntry> = report
+            .results
+            .iter()
+            .map(|(a, o)| ActionLogEntry::new(actor, a.clone(), o.clone().into(), &report.effects))
+            .collect();
+        push_entries(&mut self.action_log, entries);
+        self.apply_overseer_effects(report.effects);
+    }
+
+    /// Carries out executor effects that need the app (runtime, sim, memory).
+    fn apply_overseer_effects(&mut self, effects: Vec<crate::overseer::executor::Effect>) {
+        use crate::overseer::executor::Effect;
+        for effect in effects {
+            match effect {
+                Effect::Dispatch {
+                    from,
+                    to,
+                    prompt,
+                    depth,
+                } => {
+                    let from_name = self.agent_name(from);
+                    self.start_turn(
+                        to,
+                        format!("[Task from {from_name}]\n{prompt}"),
+                        None,
+                        crate::overseer::guard::TaskOrigin {
+                            sender: Some(from),
+                            depth,
+                        },
+                    );
+                }
+                Effect::Packet {
+                    from_lab,
+                    to_lab,
+                    from_agent,
+                    to_agent,
+                    label,
+                } => self
+                    .sim
+                    .fire_packet(from_lab, to_lab, from_agent, to_agent, label),
+                Effect::Report { from, to, summary } => {
+                    let from_name = self.agent_name(from);
+                    let lab_name = self
+                        .agents
+                        .iter()
+                        .find(|a| a.id == from)
+                        .and_then(|a| self.labs.iter().find(|l| l.id == a.lab_id))
+                        .map(|l| l.name.clone())
+                        .unwrap_or_default();
+                    let text = format!("REPORT from {from_name} (Lab {lab_name}): {summary}");
+                    self.push_system_message(to, text.clone());
+                    self.pending_feedback.entry(to).or_default().push(text);
+                }
+                Effect::TriggerWorkflow { workflow_id, input } => {
+                    self.runtime.send(RuntimeCommand::TriggerWorkflow {
+                        workflow_id,
+                        initial_input: input,
+                        trigger_source: "Overseer".to_string(),
+                    });
+                }
+                Effect::SchedulerChanged(v) => {
+                    self.runtime.send(RuntimeCommand::SetSchedulerEnabled(v));
+                }
+                Effect::ThemeChanged => {
+                    self.theme_dirty = true;
+                    self.theme_reapply = true;
+                }
+                Effect::LabCreated(_) => self.runtime.send(RuntimeCommand::RefreshGitStatuses),
+                Effect::LabRemoved(id) => self.forget_lab(id),
+                Effect::AgentCreated(id) => {
+                    self.statuses.insert(id, AgentStatus::Idle);
+                    self.messages.entry(id).or_default();
+                }
+                Effect::AgentEdited(id) => {
+                    // An open Config draft is now stale; re-take it on next open.
+                    if let Some(st) = self.agent_window_states.get_mut(&id) {
+                        st.config_draft = None;
+                        st.config_baseline = None;
+                    }
+                }
+                Effect::AgentRemoved(id) => self.forget_agent(id),
+            }
         }
     }
 
@@ -369,6 +514,15 @@ impl AgentLabApp {
                         );
                     }
                     let detail = format!("{} -> {}", summary, station.short_label());
+                    let is_overseer = self
+                        .agents
+                        .iter()
+                        .any(|a| a.id == agent_id && a.is_overseer());
+                    let msg = self.ensure_streaming_assistant_message(agent_id);
+                    let reply_len = msg.content.len();
+                    if is_overseer {
+                        self.reply_offsets.insert(agent_id, reply_len);
+                    }
                     let msg = self.ensure_streaming_assistant_message(agent_id);
                     // The runtime may re-report a call id with richer input; update
                     // the existing record instead of listing the tool twice.
@@ -458,7 +612,7 @@ impl AgentLabApp {
                     final_text,
                     usage,
                     duration_secs,
-                    is_workflow: _,
+                    is_workflow,
                 } => {
                     self.sim.record_status_changed(agent_id, &AgentStatus::Idle);
                     let msg = self.ensure_streaming_assistant_message(agent_id);
@@ -474,6 +628,19 @@ impl AgentLabApp {
                     }
                     let msg_clone = msg.clone();
                     let _ = self.store.upsert_message(&msg_clone);
+
+                    // Overseer actions: only from the text after the last tool
+                    // call, and never from workflow-step turns.
+                    let offset = self.reply_offsets.remove(&agent_id).unwrap_or(0);
+                    let is_overseer = self
+                        .agents
+                        .iter()
+                        .any(|a| a.id == agent_id && a.is_overseer());
+                    if is_overseer && !is_workflow {
+                        let reply = crate::overseer::actions::final_reply(&msg_clone.content, offset);
+                        self.handle_overseer_reply(agent_id, reply);
+                    }
+                    self.dispatch_guard.take_origin(agent_id);
 
                     let stats = self
                         .usage_stats
@@ -494,6 +661,8 @@ impl AgentLabApp {
                     );
                 }
                 RuntimeEvent::TurnFailed { agent_id, error } => {
+                    self.reply_offsets.remove(&agent_id);
+                    self.dispatch_guard.take_origin(agent_id);
                     self.sim.record_status_changed(agent_id, &AgentStatus::Idle);
                     // Close any open streaming message first
                     if let Some(msgs) = self.messages.get_mut(&agent_id) {
@@ -647,13 +816,38 @@ impl AgentLabApp {
         self.sim.agents.remove(&agent_id);
         self.sim.agent_chips.remove(&agent_id);
         self.sim.turn_started_at.remove(&agent_id);
+        self.dispatch_guard.forget(agent_id);
+        self.pending_feedback.remove(&agent_id);
+        self.reply_offsets.remove(&agent_id);
+        self.action_log.retain(|e| e.actor != agent_id);
     }
 
+    /// A user prompt from the chat: a fresh chain (depth 0, no sender).
     fn send_prompt_to_agent(
         &mut self,
         agent_id: Uuid,
         prompt: String,
         permission_override: Option<PermissionMode>,
+    ) {
+        self.start_turn(
+            agent_id,
+            prompt,
+            permission_override,
+            crate::overseer::guard::TaskOrigin {
+                sender: None,
+                depth: 0,
+            },
+        );
+    }
+
+    /// Records the user message and sends a headless turn. `origin` says who
+    /// started it (user, overseer dispatch, auto-watch) for the loop guard.
+    fn start_turn(
+        &mut self,
+        agent_id: Uuid,
+        prompt: String,
+        permission_override: Option<PermissionMode>,
+        origin: crate::overseer::guard::TaskOrigin,
     ) {
         let Some(agent) = self.agents.iter().find(|a| a.id == agent_id).cloned() else {
             return;
@@ -674,6 +868,7 @@ impl AgentLabApp {
         let user_msg = ChatMessage::new(agent_id, MessageRole::User, prompt.clone());
         let _ = self.store.upsert_message(&user_msg);
         self.messages.entry(agent_id).or_default().push(user_msg);
+        self.dispatch_guard.set_origin(agent_id, origin);
 
         let labs_map: HashMap<Uuid, Lab> = self.labs.iter().map(|l| (l.id, l.clone())).collect();
         let linked_dirs = resolve_linked_dirs(lab.id, &labs_map, &self.links);
@@ -936,6 +1131,11 @@ impl eframe::App for AgentLabApp {
         // 1. Drain background CLI / workflow / discovery events
         self.drain_runtime_events();
         self.poll_terminal_exits();
+        if self.theme_reapply {
+            // Set by an overseer SetTheme action (no egui context in the drain).
+            self.theme_reapply = false;
+            theme::apply_theme(ctx, &self.theme_config);
+        }
 
         // 2. Step 2D simulation
         let now = Instant::now();
