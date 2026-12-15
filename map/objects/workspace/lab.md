@@ -19,10 +19,11 @@ A project workspace room on the 2D blueprint canvas (`Lab`), together with its a
 
 ## Shape
 
-- `Lab`: `id: Uuid`, `name`, `root_path: PathBuf`, `extra_dirs: Vec<PathBuf>`, `canvas_pos: [f32; 2]`, `canvas_size: [f32; 2]` (default `[520.0, 360.0]`), `accent_color: [u8; 3]`, `pinned_mcps: Vec<String>`, `notes`, `created_at` (`src/model/lab.rs:9-37`).
-- `Lab::all_folders()` returns `[root_path]` plus deduplicated `extra_dirs` (`src/model/lab.rs:39-47`).
-- `DiscoveredMcp`: `name`, `provider`, `transport`, `status: McpStatus` (`Connected | NeedsAuth | Disabled | Unknown`), `endpoint` (`src/model/lab.rs:98-123`). Empty `pinned_mcps` shows all non-disabled MCPs matching providers of agents in the lab.
-- Saving the (non-modal) Lab dialog keeps the lab's current `canvas_pos`/`canvas_size`; Add Agent and Connect Labs check the lab still exists and that the DB write succeeded before touching memory.
+- `Lab`: `id: Uuid`, `name`, `root_path: PathBuf`, `extra_dirs: Vec<PathBuf>`, `canvas_pos: [f32; 2]`, `canvas_size: [f32; 2]` (default `[520.0, 360.0]`), `accent_color: [u8; 3]`, `pinned_mcps: Vec<String>`, `notes`, `created_at`, `collapsed: bool` (persisted via SQLite migration `v3`, collapsing a Lab room into a `78px`-tall compact summary card) (`src/model/lab.rs`).
+- `Lab::all_folders()` returns `[root_path]` plus deduplicated `extra_dirs` (`src/model/lab.rs`).
+- `LabGitStatus`: in-memory git telemetry (`branch`, `dirty_count`, `is_git_repo`) polled every 15s by `manager.rs` via `git status --porcelain=v1 --branch` and rendered in the Lab header (`src/model/lab.rs`, `src/runtime/protocol.rs`, `src/runtime/manager.rs`).
+- `DiscoveredMcp`: `name`, `provider`, `transport`, `status: McpStatus` (`Connected | NeedsAuth | Disabled | Unknown`), `endpoint` (`src/model/lab.rs`). Empty `pinned_mcps` shows all non-disabled MCPs matching providers of agents in the lab.
+- Saving the (non-modal) Lab dialog keeps the lab's current `canvas_pos`/`canvas_size`/`collapsed` and triggers `RuntimeCommand::RefreshGitStatuses`; Add Agent and Connect Labs check the lab still exists and that the DB write succeeded before touching memory.
 
 ## Connected to
 

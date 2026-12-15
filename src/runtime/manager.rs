@@ -9,10 +9,12 @@ use tokio::time::{interval, timeout, Duration};
 use uuid::Uuid;
 
 use crate::db::Store;
-use crate::model::{AgentStatus, AgentUsageStats, Provider};
+use crate::model::{AgentStatus, AgentUsageStats, LabGitStatus, Provider};
 use crate::runtime::agy::{fetch_agy_mcps, fetch_agy_models, fetch_agy_usage, run_agy_turn};
 use crate::runtime::claude::{fetch_claude_mcps, read_claude_local_stats, run_claude_turn};
-use crate::runtime::protocol::{RuntimeEvent, TurnOutcome, TurnRequest};
+use crate::runtime::protocol::{
+    parse_git_status_porcelain, run_discovery_command, RuntimeEvent, TurnOutcome, TurnRequest,
+};
 use crate::runtime::scheduler::{claim_due_workflows, execute_workflow, StepExecutor};
 
 #[derive(Debug, Clone)]
@@ -24,6 +26,7 @@ pub enum RuntimeCommand {
         agent_id: Uuid,
     },
     RefreshDiscovery,
+    RefreshGitStatuses,
     TriggerWorkflow {
         workflow_id: Uuid,
         initial_input: String,
@@ -301,8 +304,13 @@ pub fn spawn_runtime(store: Store, initial_scheduler_enabled: bool) -> RuntimeHa
                 let scheduler_enabled = Arc::new(AtomicBool::new(initial_scheduler_enabled));
                 let running_workflows: RunningWorkflows = Arc::new(Mutex::new(HashSet::new()));
 
-                // Initial discovery fetch
+                // Initial discovery & git status fetch
                 spawn_discovery(event_tx.clone(), repaint_for_thread.clone());
+                spawn_git_status_poll(
+                    store.clone(),
+                    event_tx.clone(),
+                    repaint_for_thread.clone(),
+                );
 
                 // Periodic discovery poller (every 60 seconds)
                 let disc_tx = event_tx.clone();
@@ -313,6 +321,19 @@ pub fn spawn_runtime(store: Store, initial_scheduler_enabled: bool) -> RuntimeHa
                     loop {
                         ticker.tick().await;
                         spawn_discovery(disc_tx.clone(), disc_repaint.clone());
+                    }
+                });
+
+                // Periodic git status poller (every 15 seconds)
+                let git_store = store.clone();
+                let git_tx = event_tx.clone();
+                let git_repaint = repaint_for_thread.clone();
+                tokio::spawn(async move {
+                    let mut ticker = interval(Duration::from_secs(15));
+                    ticker.tick().await; // skip immediate
+                    loop {
+                        ticker.tick().await;
+                        spawn_git_status_poll(git_store.clone(), git_tx.clone(), git_repaint.clone());
                     }
                 });
 
@@ -367,6 +388,18 @@ pub fn spawn_runtime(store: Store, initial_scheduler_enabled: bool) -> RuntimeHa
                         }
                         RuntimeCommand::RefreshDiscovery => {
                             spawn_discovery(event_tx.clone(), repaint_for_thread.clone());
+                            spawn_git_status_poll(
+                                store.clone(),
+                                event_tx.clone(),
+                                repaint_for_thread.clone(),
+                            );
+                        }
+                        RuntimeCommand::RefreshGitStatuses => {
+                            spawn_git_status_poll(
+                                store.clone(),
+                                event_tx.clone(),
+                                repaint_for_thread.clone(),
+                            );
                         }
                         RuntimeCommand::TriggerWorkflow {
                             workflow_id,
@@ -465,6 +498,50 @@ fn spawn_usage_refresh(
             mcps: Vec::new(),
             claude_stats,
         });
+        if let Ok(guard) = repaint_ctx.lock() {
+            if let Some(ref ctx) = *guard {
+                ctx.request_repaint();
+            }
+        }
+    });
+}
+
+fn spawn_git_status_poll(
+    store: Store,
+    event_tx: mpsc::UnboundedSender<RuntimeEvent>,
+    repaint_ctx: Arc<Mutex<Option<eframe::egui::Context>>>,
+) {
+    tokio::spawn(async move {
+        let labs = store.load_all_labs().unwrap_or_default();
+        let mut by_path: HashMap<std::path::PathBuf, Vec<Uuid>> = HashMap::new();
+        for lab in labs {
+            by_path.entry(lab.root_path).or_default().push(lab.id);
+        }
+
+        let mut statuses: HashMap<Uuid, LabGitStatus> = HashMap::new();
+        for (path, lab_ids) in by_path {
+            if !path.exists() {
+                continue;
+            }
+            let path_str = path.to_string_lossy().to_string();
+            if let Some(out) = run_discovery_command(
+                "git",
+                &["-C", &path_str, "status", "--porcelain=v1", "--branch"],
+                Duration::from_secs(4),
+            )
+            .await
+            {
+                if out.status.success() {
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    let parsed = parse_git_status_porcelain(&stdout);
+                    for lab_id in lab_ids {
+                        statuses.insert(lab_id, parsed.clone());
+                    }
+                }
+            }
+        }
+
+        let _ = event_tx.send(RuntimeEvent::LabGitStatusesUpdated(statuses));
         if let Ok(guard) = repaint_ctx.lock() {
             if let Some(ref ctx) = *guard {
                 ctx.request_repaint();

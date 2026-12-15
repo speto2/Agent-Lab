@@ -282,6 +282,7 @@ fn full_field_round_trip_preserves_every_persisted_field() {
     lab.accent_color = [1, 2, 3];
     lab.pinned_mcps = vec!["github".into(), "fs".into()];
     lab.notes = "line1\nline2 'quoted' \"dq\"; DROP TABLE labs;--".into();
+    lab.collapsed = true;
     store.upsert_lab(&lab).unwrap();
     assert_eq!(store.load_all_labs().unwrap(), vec![lab.clone()]);
 
@@ -459,4 +460,60 @@ fn messages_with_identical_timestamps_keep_insertion_order() {
     };
     assert_eq!(contents(100), ["m0", "m1", "m2", "m3", "m4", "m5"]);
     assert_eq!(contents(3), ["m3", "m4", "m5"]);
+}
+
+#[test]
+fn v3_migration_upgrades_pre_v3_labs_and_round_trips_collapsed() {
+    use rusqlite::Connection;
+
+    let dir = std::env::temp_dir().join(format!("agent-lab-v3-test-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("agent_lab.db");
+    let old_lab = Lab::new("Legacy Lab", PathBuf::from("/tmp/legacy"), [20.0, 30.0]);
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE labs (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                root_path TEXT NOT NULL,
+                extra_dirs_json TEXT NOT NULL,
+                canvas_x REAL NOT NULL,
+                canvas_y REAL NOT NULL,
+                canvas_w REAL NOT NULL,
+                canvas_h REAL NOT NULL,
+                accent_rgb_json TEXT NOT NULL,
+                pinned_mcps_json TEXT NOT NULL,
+                notes TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            PRAGMA user_version = 2;",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO labs VALUES (?1, ?2, ?3, '[]', 20.0, 30.0, 520.0, 360.0, '[56,189,248]', '[]', 'old note', ?4)",
+            rusqlite::params![
+                old_lab.id.to_string(),
+                old_lab.name,
+                old_lab.root_path.to_string_lossy().to_string(),
+                old_lab.created_at.to_rfc3339(),
+            ],
+        )
+        .unwrap();
+    }
+
+    let store = Store::open(&path).unwrap();
+    assert_eq!(store.schema_version().unwrap(), 3);
+    let mut loaded = store.load_all_labs().unwrap();
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0].name, "Legacy Lab");
+    assert_eq!(loaded[0].notes, "old note");
+    assert!(!loaded[0].collapsed, "legacy labs default to expanded");
+
+    loaded[0].collapsed = true;
+    store.upsert_lab(&loaded[0]).unwrap();
+    assert!(store.load_all_labs().unwrap()[0].collapsed);
+
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
 }

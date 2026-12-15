@@ -188,7 +188,7 @@ impl Store {
         let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
         let mut stmt = conn.prepare(
             "SELECT id, name, root_path, extra_dirs_json, canvas_x, canvas_y, canvas_w, canvas_h,
-                    accent_rgb_json, pinned_mcps_json, notes, created_at
+                    accent_rgb_json, pinned_mcps_json, notes, created_at, collapsed
              FROM labs ORDER BY created_at ASC",
         )?;
         let rows = stmt.query_map([], |row| {
@@ -204,6 +204,7 @@ impl Store {
             let mcp_s: String = row.get(9)?;
             let notes: String = row.get(10)?;
             let created_s: String = row.get(11)?;
+            let collapsed: bool = row.get::<_, i64>(12).unwrap_or(0) != 0;
 
             Ok(Lab {
                 id: Uuid::parse_str(&id_s).unwrap_or_else(|_| Uuid::new_v4()),
@@ -218,6 +219,7 @@ impl Store {
                 created_at: DateTime::parse_from_rfc3339(&created_s)
                     .map(|dt| dt.with_timezone(&Utc))
                     .unwrap_or_else(|_| Utc::now()),
+                collapsed,
             })
         })?;
 
@@ -233,8 +235,8 @@ impl Store {
         conn.execute(
             "INSERT INTO labs (
                 id, name, root_path, extra_dirs_json, canvas_x, canvas_y, canvas_w, canvas_h,
-                accent_rgb_json, pinned_mcps_json, notes, created_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                accent_rgb_json, pinned_mcps_json, notes, created_at, collapsed
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
              ON CONFLICT(id) DO UPDATE SET
                 name=excluded.name,
                 root_path=excluded.root_path,
@@ -245,7 +247,8 @@ impl Store {
                 canvas_h=excluded.canvas_h,
                 accent_rgb_json=excluded.accent_rgb_json,
                 pinned_mcps_json=excluded.pinned_mcps_json,
-                notes=excluded.notes",
+                notes=excluded.notes,
+                collapsed=excluded.collapsed",
             params![
                 lab.id.to_string(),
                 lab.name,
@@ -259,6 +262,7 @@ impl Store {
                 serde_json::to_string(&lab.pinned_mcps)?,
                 lab.notes,
                 lab.created_at.to_rfc3339(),
+                if lab.collapsed { 1i64 } else { 0i64 },
             ],
         )?;
         Ok(())
@@ -852,6 +856,8 @@ pub const MIGRATIONS: &[Migration] = &[
     |_conn| Ok(()),
     // v2: optional Lab attachment for workflows (NULL = unassigned).
     |c| add_column_if_missing(c, "workflows", "lab_id", "TEXT"),
+    // v3: collapsible Lab card state on canvas.
+    |c| add_column_if_missing(c, "labs", "collapsed", "INTEGER NOT NULL DEFAULT 0"),
 ];
 
 fn read_user_version(conn: &Connection) -> rusqlite::Result<u32> {

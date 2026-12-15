@@ -3,8 +3,8 @@ use std::path::PathBuf;
 use uuid::Uuid;
 
 use crate::model::{
-    AgentConfig, AgentSimState, AgentStatus, DiscoveredMcp, Lab, LabLink, LinkKind, McpStatus,
-    StationKind, Workflow,
+    ActivityChip, ActivityChipKind, AgentConfig, AgentSimState, AgentStatus, DiscoveredMcp, Lab,
+    LabLink, LinkKind, McpStatus, StationKind, Workflow,
 };
 
 #[derive(Debug, Clone)]
@@ -48,10 +48,52 @@ pub struct HandoffPacket {
     pub progress: f32,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StationHeat {
+    pub hits: u32,
+    pub last_hit_elapsed: f32,
+}
+
+pub fn station_heat_key(kind: &StationKind) -> String {
+    match kind {
+        StationKind::IdleLounge => "lounge".to_string(),
+        StationKind::ThinkingDesk => "think".to_string(),
+        StationKind::Folder(p) => format!("folder:{}", p.to_string_lossy()),
+        StationKind::Mcp(m) => format!("mcp:{}", m.to_lowercase()),
+        StationKind::Skill(s) => format!("skill:{}", s.to_lowercase()),
+        StationKind::ToolCode => "code".to_string(),
+        StationKind::ToolTerminal => "shell".to_string(),
+        StationKind::ToolWeb => "web".to_string(),
+        StationKind::ToolGit => "git".to_string(),
+    }
+}
+
+fn clean_tool_chip_label(tool_name: &str) -> String {
+    if let Some(rest) = tool_name.strip_prefix("mcp__") {
+        rest.split_once("__")
+            .map(|(_, tool)| tool)
+            .unwrap_or(rest)
+            .to_string()
+    } else if let Some(rest) = tool_name.strip_prefix("mcp_") {
+        rest.split_once('_')
+            .map(|(_, tool)| tool)
+            .unwrap_or(rest)
+            .to_string()
+    } else {
+        tool_name.to_string()
+    }
+}
+
 pub struct WorldSim {
     pub agents: HashMap<Uuid, AgentSimState>,
     pub packets: Vec<HandoffPacket>,
     pub elapsed: f32,
+    /// Active + recently used tool/skill chips per agent (max 5 kept).
+    pub agent_chips: HashMap<Uuid, Vec<ActivityChip>>,
+    /// Per-(lab_id, station_heat_key) hit counts and recency for station afterglow.
+    pub station_heat: HashMap<(Uuid, String), StationHeat>,
+    /// `self.elapsed` timestamp when an agent entered a busy state (for turn timer).
+    pub turn_started_at: HashMap<Uuid, f32>,
 }
 
 impl Default for WorldSim {
@@ -60,11 +102,169 @@ impl Default for WorldSim {
             agents: HashMap::new(),
             packets: Vec::new(),
             elapsed: 0.0,
+            agent_chips: HashMap::new(),
+            station_heat: HashMap::new(),
+            turn_started_at: HashMap::new(),
         }
     }
 }
 
 impl WorldSim {
+    pub fn record_status_changed(&mut self, agent_id: Uuid, status: &AgentStatus) {
+        if status.is_busy() {
+            self.turn_started_at.entry(agent_id).or_insert(self.elapsed);
+        } else {
+            self.turn_started_at.remove(&agent_id);
+            if let Some(chips) = self.agent_chips.get_mut(&agent_id) {
+                for chip in chips {
+                    if chip.active {
+                        chip.active = false;
+                        chip.last_touched = self.elapsed;
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn record_tool_started(
+        &mut self,
+        lab_id: Uuid,
+        agent_id: Uuid,
+        call_id: &str,
+        tool_name: &str,
+        _summary: &str,
+        station: &StationKind,
+    ) {
+        let (kind, label) = match station {
+            StationKind::Skill(s) => (ActivityChipKind::Skill, s.clone()),
+            StationKind::Mcp(m) => {
+                let short = m
+                    .strip_prefix("claude.ai ")
+                    .or_else(|| m.strip_prefix("plugin:"))
+                    .unwrap_or(m)
+                    .to_string();
+                (ActivityChipKind::Mcp, short)
+            }
+            _ => (ActivityChipKind::Tool, clean_tool_chip_label(tool_name)),
+        };
+
+        let chips = self.agent_chips.entry(agent_id).or_default();
+        let mut is_new_call = true;
+        if !call_id.is_empty() {
+            if let Some(existing) = chips.iter_mut().find(|c| c.call_id == call_id) {
+                existing.label = label;
+                existing.kind = kind;
+                existing.active = true;
+                existing.last_touched = self.elapsed;
+                is_new_call = false;
+            } else {
+                chips.push(ActivityChip {
+                    call_id: call_id.to_string(),
+                    label,
+                    kind,
+                    active: true,
+                    last_touched: self.elapsed,
+                });
+            }
+        } else {
+            chips.push(ActivityChip {
+                call_id: String::new(),
+                label,
+                kind,
+                active: true,
+                last_touched: self.elapsed,
+            });
+        }
+
+        while chips.len() > 5 {
+            if let Some(pos) = chips.iter().position(|c| !c.active) {
+                chips.remove(pos);
+            } else {
+                chips.remove(0);
+            }
+        }
+
+        let key = (lab_id, station_heat_key(station));
+        let heat = self.station_heat.entry(key).or_default();
+        if is_new_call || heat.hits == 0 {
+            heat.hits = heat.hits.saturating_add(1);
+        }
+        heat.last_hit_elapsed = self.elapsed;
+    }
+
+    pub fn record_tool_finished(&mut self, agent_id: Uuid, call_id: &str) {
+        if let Some(chips) = self.agent_chips.get_mut(&agent_id) {
+            for chip in chips {
+                if chip.call_id == call_id {
+                    chip.active = false;
+                    chip.last_touched = self.elapsed;
+                }
+            }
+        }
+    }
+
+    pub fn active_skills_for_lab(&self, lab_id: Uuid, agents: &[AgentConfig]) -> Vec<String> {
+        let mut entries: Vec<(&str, bool, f32)> = Vec::new();
+        for agent in agents.iter().filter(|a| a.lab_id == lab_id) {
+            if let Some(chips) = self.agent_chips.get(&agent.id) {
+                for chip in chips {
+                    if chip.kind == ActivityChipKind::Skill {
+                        entries.push((&chip.label, chip.active, chip.last_touched));
+                    }
+                }
+            }
+        }
+        entries.sort_by(|a, b| {
+            b.1.cmp(&a.1)
+                .then_with(|| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal))
+        });
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for (label, _, _) in entries {
+            if seen.insert(label.to_lowercase()) {
+                out.push(label.to_string());
+                if out.len() >= 3 {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    pub fn station_heat_info(&self, lab_id: Uuid, kind: &StationKind) -> Option<(u32, f32)> {
+        if let Some(heat) = self.station_heat.get(&(lab_id, station_heat_key(kind))) {
+            let glow = (1.0 - (self.elapsed - heat.last_hit_elapsed) / 14.0).clamp(0.0, 1.0);
+            return Some((heat.hits, glow));
+        }
+        if let StationKind::Mcp(ref wanted) = kind {
+            let wl = wanted.to_lowercase();
+            let mut total_hits = 0u32;
+            let mut latest_elapsed = f32::NEG_INFINITY;
+            for ((lid, key), heat) in &self.station_heat {
+                if *lid != lab_id {
+                    continue;
+                }
+                if let Some(kl) = key.strip_prefix("mcp:") {
+                    if kl == wl || kl.contains(&wl) || wl.contains(kl) {
+                        total_hits = total_hits.saturating_add(heat.hits);
+                        latest_elapsed = latest_elapsed.max(heat.last_hit_elapsed);
+                    }
+                }
+            }
+            if total_hits > 0 {
+                let glow = (1.0 - (self.elapsed - latest_elapsed) / 14.0).clamp(0.0, 1.0);
+                return Some((total_hits, glow));
+            }
+        }
+        None
+    }
+
+    pub fn turn_elapsed_secs(&self, agent_id: Uuid) -> Option<f32> {
+        self.turn_started_at
+            .get(&agent_id)
+            .map(|t| (self.elapsed - *t).max(0.0))
+    }
+
     pub fn fire_packet(
         &mut self,
         from_lab: Uuid,
@@ -101,6 +301,22 @@ impl WorldSim {
         }
         self.packets.retain(|p| p.progress < 1.0);
 
+        // Prune faded inactive chips (> 12s)
+        for chips in self.agent_chips.values_mut() {
+            chips.retain(|c| c.active || (self.elapsed - c.last_touched) <= 12.0);
+        }
+        self.agent_chips.retain(|_, chips| !chips.is_empty());
+
+        // Prune stale station heat (> 45s) when no agent in that lab is busy
+        let busy_labs: HashSet<Uuid> = agents
+            .iter()
+            .filter(|a| statuses.get(&a.id).is_some_and(|s| s.is_busy()))
+            .map(|a| a.lab_id)
+            .collect();
+        self.station_heat.retain(|(lab_id, _), heat| {
+            busy_labs.contains(lab_id) || (self.elapsed - heat.last_hit_elapsed) <= 45.0
+        });
+
         // Precompute station layouts per lab
         let labs_map: HashMap<Uuid, &Lab> = labs.iter().map(|l| (l.id, l)).collect();
         let mut lab_stations: HashMap<Uuid, Vec<StationLayout>> = HashMap::new();
@@ -108,9 +324,10 @@ impl WorldSim {
             let lab_agents: Vec<&AgentConfig> =
                 agents.iter().filter(|a| a.lab_id == lab.id).collect();
             let linked_dirs = collect_linked_dirs_for_lab(lab.id, &labs_map, links);
+            let active_skills = self.active_skills_for_lab(lab.id, agents);
             lab_stations.insert(
                 lab.id,
-                compute_lab_stations(lab, &lab_agents, &linked_dirs, mcps),
+                compute_lab_stations(lab, &lab_agents, &linked_dirs, mcps, &active_skills),
             );
         }
 
@@ -159,10 +376,11 @@ impl WorldSim {
             state.activity_label = status.short_text();
 
             let (w, h) = (lab.canvas_size[0], lab.canvas_size[1]);
+            let notes_offset = if lab.notes.trim().is_empty() { 0.0 } else { 18.0 };
             let arena_min_x = 152.0_f32.min(w * 0.34);
             let arena_max_x = (w - 156.0).max(arena_min_x + 80.0);
-            let arena_min_y = 64.0;
-            let arena_max_y = (h - 76.0).max(arena_min_y + 60.0);
+            let arena_min_y = 64.0 + notes_offset;
+            let arena_max_y = (h - 102.0).max(arena_min_y + 52.0);
 
             if matches!(status, AgentStatus::Idle) {
                 state.roam_timer -= dt;
@@ -201,6 +419,8 @@ impl WorldSim {
         // Prune deleted agents
         let valid_ids: HashSet<Uuid> = agents.iter().map(|a| a.id).collect();
         self.agents.retain(|id, _| valid_ids.contains(id));
+        self.agent_chips.retain(|id, _| valid_ids.contains(id));
+        self.turn_started_at.retain(|id, _| valid_ids.contains(id));
     }
 }
 
@@ -254,6 +474,31 @@ pub fn find_station_anchor(
             return st.center();
         }
     }
+    // Skill match (case-insensitive, then fallback to first skill or ThinkingDesk)
+    if let StationKind::Skill(ref wanted) = target {
+        let wl = wanted.to_lowercase();
+        if let Some(st) = stations.iter().find(|s| {
+            if let StationKind::Skill(ref name) = s.kind {
+                name.to_lowercase() == wl
+            } else {
+                false
+            }
+        }) {
+            return st.center();
+        }
+        if let Some(st) = stations
+            .iter()
+            .find(|s| matches!(s.kind, StationKind::Skill(_)))
+        {
+            return st.center();
+        }
+        if let Some(st) = stations
+            .iter()
+            .find(|s| matches!(s.kind, StationKind::ThinkingDesk))
+        {
+            return st.center();
+        }
+    }
     // Folder fallback to root folder
     if matches!(target, StationKind::Folder(_)) {
         if let Some(st) = stations
@@ -284,16 +529,86 @@ pub fn collect_linked_dirs_for_lab(
     out
 }
 
-/// Computes the visual positions of all stations (Folders, MCPs/Services, Tools, Desk, Lounge) inside a Lab.
+pub fn effective_lab_size(lab: &Lab) -> [f32; 2] {
+    if lab.collapsed {
+        [lab.canvas_size[0], 78.0]
+    } else {
+        lab.canvas_size
+    }
+}
+
+pub fn compute_lab_auto_fit_size(
+    lab: &Lab,
+    lab_agents: &[&AgentConfig],
+    linked_dirs: &[PathBuf],
+    all_mcps: &[DiscoveredMcp],
+    active_skills: &[String],
+) -> [f32; 2] {
+    let mut folders = lab.all_folders();
+    for d in linked_dirs {
+        if !folders.contains(d) {
+            folders.push(d.clone());
+        }
+    }
+    let folder_count = folders.len().clamp(1, 6);
+
+    let active_providers: HashSet<_> = lab_agents.iter().map(|a| a.provider).collect();
+    let mut seen_mcps = HashSet::new();
+    for m in all_mcps {
+        let include = if !lab.pinned_mcps.is_empty() {
+            lab.pinned_mcps
+                .iter()
+                .any(|p| p.eq_ignore_ascii_case(&m.name))
+        } else if active_providers.is_empty() {
+            m.status != McpStatus::Disabled
+        } else {
+            active_providers.contains(&m.provider) && m.status != McpStatus::Disabled
+        };
+        if include {
+            seen_mcps.insert(m.name.to_lowercase());
+        }
+    }
+    let mcp_count = seen_mcps.len().min(6);
+    let skill_count = active_skills.len().min(3);
+    let notes_offset = if lab.notes.trim().is_empty() { 0.0 } else { 18.0 };
+
+    let left_h = 62.0 + notes_offset + (folder_count as f32) * 34.0 + 78.0;
+    let skill_block = if skill_count > 0 {
+        18.0 + (skill_count as f32) * 28.0
+    } else {
+        0.0
+    };
+    let right_h = 62.0 + notes_offset + (mcp_count as f32) * 32.0 + skill_block + 78.0;
+    let agent_bonus_h = if lab_agents.len() > 3 { 32.0 } else { 0.0 };
+    let raw_h = left_h.max(right_h).max(340.0 + agent_bonus_h).clamp(340.0, 540.0);
+
+    let agent_bonus_w = if lab_agents.len() > 2 {
+        ((lab_agents.len() - 2) as f32) * 40.0
+    } else {
+        0.0
+    };
+    let skill_bonus_w = if skill_count > 0 { 32.0 } else { 0.0 };
+    let raw_w = (520.0 + agent_bonus_w + skill_bonus_w).clamp(520.0, 680.0);
+
+    let snapped_w = ((raw_w / 32.0).ceil() * 32.0).clamp(512.0, 672.0);
+    let snapped_h = ((raw_h / 32.0).ceil() * 32.0).clamp(352.0, 544.0);
+    [snapped_w, snapped_h]
+}
+
+/// Computes the visual positions of all stations (Folders, MCPs/Services, Skills, Tools, Desk, Lounge) inside a Lab.
 pub fn compute_lab_stations(
     lab: &Lab,
     lab_agents: &[&AgentConfig],
     linked_dirs: &[PathBuf],
     all_mcps: &[DiscoveredMcp],
+    active_skills: &[String],
 ) -> Vec<StationLayout> {
     let mut stations = Vec::new();
     let w = lab.canvas_size[0];
     let h = lab.canvas_size[1];
+    let notes_offset = if lab.notes.trim().is_empty() { 0.0 } else { 18.0 };
+    let col_top_y = 62.0 + notes_offset;
+    let col_avail_h = (h - 72.0 - col_top_y).max(34.0);
 
     // 1. Left column: Connected Folders (root + extra_dirs + linked_dirs)
     let mut folders = lab.all_folders();
@@ -303,7 +618,7 @@ pub fn compute_lab_stations(
         }
     }
     let col_w = 122.0_f32.min(w * 0.27);
-    let max_folders = (((h - 120.0) / 34.0).floor() as usize).clamp(1, 6);
+    let max_folders = ((col_avail_h / 34.0).floor() as usize).clamp(1, 6);
     for (i, folder) in folders.iter().take(max_folders).enumerate() {
         let name = folder
             .file_name()
@@ -320,13 +635,13 @@ pub fn compute_lab_stations(
             kind: StationKind::Folder(folder.clone()),
             label: name,
             sublabel: sub,
-            local_min: [12.0, 62.0 + (i as f32) * 34.0],
+            local_min: [12.0, col_top_y + (i as f32) * 34.0],
             local_size: [col_w, 28.0],
             status_dot: None,
         });
     }
 
-    // 2. Right column: Connected Services & MCPs
+    // 2. Right column: Connected Services & MCPs + Active Skills mini-rack
     let active_providers: HashSet<_> = lab_agents.iter().map(|a| a.provider).collect();
     let mut filtered_mcps: Vec<&DiscoveredMcp> = all_mcps
         .iter()
@@ -360,7 +675,20 @@ pub fn compute_lab_stations(
     }
 
     let right_w = 128.0_f32.min(w * 0.28);
-    let max_mcps = (((h - 120.0) / 32.0).floor() as usize).clamp(1, 6);
+    let skill_count = active_skills.len().min(3);
+    let skill_block_h = if skill_count > 0 {
+        18.0 + (skill_count as f32) * 28.0
+    } else {
+        0.0
+    };
+    let max_mcps = if skill_count > 0 {
+        let mcp_avail = (col_avail_h - skill_block_h).max(0.0);
+        ((mcp_avail / 32.0).floor() as usize).min(6)
+    } else {
+        ((col_avail_h / 32.0).floor() as usize).clamp(1, 6)
+    };
+
+    let mut placed_mcps = 0usize;
     for (i, mcp) in unique_mcps.iter().take(max_mcps).enumerate() {
         let short_name = mcp
             .name
@@ -372,10 +700,27 @@ pub fn compute_lab_stations(
             kind: StationKind::Mcp(mcp.name.clone()),
             label: short_name,
             sublabel: mcp.provider.short_badge().to_string(),
-            local_min: [w - right_w - 12.0, 62.0 + (i as f32) * 32.0],
+            local_min: [w - right_w - 12.0, col_top_y + (i as f32) * 32.0],
             local_size: [right_w, 26.0],
             status_dot: Some(mcp.status),
         });
+        placed_mcps += 1;
+    }
+
+    if skill_count > 0 {
+        let skills_start_y = col_top_y
+            + (placed_mcps as f32) * 32.0
+            + if placed_mcps > 0 { 18.0 } else { 14.0 };
+        for (i, skill) in active_skills.iter().take(skill_count).enumerate() {
+            stations.push(StationLayout {
+                kind: StationKind::Skill(skill.clone()),
+                label: skill.clone(),
+                sublabel: "skill".to_string(),
+                local_min: [w - right_w - 12.0, skills_start_y + (i as f32) * 28.0],
+                local_size: [right_w, 24.0],
+                status_dot: None,
+            });
+        }
     }
 
     // 3. Bottom bay: Core Tool Workbenches
@@ -403,8 +748,8 @@ pub fn compute_lab_stations(
 
     // 4. Center arena pads: Thinking Desk & Idle Lounge
     let cx = w * 0.5;
-    let center_top_y = 66.0;
-    let center_bot_y = (h - 92.0).max(center_top_y + 44.0);
+    let center_top_y = 66.0 + notes_offset;
+    let center_bot_y = (h - 108.0).max(center_top_y + 44.0);
     stations.push(StationLayout {
         kind: StationKind::ThinkingDesk,
         label: "THINK DESK".to_string(),

@@ -5,7 +5,10 @@ use agent_lab::model::{
 };
 use agent_lab::sim::WorldSim;
 use agent_lab::ui::agent_window::{show_agent_window, AgentTab, AgentWindowState};
-use agent_lab::ui::canvas::{show_world_canvas, CanvasCamera, CanvasInteraction};
+use agent_lab::ui::canvas::{
+    hit_test_resize_edge, show_world_canvas, CanvasCamera, CanvasInteraction, CanvasTelemetry,
+    ResizeEdge,
+};
 use agent_lab::ui::sidebar::show_sidebar;
 use agent_lab::ui::theme::{self, ThemeConfig, THEME_SETTINGS_KEY};
 use agent_lab::ui::theme_dialog::show_theme_dialog;
@@ -275,6 +278,7 @@ fn theme_config_persists_in_sqlite_and_renders_canvas_sidebar_and_dialog() {
                     &[],
                     &sim,
                     &[],
+                    CanvasTelemetry::default(),
                 );
             });
         let _ = show_theme_dialog(ctx, &mut theme_cfg);
@@ -348,6 +352,7 @@ fn drag_lab_header_with_optional_window_on_top(window_on_top: bool) -> [f32; 2] 
                         &[],
                         &sim,
                         &[],
+                        CanvasTelemetry::default(),
                     );
                 });
             if window_on_top {
@@ -527,4 +532,249 @@ fn repeated_tool_started_for_same_call_id_updates_one_record() {
     other.id = "toolu_2".to_string();
     assert!(upsert_tool_call(&mut calls, other).is_none());
     assert_eq!(calls.len(), 2);
+}
+
+#[test]
+fn rich_canvas_renders_expanded_and_collapsed_labs_across_zoom_levels() {
+    use agent_lab::model::{DiscoveredMcp, LabGitStatus, McpStatus, StationKind, TurnUsage};
+
+    let ctx = egui::Context::default();
+    theme::apply_theme(&ctx, &ThemeConfig::default());
+
+    let mut expanded = Lab::new("Expanded Lab", PathBuf::from("/tmp/repo-a"), [40.0, 40.0]);
+    expanded.notes = "Night Shift mission: refactor canvas\nSecond line details".to_string();
+    let mut collapsed = Lab::new("Collapsed Lab", PathBuf::from("/tmp/repo-b"), [640.0, 40.0]);
+    collapsed.collapsed = true;
+    let mut labs = vec![expanded.clone(), collapsed.clone()];
+
+    let nova = AgentConfig::new(expanded.id, "Nova", "Architect", Provider::Agy);
+    let forge = AgentConfig::new(expanded.id, "Forge", "Builder", Provider::Claude);
+    let scout = AgentConfig::new(collapsed.id, "Scout", "QA", Provider::Agy);
+    let agents = vec![nova.clone(), forge.clone(), scout.clone()];
+
+    let mut statuses = HashMap::new();
+    statuses.insert(
+        nova.id,
+        AgentStatus::RunningTool {
+            tool_name: "Skill".to_string(),
+            summary: "skill: impeccable".to_string(),
+            target_station: StationKind::Skill("impeccable".to_string()),
+        },
+    );
+    statuses.insert(
+        forge.id,
+        AgentStatus::NeedsApproval {
+            reason: "Allow write".to_string(),
+            pending_prompt: "continue".to_string(),
+        },
+    );
+    statuses.insert(scout.id, AgentStatus::Error("timeout".to_string()));
+
+    let mut sim = WorldSim::default();
+    sim.record_status_changed(nova.id, statuses.get(&nova.id).unwrap());
+    sim.record_tool_started(
+        expanded.id,
+        nova.id,
+        "c1",
+        "Skill",
+        "skill: impeccable",
+        &StationKind::Skill("impeccable".to_string()),
+    );
+    sim.record_tool_started(
+        expanded.id,
+        nova.id,
+        "c2",
+        "edit_file",
+        "edit canvas.rs",
+        &StationKind::ToolCode,
+    );
+    sim.record_tool_finished(nova.id, "c2");
+
+    let mcps = vec![DiscoveredMcp {
+        name: "context7".to_string(),
+        provider: Provider::Agy,
+        transport: "http".to_string(),
+        status: McpStatus::Connected,
+        endpoint: "https://mcp.context7.com/mcp".to_string(),
+    }];
+    sim.step(0.05, &labs, &agents, &statuses, &mcps, &[]);
+
+    let mut usage_stats = HashMap::new();
+    let mut st = AgentUsageStats::empty(nova.id);
+    st.record_turn(
+        &TurnUsage {
+            input_tokens: 12000,
+            output_tokens: 3400,
+            thinking_tokens: 800,
+            cache_read_tokens: 0,
+            total_tokens: 16200,
+            tool_calls: 4,
+        },
+        12.5,
+    );
+    usage_stats.insert(nova.id, st);
+
+    let mut git_statuses = HashMap::new();
+    git_statuses.insert(
+        expanded.id,
+        LabGitStatus {
+            branch: "main".to_string(),
+            dirty_count: 3,
+            is_git_repo: true,
+        },
+    );
+    git_statuses.insert(
+        collapsed.id,
+        LabGitStatus {
+            branch: "feat/ui".to_string(),
+            dirty_count: 0,
+            is_git_repo: true,
+        },
+    );
+
+    let mut camera = CanvasCamera::default();
+    let mut interaction = CanvasInteraction::default();
+
+    for zoom in [0.4_f32, 0.8, 1.0, 1.6] {
+        camera.zoom = zoom;
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1400.0, 860.0),
+            )),
+            ..Default::default()
+        };
+        let full_output = ctx.run(raw_input, |ctx| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE.fill(theme::palette().bg_canvas))
+                .show(ctx, |ui| {
+                    let _ = show_world_canvas(
+                        ui,
+                        &mut camera,
+                        &mut interaction,
+                        &mut labs,
+                        &agents,
+                        &statuses,
+                        &[],
+                        &[],
+                        &mcps,
+                        &sim,
+                        &[],
+                        CanvasTelemetry {
+                            usage_stats: Some(&usage_stats),
+                            git_statuses: Some(&git_statuses),
+                        },
+                    );
+                });
+        });
+
+        let clipped = ctx.tessellate(full_output.shapes, full_output.pixels_per_point);
+        assert!(!clipped.is_empty());
+        for prim in clipped {
+            assert!(prim.clip_rect.is_finite(), "non-finite clip at zoom {zoom}");
+            if let egui::epaint::Primitive::Mesh(mesh) = prim.primitive {
+                for v in &mesh.vertices {
+                    assert!(
+                        v.pos.x.is_finite() && v.pos.y.is_finite(),
+                        "non-finite vertex at zoom {zoom}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn resize_edge_hit_testing_and_auto_fit_sizing_behave_as_specified() {
+    use agent_lab::model::{DiscoveredMcp, McpStatus};
+    use agent_lab::sim::world::compute_lab_auto_fit_size;
+
+    let rect = egui::Rect::from_min_size(egui::pos2(100.0, 100.0), egui::vec2(400.0, 300.0));
+    // Corners (12px zone)
+    assert_eq!(
+        hit_test_resize_edge(rect, egui::pos2(104.0, 104.0), false),
+        Some(ResizeEdge::Nw)
+    );
+    assert_eq!(
+        hit_test_resize_edge(rect, egui::pos2(496.0, 104.0), false),
+        Some(ResizeEdge::Ne)
+    );
+    assert_eq!(
+        hit_test_resize_edge(rect, egui::pos2(104.0, 396.0), false),
+        Some(ResizeEdge::Sw)
+    );
+    assert_eq!(
+        hit_test_resize_edge(rect, egui::pos2(496.0, 396.0), false),
+        Some(ResizeEdge::Se)
+    );
+    // Edges (8px zone)
+    assert_eq!(
+        hit_test_resize_edge(rect, egui::pos2(300.0, 103.0), false),
+        Some(ResizeEdge::N)
+    );
+    assert_eq!(
+        hit_test_resize_edge(rect, egui::pos2(300.0, 397.0), false),
+        Some(ResizeEdge::S)
+    );
+    assert_eq!(
+        hit_test_resize_edge(rect, egui::pos2(103.0, 250.0), false),
+        Some(ResizeEdge::W)
+    );
+    assert_eq!(
+        hit_test_resize_edge(rect, egui::pos2(497.0, 250.0), false),
+        Some(ResizeEdge::E)
+    );
+    // Interior and outside return None
+    assert_eq!(
+        hit_test_resize_edge(rect, egui::pos2(300.0, 250.0), false),
+        None
+    );
+    assert_eq!(
+        hit_test_resize_edge(rect, egui::pos2(50.0, 50.0), false),
+        None
+    );
+    // Collapsed labs only allow E / W horizontal resizing
+    assert_eq!(
+        hit_test_resize_edge(rect, egui::pos2(300.0, 102.0), true),
+        None
+    );
+    assert_eq!(
+        hit_test_resize_edge(rect, egui::pos2(300.0, 398.0), true),
+        None
+    );
+    assert_eq!(
+        hit_test_resize_edge(rect, egui::pos2(102.0, 140.0), true),
+        Some(ResizeEdge::W)
+    );
+    assert_eq!(
+        hit_test_resize_edge(rect, egui::pos2(498.0, 140.0), true),
+        Some(ResizeEdge::E)
+    );
+
+    // Auto-fit sizing scales with folders, MCPs, skills, and snaps to 32px grid
+    let mut lab = Lab::new("Fit", PathBuf::from("/tmp/root"), [0.0, 0.0]);
+    let minimal = compute_lab_auto_fit_size(&lab, &[], &[], &[], &[]);
+    assert!(minimal[0] >= 512.0 && minimal[1] >= 352.0);
+    assert_eq!(minimal[0] % 32.0, 0.0);
+    assert_eq!(minimal[1] % 32.0, 0.0);
+
+    lab.notes = "Mission banner".to_string();
+    lab.extra_dirs = (0..5)
+        .map(|i| PathBuf::from(format!("/tmp/extra-{i}")))
+        .collect();
+    let mcps: Vec<DiscoveredMcp> = (0..4)
+        .map(|i| DiscoveredMcp {
+            name: format!("mcp-{i}"),
+            provider: Provider::Agy,
+            transport: "http".to_string(),
+            status: McpStatus::Connected,
+            endpoint: "http://localhost".to_string(),
+        })
+        .collect();
+    let skills = vec!["impeccable".to_string(), "ponytail".to_string()];
+    let crowded = compute_lab_auto_fit_size(&lab, &[], &[], &mcps, &skills);
+    assert!(crowded[0] > minimal[0], "width should grow with skills");
+    assert!(crowded[1] > minimal[1], "height should grow with folders/MCPs/skills");
+    assert_eq!(crowded[0] % 32.0, 0.0);
+    assert_eq!(crowded[1] % 32.0, 0.0);
 }

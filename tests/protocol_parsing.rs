@@ -1,8 +1,9 @@
 use agent_lab::model::{McpStatus, Provider, StationKind};
 use agent_lab::runtime::protocol::{
-    classify_tool_station, parse_agy_mcp_list, parse_agy_models_output, parse_agy_usage_json,
-    parse_claude_history_jsonl_as_of, parse_claude_mcp_list, parse_claude_stats_json_as_of,
-    parse_stream_json_line, ParsedStreamItem,
+    classify_tool_station, extract_skill_name, parse_agy_mcp_list, parse_agy_models_output,
+    parse_agy_usage_json, parse_claude_history_jsonl_as_of, parse_claude_mcp_list,
+    parse_claude_stats_json_as_of, parse_git_status_porcelain, parse_stream_json_line,
+    summarize_tool_call, ParsedStreamItem,
 };
 use chrono::NaiveDate;
 use serde_json::json;
@@ -298,4 +299,74 @@ async fn discovery_command_times_out_instead_of_hanging() {
             .await
             .is_none()
     );
+}
+
+#[test]
+fn detects_claude_and_agy_skills_and_routes_to_skill_station() {
+    let folders = vec![PathBuf::from("/home/ty/project")];
+
+    // Claude Code `Skill` tool
+    let claude_args = json!({ "skill": "/impeccable" });
+    assert_eq!(
+        extract_skill_name("Skill", Some(&claude_args)),
+        Some("impeccable".to_string())
+    );
+    assert_eq!(
+        classify_tool_station("Skill", Some(&claude_args), &folders),
+        StationKind::Skill("impeccable".to_string())
+    );
+    assert_eq!(
+        summarize_tool_call("Skill", Some(&claude_args)),
+        "skill: impeccable"
+    );
+
+    // Antigravity file-based `SKILL.md` read
+    let agy_args = json!({
+        "Path": "/home/ty/Documents/Agent Lab/.agent/skills/impeccable/SKILL.md"
+    });
+    assert_eq!(
+        extract_skill_name("read_file", Some(&agy_args)),
+        Some("impeccable".to_string())
+    );
+    assert_eq!(
+        classify_tool_station("read_file", Some(&agy_args), &folders),
+        StationKind::Skill("impeccable".to_string())
+    );
+    assert_eq!(
+        summarize_tool_call("read_file", Some(&agy_args)),
+        "skill: impeccable"
+    );
+
+    // Normal file reads are not skills
+    assert_eq!(
+        extract_skill_name("read_file", Some(&json!({ "Path": "/home/ty/project/README.md" }))),
+        None
+    );
+}
+
+#[test]
+fn parses_git_status_porcelain_branches_and_dirty_counts() {
+    let clean = "## main...origin/main\n";
+    let gs = parse_git_status_porcelain(clean);
+    assert!(gs.is_git_repo);
+    assert_eq!(gs.branch, "main");
+    assert_eq!(gs.dirty_count, 0);
+
+    let dirty = "## feat/canvas-upgrade...origin/feat/canvas-upgrade [ahead 2]\n M src/app.rs\n?? notes.txt\nA  new.rs\n";
+    let gs = parse_git_status_porcelain(dirty);
+    assert!(gs.is_git_repo);
+    assert_eq!(gs.branch, "feat/canvas-upgrade");
+    assert_eq!(gs.dirty_count, 3);
+
+    let detached = "## HEAD (no branch)\n M Cargo.toml\n";
+    let gs = parse_git_status_porcelain(detached);
+    assert!(gs.is_git_repo);
+    assert_eq!(gs.branch, "detached");
+    assert_eq!(gs.dirty_count, 1);
+
+    let unborn = "## No commits yet on main\n?? README.md\n";
+    let gs = parse_git_status_porcelain(unborn);
+    assert!(gs.is_git_repo);
+    assert_eq!(gs.branch, "main");
+    assert_eq!(gs.dirty_count, 1);
 }
