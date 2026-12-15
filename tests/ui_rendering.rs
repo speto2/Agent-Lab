@@ -130,6 +130,7 @@ fn agent_usage_tab_and_top_bar_render_finite_geometry_without_panicking() {
                         Some(&agy_quota),
                         Some(&claude_stats),
                         &[],
+                        0,
                     );
                     let _ = show_agent_window(
                         ctx,
@@ -144,6 +145,7 @@ fn agent_usage_tab_and_top_bar_render_finite_geometry_without_panicking() {
                         Some(&claude_stats),
                         &mut win_state,
                         None,
+                        &[],
                     );
                 });
 
@@ -261,7 +263,7 @@ fn theme_config_persists_in_sqlite_and_renders_canvas_sidebar_and_dialog() {
         ..Default::default()
     };
     let full_output = ctx.run(raw_input, |ctx| {
-        let _ = show_top_bar(ctx, true, false, true, &statuses, None, None, &[]);
+        let _ = show_top_bar(ctx, true, false, true, &statuses, None, None, &[], 0);
         let _ = show_sidebar(ctx, &labs, &agents, &statuses, &[], &[]);
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(theme::palette().bg_canvas))
@@ -663,6 +665,7 @@ fn rich_canvas_renders_expanded_and_collapsed_labs_across_zoom_levels() {
                         CanvasTelemetry {
                             usage_stats: Some(&usage_stats),
                             git_statuses: Some(&git_statuses),
+                            ..Default::default()
                         },
                     );
                 });
@@ -839,4 +842,211 @@ fn dialogs_default_to_standard_labs_and_linked_dirs_skip_the_command_lab() {
     let link = LabLink::new(a.id, cmd.id, LinkKind::SharedFolder, "", true);
     let map: HashMap<_, _> = labs.iter().map(|l| (l.id, l.clone())).collect();
     assert!(resolve_linked_dirs(a.id, &map, &[link]).is_empty());
+}
+
+// --- Phase 4: Actions tab, approval badges, auto-watch toggles ---
+
+fn rendered_texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {
+    fn walk(shape: &egui::Shape, out: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Text(t) => out.push(t.galley.text().to_string()),
+            egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    for s in shapes {
+        walk(&s.shape, &mut out);
+    }
+    out
+}
+
+fn frame_texts(ctx: &egui::Context, mut ui_fn: impl FnMut(&egui::Context)) -> Vec<String> {
+    let mut texts = Vec::new();
+    for _ in 0..3 {
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1400.0, 900.0),
+            )),
+            ..Default::default()
+        };
+        let out = ctx.run(raw_input, &mut ui_fn);
+        for prim in ctx.tessellate(out.shapes.clone(), out.pixels_per_point) {
+            assert!(prim.clip_rect.is_finite());
+        }
+        texts = rendered_texts(&out.shapes);
+    }
+    texts
+}
+
+#[test]
+fn actions_tab_lists_pending_applied_and_rejected_items_with_approve_buttons() {
+    use agent_lab::overseer::actions::OverseerAction;
+    use agent_lab::overseer::log::{ActionLogEntry, ActionStatus};
+
+    let cmd = Lab::new_command_lab(PathBuf::from("/tmp/cmd"), [0.0, 0.0]);
+    let eo = AgentConfig::new_env_overseer(cmd.id, Provider::Claude);
+    let log = vec![
+        ActionLogEntry::new(
+            eo.id,
+            OverseerAction::DeleteLab {
+                lab: "Old Lab".into(),
+            },
+            ActionStatus::Pending("deletes Lab \"Old Lab\"".into()),
+            &[],
+        ),
+        ActionLogEntry::new(
+            eo.id,
+            OverseerAction::SetScheduler { enabled: true },
+            ActionStatus::Applied("scheduler on".into()),
+            &[],
+        ),
+        ActionLogEntry::new(
+            eo.id,
+            OverseerAction::SetTheme {
+                preset: "Neon".into(),
+            },
+            ActionStatus::Rejected("unknown theme preset".into()),
+            &[],
+        ),
+    ];
+    let ctx = egui::Context::default();
+    let mut win_state = AgentWindowState {
+        active_tab: AgentTab::Actions,
+        ..Default::default()
+    };
+    let stats = AgentUsageStats::empty(eo.id);
+    let labs = vec![cmd.clone()];
+    let texts = frame_texts(&ctx, |ctx| {
+        let _ = show_agent_window(
+            ctx,
+            &eo,
+            &labs,
+            &AgentStatus::Idle,
+            &[],
+            &[],
+            &stats,
+            None,
+            &[],
+            None,
+            &mut win_state,
+            None,
+            &log,
+        );
+    });
+    let joined = texts.join("\n");
+    for needle in [
+        "Actions",
+        "Approve",
+        "Reject",
+        "DeleteLab Old Lab",
+        "SetScheduler on",
+        "unknown theme preset",
+    ] {
+        assert!(joined.contains(needle), "missing {needle:?} in:\n{joined}");
+    }
+
+    // Workers have no Actions tab.
+    let lab = Lab::new("A", PathBuf::from("/tmp/a"), [0.0, 0.0]);
+    let worker = AgentConfig::new(lab.id, "W", "r", Provider::Agy);
+    let mut ws = AgentWindowState::default();
+    let labs = vec![lab];
+    let texts = frame_texts(&ctx, |ctx| {
+        let _ = show_agent_window(
+            ctx,
+            &worker,
+            &labs,
+            &AgentStatus::Idle,
+            &[],
+            &[],
+            &stats,
+            None,
+            &[],
+            None,
+            &mut ws,
+            None,
+            &[],
+        );
+    });
+    assert!(!texts.iter().any(|t| t == "Actions"));
+}
+
+#[test]
+fn command_lab_dialog_has_global_auto_watch_and_no_delete_button() {
+    use agent_lab::ui::lab_dialog::{show_lab_dialog, LabDialogState};
+
+    let ctx = egui::Context::default();
+    let cmd = Lab::new_command_lab(PathBuf::from("/tmp"), [0.0, 0.0]);
+    let mut st = LabDialogState::edit_lab(cmd);
+    let texts = frame_texts(&ctx, |ctx| {
+        let _ = show_lab_dialog(ctx, &mut st, &[], true);
+    })
+    .join("\n");
+    assert!(!texts.contains("Delete Lab"), "{texts}");
+    assert!(texts.contains("Lab Overseer auto-watch (global default)"), "{texts}");
+
+    let ctx = egui::Context::default();
+    let lab = Lab::new("A", PathBuf::from("/tmp"), [0.0, 0.0]);
+    let mut st = LabDialogState::edit_lab(lab);
+    let texts = frame_texts(&ctx, |ctx| {
+        let _ = show_lab_dialog(ctx, &mut st, &[], true);
+    })
+    .join("\n");
+    assert!(texts.contains("Delete Lab"));
+    assert!(texts.contains("Auto-watch"));
+    assert!(texts.contains("Default (on)"));
+}
+
+#[test]
+fn top_bar_shows_the_pending_approval_count() {
+    let ctx = egui::Context::default();
+    let statuses = HashMap::new();
+    let texts = frame_texts(&ctx, |ctx| {
+        let _ = show_top_bar(ctx, true, false, false, &statuses, None, None, &[], 2);
+    })
+    .join("\n");
+    assert!(texts.contains("2 to approve"), "{texts}");
+    let texts = frame_texts(&ctx, |ctx| {
+        let _ = show_top_bar(ctx, true, false, false, &statuses, None, None, &[], 0);
+    })
+    .join("\n");
+    assert!(!texts.contains("to approve"));
+}
+
+#[test]
+fn saving_a_lab_keeps_live_kind_geometry_and_auto_watch_changed_elsewhere() {
+    use agent_lab::app::merge_saved_lab;
+    use agent_lab::model::LabKind;
+
+    let mut live = Lab::new("A", PathBuf::from("/tmp/a"), [10.0, 20.0]);
+    live.auto_watch = Some(false); // changed by an overseer while the dialog was open
+    let mut draft = live.clone();
+    draft.auto_watch = None; // the dialog's stale value (its baseline)
+    draft.canvas_pos = [0.0, 0.0];
+    draft.kind = LabKind::Command;
+    draft.notes = "edited".into();
+    let merged = merge_saved_lab(Some(&live), draft.clone(), None);
+    assert_eq!(merged.kind, LabKind::Standard);
+    assert_eq!(merged.canvas_pos, [10.0, 20.0]);
+    assert_eq!(merged.auto_watch, Some(false), "untouched toggle keeps live value");
+    assert_eq!(merged.notes, "edited");
+
+    // The user changed the toggle in the dialog: their value wins.
+    draft.auto_watch = Some(true);
+    assert_eq!(merge_saved_lab(Some(&live), draft, None).auto_watch, Some(true));
+
+    // The Command Lab keeps its generated name and folder.
+    let cmd = Lab::new_command_lab(PathBuf::from("/data/overseer"), [0.0, 0.0]);
+    let mut d = cmd.clone();
+    d.name = "Mine".into();
+    d.root_path = PathBuf::from("/elsewhere");
+    let m = merge_saved_lab(Some(&cmd), d, None);
+    assert_eq!(m.name, "Command Lab");
+    assert_eq!(m.root_path, PathBuf::from("/data/overseer"));
+
+    // New Labs are always Standard.
+    let mut fresh = Lab::new("N", PathBuf::from("/tmp/n"), [0.0, 0.0]);
+    fresh.kind = LabKind::Command;
+    assert_eq!(merge_saved_lab(None, fresh, None).kind, LabKind::Standard);
 }

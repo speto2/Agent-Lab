@@ -54,6 +54,7 @@ The CLIs (`claude -p`, `agy`) have no IPC back into the app. Their final text is
   - `SetTheme` sets `theme_dirty` and `theme_reapply`, which `update()` applies with `ctx`.
   - `forget_agent` clears the guard, feedback, offsets and log entries of a deleted agent.
 - **Action log** (`src/overseer/log.rs`): `ActionLogEntry` (`:40`, with `ActionStatus` and `LogTarget`) lives in memory only (`push_entries` keeps pending entries and caps the log at 300). Pending items do not survive a restart.
+- **Approval** (`AgentLabApp::resolve_pending_action`, `src/app.rs:362`): **Approve** calls `execute_action(.., approved = true)`, which re-resolves the action, so a target deleted meanwhile is rejected and never applied. **Reject** marks the entry rejected. Both post a `System` line and feed it back to the overseer's next turn. The pending count shows on the top bar (`N to approve`) and on the Command Lab header pill (`CanvasTelemetry::pending_approvals`). The global auto-watch default is toggled in the Command Lab's Lab dialog, and per-Lab overrides in each Standard Lab's dialog.
 
 ## Connected
 

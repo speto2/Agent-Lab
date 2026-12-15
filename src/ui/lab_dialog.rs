@@ -70,6 +70,9 @@ pub struct LabDialogState {
     pub folder_picker: Option<FolderPickerState>,
     /// CLI of the Lab Overseer created with a new Lab.
     pub lo_provider: Provider,
+    /// `lab.auto_watch` when the dialog opened, to tell a user edit from a
+    /// change made elsewhere meanwhile.
+    pub auto_watch_baseline: Option<bool>,
 }
 
 impl LabDialogState {
@@ -83,11 +86,13 @@ impl LabDialogState {
             error_msg: None,
             folder_picker: None,
             lo_provider: Provider::Claude,
+            auto_watch_baseline: None,
         }
     }
 
     pub fn edit_lab(lab: Lab) -> Self {
         let root_path_input = lab.root_path.display().to_string();
+        let auto_watch_baseline = lab.auto_watch;
         Self {
             is_new: false,
             lab,
@@ -96,6 +101,7 @@ impl LabDialogState {
             error_msg: None,
             folder_picker: None,
             lo_provider: Provider::Claude,
+            auto_watch_baseline,
         }
     }
 }
@@ -104,6 +110,8 @@ impl LabDialogState {
 pub enum LabDialogAction {
     SaveLab(Lab),
     DeleteLab(Uuid),
+    /// Global Lab Overseer auto-watch default (toggled in the Command Lab dialog).
+    SetGlobalAutoWatch(bool),
     Close,
 }
 
@@ -111,6 +119,7 @@ pub fn show_lab_dialog(
     ctx: &egui::Context,
     state: &mut LabDialogState,
     all_mcps: &[DiscoveredMcp],
+    global_auto_watch: bool,
 ) -> Option<LabDialogAction> {
     let mut action = None;
     let mut open = true;
@@ -171,6 +180,36 @@ pub fn show_lab_dialog(
                         });
                         }
                         ui.end_row();
+
+                        if is_command {
+                            ui.label("Auto-watch:");
+                            let mut on = global_auto_watch;
+                            if ui
+                                .checkbox(&mut on, "Lab Overseer auto-watch (global default)")
+                                .on_hover_text(
+                                    "Lab Overseers react on their own when a worker fails, needs \
+                                     approval or finishes a task they sent. Each Lab can override this.",
+                                )
+                                .changed()
+                            {
+                                action = Some(LabDialogAction::SetGlobalAutoWatch(on));
+                            }
+                            ui.end_row();
+                        } else {
+                            ui.label("Auto-watch:");
+                            ui.horizontal(|ui| {
+                                let default_label = format!(
+                                    "Default ({})",
+                                    if global_auto_watch { "on" } else { "off" }
+                                );
+                                ui.selectable_value(&mut state.lab.auto_watch, None, default_label);
+                                ui.selectable_value(&mut state.lab.auto_watch, Some(true), "On");
+                                ui.selectable_value(&mut state.lab.auto_watch, Some(false), "Off");
+                            })
+                            .response
+                            .on_hover_text("Whether this Lab's overseer reacts to worker events on its own");
+                            ui.end_row();
+                        }
 
                         if state.is_new {
                             ui.label("Lab Overseer CLI:");

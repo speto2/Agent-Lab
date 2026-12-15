@@ -92,6 +92,8 @@ impl CanvasCamera {
 pub struct CanvasTelemetry<'a> {
     pub usage_stats: Option<&'a HashMap<Uuid, AgentUsageStats>>,
     pub git_statuses: Option<&'a HashMap<Uuid, LabGitStatus>>,
+    /// Overseer actions waiting for approval (badge on the Command Lab header).
+    pub pending_approvals: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -520,6 +522,40 @@ pub fn show_world_canvas(
             let min_pills_x = header_rect.min.x + (eff_size[0] * 0.42) * camera.zoom;
             let pill_h = 17.0 * camera.zoom;
             let pill_y = header_rect.center().y - pill_h * 0.5;
+
+            // Priority 0: overseer actions waiting for approval (Command Lab)
+            if lab.is_command() && telemetry.pending_approvals > 0 {
+                let label = format!("{} to approve", telemetry.pending_approvals);
+                if let Some(prect) = draw_header_pill(
+                    &painter,
+                    right_used_x,
+                    min_pills_x,
+                    pill_y,
+                    pill_h,
+                    &label,
+                    pal.color_warn,
+                    lab_pointer,
+                    camera.zoom,
+                ) {
+                    header_control_rects.push(prect);
+                    right_used_x = prect.min.x - 5.0 * camera.zoom;
+                    if let (Some(p), Some(eo)) = (
+                        lab_pointer,
+                        lab_agents
+                            .iter()
+                            .find(|a| a.kind == crate::model::AgentKind::EnvOverseer),
+                    ) {
+                        if prect.contains(p) {
+                            hover_tooltip =
+                                Some("Overseer actions waiting for your approval".to_string());
+                            if response.clicked() && !consumed_click {
+                                actions.push(CanvasAction::OpenAgent(eo.id));
+                                consumed_click = true;
+                            }
+                        }
+                    }
+                }
+            }
 
             // Priority 1: NeedsApproval clickable badge
             if let Some(&first_blocked) = approval_agents.first() {

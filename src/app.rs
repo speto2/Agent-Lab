@@ -129,6 +129,35 @@ pub fn merge_saved_agent(
     updated
 }
 
+/// Applies a Lab saved in the Lab dialog on top of the live Lab.
+///
+/// The dialog is non-modal and edits a snapshot: canvas geometry and
+/// collapse state may have changed on the canvas meanwhile, and an overseer
+/// may have changed `auto_watch`. Those live values are kept unless the user
+/// edited them in the dialog (`auto_watch_baseline` is the value it opened
+/// with). The kind is never edited there, and the Command Lab keeps its
+/// generated name and folder. A new Lab (`existing` is `None`) is Standard.
+pub fn merge_saved_lab(existing: Option<&Lab>, mut draft: Lab, auto_watch_baseline: Option<bool>) -> Lab {
+    match existing {
+        Some(live) => {
+            draft.canvas_pos = live.canvas_pos;
+            draft.canvas_size = live.canvas_size;
+            draft.collapsed = live.collapsed;
+            draft.kind = live.kind;
+            if draft.auto_watch == auto_watch_baseline {
+                draft.auto_watch = live.auto_watch;
+            }
+            if live.is_command() {
+                draft.name = live.name.clone();
+                draft.root_path = live.root_path.clone();
+                draft.auto_watch = None;
+            }
+        }
+        None => draft.kind = crate::model::LabKind::Standard,
+    }
+    draft
+}
+
 pub struct AgentLabApp {
     store: Store,
     runtime: RuntimeHandle,
@@ -299,39 +328,80 @@ impl AgentLabApp {
             .unwrap_or_else(|| "?".to_string())
     }
 
-    /// Parses and applies the actions in an overseer's final reply, logs them,
-    /// queues feedback for its next turn and carries out the effects.
-    fn handle_overseer_reply(&mut self, actor: Uuid, final_reply: &str) {
-        use crate::overseer::executor::{process_reply, OverseerWorld};
-        use crate::overseer::log::{push_entries, ActionLogEntry};
+    /// Runs `f` on the executor's view of the app state.
+    fn with_overseer_world<R>(
+        &mut self,
+        f: impl FnOnce(
+            &mut crate::overseer::executor::OverseerWorld<'_>,
+            &mut crate::overseer::guard::DispatchGuard,
+        ) -> R,
+    ) -> R {
         let live_terminals: HashSet<Uuid> = self
             .terminals
             .iter()
             .filter(|(_, t)| !t.has_exited())
             .map(|(id, _)| *id)
             .collect();
-        let report = {
-            let mut world = OverseerWorld {
-                store: &self.store,
-                labs: &mut self.labs,
-                agents: &mut self.agents,
-                links: &mut self.links,
-                workflows: &mut self.workflows,
-                statuses: &self.statuses,
-                live_terminals: &live_terminals,
-                scheduler_enabled: &mut self.scheduler_enabled,
-                auto_watch_default: &mut self.auto_watch_default,
-                theme: &mut self.theme_config,
-                command_root: &self.overseer_root,
-            };
-            process_reply(
-                &mut world,
-                &mut self.dispatch_guard,
-                actor,
-                final_reply,
-                Instant::now(),
-            )
+        let mut world = crate::overseer::executor::OverseerWorld {
+            store: &self.store,
+            labs: &mut self.labs,
+            agents: &mut self.agents,
+            links: &mut self.links,
+            workflows: &mut self.workflows,
+            statuses: &self.statuses,
+            live_terminals: &live_terminals,
+            scheduler_enabled: &mut self.scheduler_enabled,
+            auto_watch_default: &mut self.auto_watch_default,
+            theme: &mut self.theme_config,
+            command_root: &self.overseer_root,
         };
+        f(&mut world, &mut self.dispatch_guard)
+    }
+
+    /// Approves (re-validates and applies) or rejects a pending overseer action.
+    fn resolve_pending_action(&mut self, entry_id: Uuid, approve: bool) {
+        use crate::overseer::executor::{execute_action, ActionOutcome};
+        use crate::overseer::log::{target_of, ActionStatus};
+        let Some(idx) = self
+            .action_log
+            .iter()
+            .position(|e| e.id == entry_id && e.is_pending())
+        else {
+            return;
+        };
+        let entry = self.action_log[idx].clone();
+        let (outcome, effects) = if approve {
+            // The target may have changed or gone since the action was queued.
+            self.with_overseer_world(|world, guard| {
+                execute_action(world, guard, entry.actor, &entry.action, true, Instant::now())
+            })
+        } else {
+            (ActionOutcome::Rejected("rejected by the user".to_string()), Vec::new())
+        };
+        let line = match &outcome {
+            ActionOutcome::Applied(m) => format!("APPROVED AND APPLIED {}: {m}", entry.action.describe()),
+            ActionOutcome::Rejected(m) => format!("REJECTED {}: {m}", entry.action.describe()),
+            ActionOutcome::Pending(m) => format!("STILL PENDING {}: {m}", entry.action.describe()),
+        };
+        if let Some(e) = self.action_log.iter_mut().find(|e| e.id == entry_id) {
+            e.status = ActionStatus::from(outcome);
+            e.target = target_of(&effects);
+        }
+        if self.agents.iter().any(|a| a.id == entry.actor) {
+            self.push_system_message(entry.actor, line.clone());
+            self.pending_feedback.entry(entry.actor).or_default().push(line);
+        }
+        self.apply_overseer_effects(effects);
+    }
+
+    /// Parses and applies the actions in an overseer's final reply, logs them,
+    /// queues feedback for its next turn and carries out the effects.
+    fn handle_overseer_reply(&mut self, actor: Uuid, final_reply: &str) {
+        use crate::overseer::executor::process_reply;
+        use crate::overseer::log::{push_entries, ActionLogEntry};
+        let report = self.with_overseer_world(|world, guard| {
+            process_reply(world, guard, actor, final_reply, Instant::now())
+        });
         if report.results.is_empty() && report.parse_errors.is_empty() {
             return;
         }
@@ -1169,6 +1239,7 @@ impl eframe::App for AgentLabApp {
             self.agy_quota.as_ref(),
             self.claude_stats.as_ref(),
             &self.runs,
+            crate::overseer::log::pending_count(&self.action_log, None),
         );
         for act in top_actions {
             match act {
@@ -1199,6 +1270,19 @@ impl eframe::App for AgentLabApp {
                 }
                 TopBarAction::ToggleThemeSettings => {
                     self.theme_settings_open = !self.theme_settings_open;
+                }
+                TopBarAction::OpenApprovals => {
+                    let target = self
+                        .action_log
+                        .iter()
+                        .find(|e| e.is_pending())
+                        .map(|e| e.actor);
+                    if let Some(actor) = target {
+                        self.open_agent_window(actor);
+                        if let Some(st) = self.agent_window_states.get_mut(&actor) {
+                            st.active_tab = crate::ui::agent_window::AgentTab::Actions;
+                        }
+                    }
                 }
                 TopBarAction::SetSchedulerEnabled(val) => {
                     self.scheduler_enabled = val;
@@ -1280,6 +1364,10 @@ impl eframe::App for AgentLabApp {
                     CanvasTelemetry {
                         usage_stats: Some(&self.usage_stats),
                         git_statuses: Some(&self.git_statuses),
+                        pending_approvals: crate::overseer::log::pending_count(
+                            &self.action_log,
+                            None,
+                        ),
                     },
                 );
 
@@ -1364,6 +1452,7 @@ impl eframe::App for AgentLabApp {
                 self.claude_stats.as_ref(),
                 win_state,
                 self.terminals.get_mut(&agent_id),
+                &self.action_log,
             );
             collected_agent_actions.extend(a_acts);
         }
@@ -1445,30 +1534,37 @@ impl eframe::App for AgentLabApp {
                 AgentWindowAction::CloseTerminal(agent_id) => {
                     self.close_terminal(agent_id);
                 }
+                AgentWindowAction::ApproveAction(entry_id) => {
+                    self.resolve_pending_action(entry_id, true);
+                }
+                AgentWindowAction::RejectAction(entry_id) => {
+                    self.resolve_pending_action(entry_id, false);
+                }
+                AgentWindowAction::JumpToTarget(target) => match target {
+                    crate::overseer::log::LogTarget::Agent(id) => {
+                        if self.agents.iter().any(|a| a.id == id) {
+                            self.open_agent_window(id);
+                        }
+                    }
+                    crate::overseer::log::LogTarget::Lab(id) => {
+                        if let (Some(vp), Some(lab)) = (
+                            self.canvas_interaction.last_viewport,
+                            self.labs.iter().find(|l| l.id == id),
+                        ) {
+                            self.camera.focus_lab(vp, lab);
+                        }
+                    }
+                },
             }
         }
 
         // 7. Create/Edit Lab Dialog
         if let Some(mut dialog) = self.lab_dialog.take() {
-            match show_lab_dialog(ctx, &mut dialog, &self.mcps) {
-                Some(LabDialogAction::SaveLab(mut lab)) => {
-                    // The dialog is non-modal, so the lab may have been moved or
-                    // resized on the canvas since it was opened; keep that layout.
-                    // The kind is never edited there, and the Command Lab keeps
-                    // its generated name and folder.
-                    let is_new = !self.labs.iter().any(|l| l.id == lab.id);
-                    if let Some(existing) = self.labs.iter().find(|l| l.id == lab.id) {
-                        lab.canvas_pos = existing.canvas_pos;
-                        lab.canvas_size = existing.canvas_size;
-                        lab.collapsed = existing.collapsed;
-                        lab.kind = existing.kind;
-                        if existing.is_command() {
-                            lab.name = existing.name.clone();
-                            lab.root_path = existing.root_path.clone();
-                        }
-                    } else {
-                        lab.kind = crate::model::LabKind::Standard;
-                    }
+            match show_lab_dialog(ctx, &mut dialog, &self.mcps, self.auto_watch_default) {
+                Some(LabDialogAction::SaveLab(draft)) => {
+                    let existing = self.labs.iter().find(|l| l.id == draft.id);
+                    let is_new = existing.is_none();
+                    let lab = merge_saved_lab(existing, draft, dialog.auto_watch_baseline);
                     log_db("save lab", self.store.upsert_lab(&lab));
                     let lab_id = lab.id;
                     if let Some(existing) = self.labs.iter_mut().find(|l| l.id == lab.id) {
@@ -1487,6 +1583,14 @@ impl eframe::App for AgentLabApp {
                         Ok(()) => self.forget_lab(lab_id),
                         Err(e) => tracing::error!(%lab_id, "Failed to delete lab: {e}"),
                     }
+                }
+                Some(LabDialogAction::SetGlobalAutoWatch(on)) => {
+                    self.auto_watch_default = on;
+                    log_db(
+                        "save auto-watch default",
+                        self.store.set_auto_watch_default(on),
+                    );
+                    self.lab_dialog = Some(dialog);
                 }
                 Some(LabDialogAction::Close) => {}
                 None => {
