@@ -12,6 +12,14 @@ A native Linux desktop multi-agent workspace harness written in **Rust (`eframe`
 - **Floating Inspector & Chat Windows**: Click any avatar to open its draggable window with **Chat**, **Status & Activity**, **Usage & Stats** (including live `agy` 5h/weekly quota bars and Claude local stats), and **Config** tabs.
 - **Cross-Lab Visual Conduits**: Automatically visualizes Shared Folders, Manual Lab Links, and Multi-Agent Workflow Handoffs between Labs, with animated data packets traveling across conduits during handoffs.
 - **Workflows & Night Shift Scheduler**: One-click tasks, interval & 5-field cron schedules, and chained multi-agent handoffs (`{{input}}`, `{{prev.output}}`, `{{step.N.output}}`).
+- **Overseers**:
+  - **Command Lab and Environment Overseer (EO).** A protected **Command Lab** holds the EO. It is created on every launch if it is missing, and it cannot be deleted.
+  - **Lab Overseers (LOs).** Every Standard Lab gets an LO. You pick its CLI (`claude` or `agy`) when you create the Lab, and you can change the CLI of the EO and of any LO in its Config tab.
+  - **Actions.** Overseers act by ending a reply with a fenced `agentlab-actions` JSON block. The EO can create and edit Labs and agents, link Labs, send tasks, create and trigger workflows, and change the scheduler or theme. An LO sends tasks to its own workers and reports to the EO.
+  - **Approvals.** Deletes, unlinks and switches to `bypass` wait in the overseer's **Actions** tab until you approve them. The top bar and the Command Lab header show how many are waiting.
+  - **Loop guard.** A dispatch chain stops after 3 hops, and each overseer can send at most 10 tasks per minute.
+  - **Auto-watch.** An LO reacts on its own when a worker fails, waits for approval, or finishes a task the LO sent. Events are batched for 20 s. Turn this on or off for all Labs in the Command Lab dialog, or for one Lab in that Lab's dialog.
+  - **Knowledge pack.** `CLAUDE.md`, `.claude/skills/agent-lab/SKILL.md` and `memory.md` are written to the Command Lab folder (`~/.local/share/agentlab/overseer`).
 
 ## Quick Start
 ```bash
