@@ -6,7 +6,8 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use crate::model::{
-    AgentConfig, AgentUsageStats, AvatarShape, ChatMessage, EffortLevel, Lab, LabLink, LinkKind,
+    AgentConfig, AgentKind, AgentUsageStats, AvatarShape, ChatMessage, EffortLevel, Lab, LabKind,
+    LabLink, LinkKind,
     MessageRole, PermissionMode, Provider, RunStatus, StepRun, ToolCallRecord, Workflow,
     WorkflowRun, WorkflowStep, WorkflowTrigger,
 };
@@ -19,6 +20,23 @@ pub enum DbError {
     Json(#[from] serde_json::Error),
     #[error("Lock poisoned")]
     LockPoisoned,
+    /// The row is protected (Command Lab, Environment Overseer) and was not changed.
+    #[error("Protected: {0}")]
+    Protected(String),
+}
+
+/// `app_settings` key: global default for Lab Overseer auto-watch (`true` / `false`).
+pub const AUTO_WATCH_DEFAULT_KEY: &str = "overseer.auto_watch_default";
+/// `app_settings` key set by migration v5. While present, `ensure_overseers`
+/// gives every Standard Lab without a Lab Overseer one, then removes the key.
+pub const LO_BACKFILL_PENDING_KEY: &str = "overseer.lo_backfill_pending";
+
+/// Result of [`Store::ensure_overseers`].
+#[derive(Debug, Clone)]
+pub struct OverseerBootstrap {
+    pub command_lab_id: Uuid,
+    pub env_overseer_id: Uuid,
+    pub created_lab_overseers: Vec<Uuid>,
 }
 
 #[derive(Clone)]
@@ -188,7 +206,7 @@ impl Store {
         let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
         let mut stmt = conn.prepare(
             "SELECT id, name, root_path, extra_dirs_json, canvas_x, canvas_y, canvas_w, canvas_h,
-                    accent_rgb_json, pinned_mcps_json, notes, created_at, collapsed
+                    accent_rgb_json, pinned_mcps_json, notes, created_at, collapsed, kind, auto_watch
              FROM labs ORDER BY created_at ASC",
         )?;
         let rows = stmt.query_map([], |row| {
@@ -205,6 +223,8 @@ impl Store {
             let notes: String = row.get(10)?;
             let created_s: String = row.get(11)?;
             let collapsed: bool = row.get::<_, i64>(12).unwrap_or(0) != 0;
+            let kind_s: String = row.get(13)?;
+            let auto_watch: Option<i64> = row.get(14)?;
 
             Ok(Lab {
                 id: Uuid::parse_str(&id_s).unwrap_or_else(|_| Uuid::new_v4()),
@@ -220,6 +240,8 @@ impl Store {
                     .map(|dt| dt.with_timezone(&Utc))
                     .unwrap_or_else(|_| Utc::now()),
                 collapsed,
+                kind: LabKind::from_str_lossy(&kind_s),
+                auto_watch: auto_watch.map(|v| v != 0),
             })
         })?;
 
@@ -235,8 +257,8 @@ impl Store {
         conn.execute(
             "INSERT INTO labs (
                 id, name, root_path, extra_dirs_json, canvas_x, canvas_y, canvas_w, canvas_h,
-                accent_rgb_json, pinned_mcps_json, notes, created_at, collapsed
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                accent_rgb_json, pinned_mcps_json, notes, created_at, collapsed, kind, auto_watch
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
              ON CONFLICT(id) DO UPDATE SET
                 name=excluded.name,
                 root_path=excluded.root_path,
@@ -248,7 +270,9 @@ impl Store {
                 accent_rgb_json=excluded.accent_rgb_json,
                 pinned_mcps_json=excluded.pinned_mcps_json,
                 notes=excluded.notes,
-                collapsed=excluded.collapsed",
+                collapsed=excluded.collapsed,
+                kind=excluded.kind,
+                auto_watch=excluded.auto_watch",
             params![
                 lab.id.to_string(),
                 lab.name,
@@ -263,6 +287,8 @@ impl Store {
                 lab.notes,
                 lab.created_at.to_rfc3339(),
                 if lab.collapsed { 1i64 } else { 0i64 },
+                lab.kind.as_str(),
+                lab.auto_watch.map(|v| if v { 1i64 } else { 0i64 }),
             ],
         )?;
         Ok(())
@@ -271,10 +297,22 @@ impl Store {
     /// Deletes a Lab together with its links, its agents, and every agent's
     /// messages and usage stats, in one transaction. Workflows attached to the
     /// Lab are kept but detached (their `lab_id` becomes NULL).
+    ///
+    /// Refuses the Command Lab with [`DbError::Protected`].
     pub fn delete_lab(&self, lab_id: Uuid) -> Result<(), DbError> {
         let mut conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
-        let tx = conn.transaction()?;
         let id = lab_id.to_string();
+        let kind: Option<String> = conn
+            .query_row("SELECT kind FROM labs WHERE id = ?1", params![&id], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        if kind.as_deref().map(LabKind::from_str_lossy) == Some(LabKind::Command) {
+            return Err(DbError::Protected(
+                "the Command Lab cannot be deleted".to_string(),
+            ));
+        }
+        let tx = conn.transaction()?;
         tx.execute(
             "DELETE FROM messages WHERE agent_id IN (SELECT id FROM agents WHERE lab_id = ?1)",
             params![&id],
@@ -367,7 +405,7 @@ impl Store {
         let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
         let mut stmt = conn.prepare(
             "SELECT id, lab_id, name, role, provider, model, permission_mode, effort,
-                    system_prompt, extra_dirs_json, avatar_rgb_json, avatar_shape, session_id, created_at
+                    system_prompt, extra_dirs_json, avatar_rgb_json, avatar_shape, session_id, created_at, kind
              FROM agents ORDER BY created_at ASC",
         )?;
         let rows = stmt.query_map([], |row| {
@@ -385,6 +423,7 @@ impl Store {
             let shape_s: String = row.get(11)?;
             let session_id: Option<String> = row.get(12)?;
             let created_s: String = row.get(13)?;
+            let kind_s: String = row.get(14)?;
 
             let effort = effort_s
                 .as_deref()
@@ -408,6 +447,7 @@ impl Store {
                 created_at: DateTime::parse_from_rfc3339(&created_s)
                     .map(|dt| dt.with_timezone(&Utc))
                     .unwrap_or_else(|_| Utc::now()),
+                kind: AgentKind::from_str_lossy(&kind_s),
             })
         })?;
 
@@ -428,8 +468,8 @@ impl Store {
         conn.execute(
             "INSERT INTO agents (
                 id, lab_id, name, role, provider, model, permission_mode, effort,
-                system_prompt, extra_dirs_json, avatar_rgb_json, avatar_shape, session_id, created_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                system_prompt, extra_dirs_json, avatar_rgb_json, avatar_shape, session_id, created_at, kind
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
              ON CONFLICT(id) DO UPDATE SET
                 lab_id=excluded.lab_id,
                 name=excluded.name,
@@ -442,7 +482,8 @@ impl Store {
                 extra_dirs_json=excluded.extra_dirs_json,
                 avatar_rgb_json=excluded.avatar_rgb_json,
                 avatar_shape=excluded.avatar_shape,
-                session_id=excluded.session_id",
+                session_id=excluded.session_id,
+                kind=excluded.kind",
             params![
                 agent.id.to_string(),
                 agent.lab_id.to_string(),
@@ -458,6 +499,7 @@ impl Store {
                 serde_json::to_string(&agent.avatar_shape)?,
                 agent.session_id,
                 agent.created_at.to_rfc3339(),
+                agent.kind.as_str(),
             ],
         )?;
         Ok(())
@@ -476,10 +518,22 @@ impl Store {
         Ok(())
     }
 
+    /// Deletes an agent with its messages and usage stats.
+    /// Refuses the Environment Overseer with [`DbError::Protected`].
     pub fn delete_agent(&self, agent_id: Uuid) -> Result<(), DbError> {
         let mut conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
-        let tx = conn.transaction()?;
         let id = agent_id.to_string();
+        let kind: Option<String> = conn
+            .query_row("SELECT kind FROM agents WHERE id = ?1", params![&id], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        if kind.as_deref().map(AgentKind::from_str_lossy) == Some(AgentKind::EnvOverseer) {
+            return Err(DbError::Protected(
+                "the Environment Overseer cannot be deleted".to_string(),
+            ));
+        }
+        let tx = conn.transaction()?;
         tx.execute("DELETE FROM messages WHERE agent_id = ?1", params![&id])?;
         tx.execute("DELETE FROM usage_stats WHERE agent_id = ?1", params![&id])?;
         tx.execute("DELETE FROM agents WHERE id = ?1", params![&id])?;
@@ -836,6 +890,141 @@ impl Store {
         )?;
         Ok(())
     }
+
+    pub fn delete_setting(&self, key: &str) -> Result<(), DbError> {
+        let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
+        conn.execute("DELETE FROM app_settings WHERE key = ?1", params![key])?;
+        Ok(())
+    }
+
+    /// Global Lab Overseer auto-watch default. ON unless set to `false`.
+    pub fn auto_watch_default(&self) -> bool {
+        self.get_setting(AUTO_WATCH_DEFAULT_KEY)
+            .ok()
+            .flatten()
+            .map(|v| v != "false")
+            .unwrap_or(true)
+    }
+
+    pub fn set_auto_watch_default(&self, on: bool) -> Result<(), DbError> {
+        self.set_setting(AUTO_WATCH_DEFAULT_KEY, if on { "true" } else { "false" })
+    }
+
+    /// Makes the overseer layout hold. Idempotent; run at startup after
+    /// [`Store::bootstrap_if_empty`].
+    ///
+    /// - Exactly one Command Lab, named "Command Lab" and rooted at
+    ///   `overseer_root` (the folder is created). Extra Command Labs (oldest
+    ///   kept) become Standard Labs.
+    /// - Exactly one Environment Overseer, in the Command Lab. Extra EOs become
+    ///   Workers. A missing EO is created (`claude`, `Plan`).
+    /// - Lab Overseer backfill runs only while [`LO_BACKFILL_PENDING_KEY`] is
+    ///   set (by migration v5), so an LO the user deletes later stays deleted.
+    ///   At most one LO per Lab is kept; extras become Workers.
+    pub fn ensure_overseers(&self, overseer_root: &Path) -> Result<OverseerBootstrap, DbError> {
+        if let Err(e) = std::fs::create_dir_all(overseer_root) {
+            tracing::warn!("Could not create overseer folder {}: {e}", overseer_root.display());
+        }
+        let labs = self.load_all_labs()?;
+
+        // 1. Command Lab singleton (load order is oldest first).
+        let mut command: Option<Lab> = None;
+        for lab in labs.iter().filter(|l| l.is_command()) {
+            if command.is_none() {
+                command = Some(lab.clone());
+            } else {
+                let mut demoted = lab.clone();
+                demoted.kind = LabKind::Standard;
+                demoted.name = format!("{} (former Command Lab)", demoted.name);
+                self.upsert_lab(&demoted)?;
+            }
+        }
+        let command = match command {
+            Some(mut c) => {
+                if c.root_path != overseer_root || c.name != crate::model::COMMAND_LAB_NAME {
+                    c.root_path = overseer_root.to_path_buf();
+                    c.name = crate::model::COMMAND_LAB_NAME.to_string();
+                    self.upsert_lab(&c)?;
+                }
+                c
+            }
+            None => {
+                let mut c = Lab::new_command_lab(overseer_root.to_path_buf(), [0.0, 0.0]);
+                let standard: Vec<&Lab> = labs.iter().filter(|l| !l.is_command()).collect();
+                if !standard.is_empty() {
+                    let min_x = standard
+                        .iter()
+                        .map(|l| l.canvas_pos[0])
+                        .fold(f32::INFINITY, f32::min);
+                    let min_y = standard
+                        .iter()
+                        .map(|l| l.canvas_pos[1])
+                        .fold(f32::INFINITY, f32::min);
+                    c.canvas_pos = [min_x - c.canvas_size[0] - 120.0, min_y];
+                } else {
+                    c.canvas_pos = [80.0, 90.0];
+                }
+                self.upsert_lab(&c)?;
+                c
+            }
+        };
+
+        // 2. Environment Overseer singleton, living in the Command Lab.
+        let agents = self.load_all_agents()?;
+        let mut eo: Option<AgentConfig> = None;
+        for a in agents.iter().filter(|a| a.kind == AgentKind::EnvOverseer) {
+            if eo.is_none() {
+                eo = Some(a.clone());
+            } else {
+                let mut demoted = a.clone();
+                demoted.kind = AgentKind::Worker;
+                self.upsert_agent(&demoted)?;
+            }
+        }
+        let eo = match eo {
+            Some(mut e) => {
+                if e.lab_id != command.id {
+                    e.lab_id = command.id;
+                    e.session_id = None;
+                    self.upsert_agent(&e)?;
+                }
+                e
+            }
+            None => {
+                let e = AgentConfig::new_env_overseer(command.id, crate::model::Provider::Claude);
+                self.upsert_agent(&e)?;
+                e
+            }
+        };
+
+        // 3. At most one LO per Lab; one-time backfill.
+        let agents = self.load_all_agents()?;
+        let mut lo_labs = std::collections::HashSet::new();
+        for a in agents.iter().filter(|a| a.kind == AgentKind::LabOverseer) {
+            if !lo_labs.insert(a.lab_id) {
+                let mut demoted = a.clone();
+                demoted.kind = AgentKind::Worker;
+                self.upsert_agent(&demoted)?;
+            }
+        }
+        let mut created = Vec::new();
+        if self.get_setting(LO_BACKFILL_PENDING_KEY)?.is_some() {
+            for lab in self.load_all_labs()?.iter().filter(|l| !l.is_command()) {
+                if !lo_labs.contains(&lab.id) {
+                    let lo = AgentConfig::new_lab_overseer(lab.id, crate::model::Provider::Claude);
+                    self.upsert_agent(&lo)?;
+                    created.push(lo.id);
+                }
+            }
+            self.delete_setting(LO_BACKFILL_PENDING_KEY)?;
+        }
+
+        Ok(OverseerBootstrap {
+            command_lab_id: command.id,
+            env_overseer_id: eo.id,
+            created_lab_overseers: created,
+        })
+    }
 }
 
 // --- Schema migrations ---
@@ -858,6 +1047,20 @@ pub const MIGRATIONS: &[Migration] = &[
     |c| add_column_if_missing(c, "workflows", "lab_id", "TEXT"),
     // v3: collapsible Lab card state on canvas.
     |c| add_column_if_missing(c, "labs", "collapsed", "INTEGER NOT NULL DEFAULT 0"),
+    // v4: Lab kind (`standard` / `command`).
+    |c| add_column_if_missing(c, "labs", "kind", "TEXT NOT NULL DEFAULT 'standard'"),
+    // v5: agent kind (`worker` / `lab_overseer` / `env_overseer`), and mark the
+    // one-time Lab Overseer backfill as pending (see `Store::ensure_overseers`).
+    |c| {
+        add_column_if_missing(c, "agents", "kind", "TEXT NOT NULL DEFAULT 'worker'")?;
+        c.execute(
+            "INSERT OR IGNORE INTO app_settings (key, value) VALUES (?1, '1')",
+            params![LO_BACKFILL_PENDING_KEY],
+        )?;
+        Ok(())
+    },
+    // v6: per-Lab auto-watch override (NULL = follow the global default).
+    |c| add_column_if_missing(c, "labs", "auto_watch", "INTEGER"),
 ];
 
 fn read_user_version(conn: &Connection) -> rusqlite::Result<u32> {

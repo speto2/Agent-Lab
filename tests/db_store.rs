@@ -503,7 +503,10 @@ fn v3_migration_upgrades_pre_v3_labs_and_round_trips_collapsed() {
     }
 
     let store = Store::open(&path).unwrap();
-    assert_eq!(store.schema_version().unwrap(), 3);
+    assert_eq!(
+        store.schema_version().unwrap() as usize,
+        agent_lab::db::MIGRATIONS.len()
+    );
     let mut loaded = store.load_all_labs().unwrap();
     assert_eq!(loaded.len(), 1);
     assert_eq!(loaded[0].name, "Legacy Lab");
@@ -516,4 +519,269 @@ fn v3_migration_upgrades_pre_v3_labs_and_round_trips_collapsed() {
 
     drop(store);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// --- Overseer: Command Lab, Environment Overseer, Lab Overseers (Phase 1) ---
+
+use agent_lab::db::{DbError, LO_BACKFILL_PENDING_KEY};
+use agent_lab::model::{AgentKind, LabKind, PermissionMode};
+
+fn overseer_root() -> PathBuf {
+    std::env::temp_dir().join(format!("agent-lab-overseer-{}", uuid::Uuid::new_v4()))
+}
+
+#[test]
+fn lab_kind_auto_watch_and_agent_kind_round_trip() {
+    let store = Store::open_in_memory().unwrap();
+    let mut lab = Lab::new("Std", PathBuf::from("/tmp/std"), [0.0, 0.0]);
+    assert_eq!(lab.kind, LabKind::Standard);
+    assert_eq!(lab.auto_watch, None);
+    lab.auto_watch = Some(false);
+    store.upsert_lab(&lab).unwrap();
+    let mut cmd = Lab::new_command_lab(PathBuf::from("/tmp/cmd"), [0.0, 0.0]);
+    cmd.auto_watch = Some(true);
+    store.upsert_lab(&cmd).unwrap();
+
+    let labs = store.load_all_labs().unwrap();
+    let std_l = labs.iter().find(|l| l.id == lab.id).unwrap();
+    let cmd_l = labs.iter().find(|l| l.id == cmd.id).unwrap();
+    assert_eq!(std_l.kind, LabKind::Standard);
+    assert_eq!(std_l.auto_watch, Some(false));
+    assert_eq!(cmd_l.kind, LabKind::Command);
+    assert_eq!(cmd_l.auto_watch, Some(true));
+
+    let mut a = AgentConfig::new(lab.id, "W", "r", Provider::Agy);
+    assert_eq!(a.kind, AgentKind::Worker);
+    store.upsert_agent(&a).unwrap();
+    a.kind = AgentKind::LabOverseer;
+    store.upsert_agent(&a).unwrap();
+    assert_eq!(store.load_all_agents().unwrap()[0].kind, AgentKind::LabOverseer);
+
+    // auto_watch can be cleared back to "follow global default".
+    let mut std2 = std_l.clone();
+    std2.auto_watch = None;
+    store.upsert_lab(&std2).unwrap();
+    let again = store.load_all_labs().unwrap();
+    assert_eq!(again.iter().find(|l| l.id == lab.id).unwrap().auto_watch, None);
+}
+
+#[test]
+fn ensure_overseers_creates_command_lab_and_eo_once() {
+    let store = Store::open_in_memory().unwrap();
+    store.bootstrap_if_empty(PathBuf::from("/tmp")).unwrap();
+    let root = overseer_root();
+
+    let first = store.ensure_overseers(&root).unwrap();
+    let second = store.ensure_overseers(&root).unwrap();
+    assert_eq!(first.command_lab_id, second.command_lab_id);
+    assert_eq!(first.env_overseer_id, second.env_overseer_id);
+    assert!(root.is_dir(), "overseer root folder is created");
+
+    let labs = store.load_all_labs().unwrap();
+    let cmds: Vec<_> = labs.iter().filter(|l| l.kind == LabKind::Command).collect();
+    assert_eq!(cmds.len(), 1);
+    assert_eq!(cmds[0].name, "Command Lab");
+    assert_eq!(cmds[0].root_path, root);
+    let main = labs.iter().find(|l| l.kind == LabKind::Standard).unwrap();
+    assert!(
+        cmds[0].canvas_pos[0] + cmds[0].canvas_size[0] <= main.canvas_pos[0],
+        "Command Lab sits left of the existing Labs"
+    );
+
+    let agents = store.load_all_agents().unwrap();
+    let eos: Vec<_> = agents
+        .iter()
+        .filter(|a| a.kind == AgentKind::EnvOverseer)
+        .collect();
+    assert_eq!(eos.len(), 1);
+    assert_eq!(eos[0].lab_id, cmds[0].id);
+    assert_eq!(eos[0].provider, Provider::Claude);
+    assert_eq!(eos[0].permission_mode, PermissionMode::Plan);
+    assert_eq!(
+        agents.iter().filter(|a| a.lab_id == cmds[0].id).count(),
+        1,
+        "Command Lab holds only the EO"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn ensure_overseers_backfills_los_once_and_keeps_deleted_lo_deleted() {
+    let store = Store::open_in_memory().unwrap();
+    let a = Lab::new("A", PathBuf::from("/tmp/a"), [0.0, 0.0]);
+    let b = Lab::new("B", PathBuf::from("/tmp/b"), [600.0, 0.0]);
+    store.upsert_lab(&a).unwrap();
+    store.upsert_lab(&b).unwrap();
+    assert_eq!(
+        store.get_setting(LO_BACKFILL_PENDING_KEY).unwrap().as_deref(),
+        Some("1"),
+        "migration v5 marks the backfill as pending"
+    );
+    let root = overseer_root();
+
+    let report = store.ensure_overseers(&root).unwrap();
+    assert_eq!(report.created_lab_overseers.len(), 2);
+    assert_eq!(store.get_setting(LO_BACKFILL_PENDING_KEY).unwrap(), None);
+    let los = |s: &Store| -> Vec<AgentConfig> {
+        s.load_all_agents()
+            .unwrap()
+            .into_iter()
+            .filter(|x| x.kind == AgentKind::LabOverseer)
+            .collect()
+    };
+    let current = los(&store);
+    assert_eq!(current.len(), 2);
+    assert!(current.iter().any(|x| x.lab_id == a.id));
+    assert!(current.iter().any(|x| x.lab_id == b.id));
+
+    // The user deletes A's LO on purpose: a restart must not bring it back.
+    let a_lo = current.iter().find(|x| x.lab_id == a.id).unwrap().id;
+    store.delete_agent(a_lo).unwrap();
+    let report = store.ensure_overseers(&root).unwrap();
+    assert!(report.created_lab_overseers.is_empty());
+    assert_eq!(los(&store).len(), 1);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn ensure_overseers_repairs_duplicate_command_labs_and_eos() {
+    let store = Store::open_in_memory().unwrap();
+    let root = overseer_root();
+    let c1 = Lab::new_command_lab(root.clone(), [0.0, 0.0]);
+    let mut c2 = Lab::new_command_lab(root.clone(), [0.0, 0.0]);
+    c2.created_at = c1.created_at + chrono::Duration::seconds(5);
+    store.upsert_lab(&c1).unwrap();
+    store.upsert_lab(&c2).unwrap();
+    let e1 = AgentConfig::new_env_overseer(c1.id, Provider::Claude);
+    let mut e2 = AgentConfig::new_env_overseer(c2.id, Provider::Agy);
+    e2.created_at = e1.created_at + chrono::Duration::seconds(5);
+    store.upsert_agent(&e1).unwrap();
+    store.upsert_agent(&e2).unwrap();
+
+    let report = store.ensure_overseers(&root).unwrap();
+    assert_eq!(report.command_lab_id, c1.id, "oldest Command Lab is kept");
+    assert_eq!(report.env_overseer_id, e1.id, "oldest EO is kept");
+    let labs = store.load_all_labs().unwrap();
+    assert_eq!(labs.iter().filter(|l| l.kind == LabKind::Command).count(), 1);
+    let agents = store.load_all_agents().unwrap();
+    assert_eq!(
+        agents.iter().filter(|a| a.kind == AgentKind::EnvOverseer).count(),
+        1
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn delete_lab_refuses_command_lab_and_delete_agent_refuses_eo() {
+    let store = Store::open_in_memory().unwrap();
+    let root = overseer_root();
+    let report = store.ensure_overseers(&root).unwrap();
+    assert!(matches!(
+        store.delete_lab(report.command_lab_id),
+        Err(DbError::Protected(_))
+    ));
+    assert!(matches!(
+        store.delete_agent(report.env_overseer_id),
+        Err(DbError::Protected(_))
+    ));
+    assert_eq!(store.load_all_labs().unwrap().len(), 1);
+    assert_eq!(store.load_all_agents().unwrap().len(), 1);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn delete_lab_on_standard_lab_removes_its_lab_overseer() {
+    let store = Store::open_in_memory().unwrap();
+    let lab = Lab::new("A", PathBuf::from("/tmp/a"), [0.0, 0.0]);
+    store.upsert_lab(&lab).unwrap();
+    let root = overseer_root();
+    store.ensure_overseers(&root).unwrap();
+    assert!(store
+        .load_all_agents()
+        .unwrap()
+        .iter()
+        .any(|a| a.kind == AgentKind::LabOverseer && a.lab_id == lab.id));
+    store.delete_lab(lab.id).unwrap();
+    assert!(!store
+        .load_all_agents()
+        .unwrap()
+        .iter()
+        .any(|a| a.kind == AgentKind::LabOverseer));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn v3_database_upgrades_to_v6_with_defaults_and_backfills_once() {
+    use rusqlite::Connection;
+
+    let dir = std::env::temp_dir().join(format!("agent-lab-v6-test-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("agent_lab.db");
+    let lab = Lab::new("Legacy", PathBuf::from("/tmp/legacy"), [20.0, 30.0]);
+    let agent = AgentConfig::new(lab.id, "Old", "r", Provider::Agy);
+    {
+        // A database written by the previous build (schema v3).
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE labs (id TEXT PRIMARY KEY, name TEXT NOT NULL, root_path TEXT NOT NULL,
+                extra_dirs_json TEXT NOT NULL, canvas_x REAL NOT NULL, canvas_y REAL NOT NULL,
+                canvas_w REAL NOT NULL, canvas_h REAL NOT NULL, accent_rgb_json TEXT NOT NULL,
+                pinned_mcps_json TEXT NOT NULL, notes TEXT NOT NULL, created_at TEXT NOT NULL,
+                collapsed INTEGER NOT NULL DEFAULT 0);
+             CREATE TABLE agents (id TEXT PRIMARY KEY, lab_id TEXT NOT NULL, name TEXT NOT NULL,
+                role TEXT NOT NULL, provider TEXT NOT NULL, model TEXT, permission_mode TEXT NOT NULL,
+                effort TEXT, system_prompt TEXT NOT NULL, extra_dirs_json TEXT NOT NULL,
+                avatar_rgb_json TEXT NOT NULL, avatar_shape TEXT NOT NULL, session_id TEXT,
+                created_at TEXT NOT NULL);
+             CREATE TABLE workflows (id TEXT PRIMARY KEY, name TEXT NOT NULL, description TEXT NOT NULL,
+                enabled INTEGER NOT NULL, trigger_json TEXT NOT NULL, steps_json TEXT NOT NULL,
+                last_run_at TEXT, next_run_at TEXT, created_at TEXT NOT NULL, lab_id TEXT);
+             PRAGMA user_version = 3;",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO labs VALUES (?1, 'Legacy', '/tmp/legacy', '[]', 20.0, 30.0, 520.0, 360.0,
+                '[56,189,248]', '[]', '', ?2, 0)",
+            rusqlite::params![lab.id.to_string(), lab.created_at.to_rfc3339()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO agents VALUES (?1, ?2, 'Old', 'r', 'agy', NULL, 'accept_edits', NULL, '',
+                '[]', '[1,2,3]', '\"Hexagon\"', NULL, ?3)",
+            rusqlite::params![
+                agent.id.to_string(),
+                lab.id.to_string(),
+                agent.created_at.to_rfc3339()
+            ],
+        )
+        .unwrap();
+    }
+
+    let store = Store::open(&path).unwrap();
+    assert_eq!(store.schema_version().unwrap(), 6);
+    let labs = store.load_all_labs().unwrap();
+    assert_eq!(labs[0].kind, LabKind::Standard);
+    assert_eq!(labs[0].auto_watch, None);
+    assert_eq!(store.load_all_agents().unwrap()[0].kind, AgentKind::Worker);
+
+    let root = dir.join("overseer");
+    let report = store.ensure_overseers(&root).unwrap();
+    assert_eq!(report.created_lab_overseers.len(), 1);
+    drop(store);
+
+    // Reopening runs no migration again and does not backfill again.
+    let store = Store::open(&path).unwrap();
+    let report = store.ensure_overseers(&root).unwrap();
+    assert!(report.created_lab_overseers.is_empty());
+    assert_eq!(store.load_all_agents().unwrap().len(), 3, "Old + LO + EO");
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn auto_watch_default_setting_defaults_to_on() {
+    let store = Store::open_in_memory().unwrap();
+    assert!(store.auto_watch_default());
+    store.set_auto_watch_default(false).unwrap();
+    assert!(!store.auto_watch_default());
 }

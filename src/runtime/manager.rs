@@ -514,7 +514,7 @@ fn spawn_git_status_poll(
     tokio::spawn(async move {
         let labs = store.load_all_labs().unwrap_or_default();
         let mut by_path: HashMap<std::path::PathBuf, Vec<Uuid>> = HashMap::new();
-        for lab in labs {
+        for lab in labs.into_iter().filter(|l| !l.is_command()) {
             by_path.entry(lab.root_path).or_default().push(lab.id);
         }
 

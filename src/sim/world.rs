@@ -519,7 +519,7 @@ pub fn collect_linked_dirs_for_lab(
     let mut out = Vec::new();
     for link in links {
         if link.share_workspace_dir && link.from_lab_id == lab_id {
-            if let Some(target) = labs_map.get(&link.to_lab_id) {
+            if let Some(target) = labs_map.get(&link.to_lab_id).filter(|l| !l.is_command()) {
                 if !out.contains(&target.root_path) {
                     out.push(target.root_path.clone());
                 }
@@ -835,6 +835,10 @@ pub fn derive_effective_conduits(
         for j in (i + 1)..labs.len() {
             let a = &labs[i];
             let b = &labs[j];
+            // The Command Lab's folder is the overseer's own, never a shared workspace.
+            if a.is_command() || b.is_command() {
+                continue;
+            }
             let a_folders = a.all_folders();
             let b_folders = b.all_folders();
             let shared = a_folders.iter().find(|fa| b_folders.contains(fa));

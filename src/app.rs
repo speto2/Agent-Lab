@@ -109,6 +109,15 @@ pub fn merge_saved_agent(
     if !user_changed_permission {
         updated.permission_mode = existing.permission_mode;
     }
+    // The kind is never edited in the Config tab. Overseers stay in their Lab,
+    // and nothing moves into the Command Lab (it holds only the EO).
+    updated.kind = existing.kind;
+    let target_is_command = labs
+        .iter()
+        .any(|l| l.id == updated.lab_id && l.is_command());
+    if existing.is_overseer() || target_is_command {
+        updated.lab_id = existing.lab_id;
+    }
     let root_of = |id: Uuid| labs.iter().find(|l| l.id == id).map(|l| &l.root_path);
     updated.session_id = existing.session_id.clone();
     let provider_changed = existing.provider != updated.provider;
@@ -770,8 +779,70 @@ impl AgentLabApp {
         }
     }
 
+    /// Drops a deleted Lab from memory: its agents, links, git status, and
+    /// references held by workflows and open dialogs. The caller deletes the row.
+    fn forget_lab(&mut self, lab_id: Uuid) {
+        self.labs.retain(|l| l.id != lab_id);
+        self.git_statuses.remove(&lab_id);
+        self.links
+            .retain(|lk| lk.from_lab_id != lab_id && lk.to_lab_id != lab_id);
+        let removed_agents: Vec<Uuid> = self
+            .agents
+            .iter()
+            .filter(|a| a.lab_id == lab_id)
+            .map(|a| a.id)
+            .collect();
+        for aid in removed_agents {
+            self.forget_agent(aid);
+        }
+        for wf in self.workflows.iter_mut() {
+            if wf.lab_id == Some(lab_id) {
+                wf.lab_id = None;
+            }
+        }
+        if let Some(draft) = self.workflow_panel_state.draft.as_mut() {
+            if draft.lab_id == Some(lab_id) {
+                draft.lab_id = None;
+            }
+        }
+        // Non-modal dialogs may still point at the deleted lab.
+        if let Some(d) = self.add_agent_dialog.as_mut() {
+            if d.agent.lab_id == lab_id {
+                match self.labs.iter().find(|l| !l.is_command()) {
+                    Some(l) => d.agent.lab_id = l.id,
+                    None => self.add_agent_dialog = None,
+                }
+            }
+        }
+        if let Some(d) = self.connect_labs_dialog.as_mut() {
+            if d.from_lab_id == Some(lab_id) {
+                d.from_lab_id = None;
+            }
+            if d.to_lab_id == Some(lab_id) {
+                d.to_lab_id = None;
+            }
+        }
+    }
+
+    fn is_command_lab(&self, lab_id: Uuid) -> bool {
+        self.labs.iter().any(|l| l.id == lab_id && l.is_command())
+    }
+
+    /// Creates the default Lab Overseer of a newly created Lab.
+    fn create_lab_overseer(&mut self, lab_id: Uuid, provider: crate::model::Provider) {
+        let lo = AgentConfig::new_lab_overseer(lab_id, provider);
+        match self.store.upsert_agent(&lo) {
+            Ok(()) => {
+                self.statuses.insert(lo.id, AgentStatus::Idle);
+                self.messages.insert(lo.id, Vec::new());
+                self.agents.push(lo);
+            }
+            Err(e) => tracing::error!(%lab_id, "Failed to create Lab Overseer: {e}"),
+        }
+    }
+
     fn suggested_new_lab_pos(&self) -> [f32; 2] {
-        if let Some(last) = self.labs.last() {
+        if let Some(last) = self.labs.iter().rev().find(|l| !l.is_command()) {
             [
                 last.canvas_pos[0] + last.canvas_size[0] + 90.0,
                 last.canvas_pos[1],
@@ -893,7 +964,9 @@ impl eframe::App for AgentLabApp {
                         self.open_agent_window(agent_id);
                     }
                     SidebarAction::OpenAddAgent(lab_id) => {
-                        self.add_agent_dialog = Some(AddAgentDialogState::new(lab_id));
+                        if !self.is_command_lab(lab_id) {
+                            self.add_agent_dialog = Some(AddAgentDialogState::new(lab_id));
+                        }
                     }
                     SidebarAction::RunWorkflow(wf_id) => {
                         self.runtime.send(RuntimeCommand::TriggerWorkflow {
@@ -949,7 +1022,9 @@ impl eframe::App for AgentLabApp {
                     match act {
                         CanvasAction::OpenAgent(agent_id) => self.open_agent_window(agent_id),
                         CanvasAction::OpenAddAgent(lab_id) => {
-                            self.add_agent_dialog = Some(AddAgentDialogState::new(lab_id));
+                            if !self.is_command_lab(lab_id) {
+                                self.add_agent_dialog = Some(AddAgentDialogState::new(lab_id));
+                            }
                         }
                         CanvasAction::OpenEditLab(lab_id) => {
                             if let Some(lab) = self.labs.iter().find(|l| l.id == lab_id).cloned() {
@@ -1073,10 +1148,15 @@ impl eframe::App for AgentLabApp {
                     self.statuses.insert(agent_id, AgentStatus::Idle);
                 }
                 AgentWindowAction::DeleteAgent(agent_id) => {
-                    if let Err(e) = self.store.delete_agent(agent_id) {
-                        tracing::error!(%agent_id, "Failed to delete agent: {e}");
+                    // A refused delete (e.g. the Environment Overseer) must not
+                    // drop the agent from memory either.
+                    match self.store.delete_agent(agent_id) {
+                        Ok(()) => self.forget_agent(agent_id),
+                        Err(e) => {
+                            tracing::error!(%agent_id, "Failed to delete agent: {e}");
+                            self.push_system_message(agent_id, format!("Not deleted: {e}"));
+                        }
                     }
-                    self.forget_agent(agent_id);
                 }
                 AgentWindowAction::CloseWindow(agent_id) => {
                     // A running terminal keeps going; reopening the window reattaches.
@@ -1102,62 +1182,38 @@ impl eframe::App for AgentLabApp {
                 Some(LabDialogAction::SaveLab(mut lab)) => {
                     // The dialog is non-modal, so the lab may have been moved or
                     // resized on the canvas since it was opened; keep that layout.
+                    // The kind is never edited there, and the Command Lab keeps
+                    // its generated name and folder.
+                    let is_new = !self.labs.iter().any(|l| l.id == lab.id);
                     if let Some(existing) = self.labs.iter().find(|l| l.id == lab.id) {
                         lab.canvas_pos = existing.canvas_pos;
                         lab.canvas_size = existing.canvas_size;
                         lab.collapsed = existing.collapsed;
+                        lab.kind = existing.kind;
+                        if existing.is_command() {
+                            lab.name = existing.name.clone();
+                            lab.root_path = existing.root_path.clone();
+                        }
+                    } else {
+                        lab.kind = crate::model::LabKind::Standard;
                     }
                     log_db("save lab", self.store.upsert_lab(&lab));
+                    let lab_id = lab.id;
                     if let Some(existing) = self.labs.iter_mut().find(|l| l.id == lab.id) {
                         *existing = lab;
                     } else {
                         self.labs.push(lab);
                     }
+                    if is_new {
+                        self.create_lab_overseer(lab_id, dialog.lo_provider);
+                    }
                     self.runtime.send(RuntimeCommand::RefreshGitStatuses);
                 }
                 Some(LabDialogAction::DeleteLab(lab_id)) => {
-                    if let Err(e) = self.store.delete_lab(lab_id) {
-                        tracing::error!(%lab_id, "Failed to delete lab: {e}");
-                    }
-                    self.labs.retain(|l| l.id != lab_id);
-                    self.git_statuses.remove(&lab_id);
-                    self.links
-                        .retain(|lk| lk.from_lab_id != lab_id && lk.to_lab_id != lab_id);
-                    let removed_agents: Vec<Uuid> = self
-                        .agents
-                        .iter()
-                        .filter(|a| a.lab_id == lab_id)
-                        .map(|a| a.id)
-                        .collect();
-                    for aid in removed_agents {
-                        self.forget_agent(aid);
-                    }
-                    for wf in self.workflows.iter_mut() {
-                        if wf.lab_id == Some(lab_id) {
-                            wf.lab_id = None;
-                        }
-                    }
-                    if let Some(draft) = self.workflow_panel_state.draft.as_mut() {
-                        if draft.lab_id == Some(lab_id) {
-                            draft.lab_id = None;
-                        }
-                    }
-                    // Non-modal dialogs may still point at the deleted lab.
-                    if let Some(d) = self.add_agent_dialog.as_mut() {
-                        if d.agent.lab_id == lab_id {
-                            match self.labs.first() {
-                                Some(l) => d.agent.lab_id = l.id,
-                                None => self.add_agent_dialog = None,
-                            }
-                        }
-                    }
-                    if let Some(d) = self.connect_labs_dialog.as_mut() {
-                        if d.from_lab_id == Some(lab_id) {
-                            d.from_lab_id = None;
-                        }
-                        if d.to_lab_id == Some(lab_id) {
-                            d.to_lab_id = None;
-                        }
+                    // A refused delete (the Command Lab) must leave memory as is.
+                    match self.store.delete_lab(lab_id) {
+                        Ok(()) => self.forget_lab(lab_id),
+                        Err(e) => tracing::error!(%lab_id, "Failed to delete lab: {e}"),
                     }
                 }
                 Some(LabDialogAction::Close) => {}
@@ -1170,9 +1226,15 @@ impl eframe::App for AgentLabApp {
         // 8. Add Agent Dialog
         if let Some(mut dialog) = self.add_agent_dialog.take() {
             match show_add_agent_dialog(ctx, &mut dialog, &self.labs, &self.agy_models) {
-                Some(AddAgentAction::Create(agent)) => {
+                Some(AddAgentAction::Create(mut agent)) => {
                     let aid = agent.id;
-                    if !self.labs.iter().any(|l| l.id == agent.lab_id) {
+                    // Agents added here are always workers, never in the Command Lab.
+                    agent.kind = crate::model::AgentKind::Worker;
+                    if !self
+                        .labs
+                        .iter()
+                        .any(|l| l.id == agent.lab_id && !l.is_command())
+                    {
                         // Lab was deleted while the dialog was open; keep it open
                         // so another lab can be picked.
                         self.add_agent_dialog = Some(dialog);
@@ -1204,8 +1266,8 @@ impl eframe::App for AgentLabApp {
                 &self.workflows,
             ) {
                 Some(ConnectLabsAction::AddLink(link)) => {
-                    let labs_exist = self.labs.iter().any(|l| l.id == link.from_lab_id)
-                        && self.labs.iter().any(|l| l.id == link.to_lab_id);
+                    let standard = |id: Uuid| self.labs.iter().any(|l| l.id == id && !l.is_command());
+                    let labs_exist = standard(link.from_lab_id) && standard(link.to_lab_id);
                     if labs_exist {
                         match self.store.upsert_link(&link) {
                             Ok(()) => self.links.push(link),

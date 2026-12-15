@@ -506,7 +506,7 @@ pub fn show_world_canvas(
 
             if response.clicked() && !consumed_click {
                 if let Some(p) = lab_pointer {
-                    if add_btn.contains(p) {
+                    if add_btn.contains(p) && !lab.is_command() {
                         actions.push(CanvasAction::OpenAddAgent(lab.id));
                         consumed_click = true;
                     } else if edit_btn.contains(p) {

@@ -778,3 +778,65 @@ fn resize_edge_hit_testing_and_auto_fit_sizing_behave_as_specified() {
     assert_eq!(crowded[0] % 32.0, 0.0);
     assert_eq!(crowded[1] % 32.0, 0.0);
 }
+
+// --- Overseer invariants on UI save paths (Phase 1) ---
+
+#[test]
+fn saving_config_keeps_agent_kind_and_overseer_lab() {
+    use agent_lab::app::merge_saved_agent;
+    use agent_lab::model::AgentKind;
+
+    let lab_a = Lab::new("A", PathBuf::from("/tmp/a"), [0.0, 0.0]);
+    let lab_b = Lab::new("B", PathBuf::from("/tmp/b"), [0.0, 0.0]);
+    let labs = vec![lab_a.clone(), lab_b.clone()];
+
+    let live = AgentConfig::new_lab_overseer(lab_a.id, Provider::Claude);
+    let mut draft = live.clone();
+    draft.kind = AgentKind::Worker; // stale or tampered draft
+    draft.lab_id = lab_b.id; // an overseer may not move Labs
+    draft.provider = Provider::Agy; // provider choice stays editable
+    let merged = merge_saved_agent(&live, draft, None, &labs);
+    assert_eq!(merged.kind, AgentKind::LabOverseer);
+    assert_eq!(merged.lab_id, lab_a.id);
+    assert_eq!(merged.provider, Provider::Agy);
+
+    // A worker may still move between Standard Labs.
+    let worker = AgentConfig::new(lab_a.id, "W", "r", Provider::Agy);
+    let mut moved = worker.clone();
+    moved.lab_id = lab_b.id;
+    assert_eq!(merge_saved_agent(&worker, moved, None, &labs).lab_id, lab_b.id);
+}
+
+#[test]
+fn saving_config_never_moves_a_worker_into_the_command_lab() {
+    use agent_lab::app::merge_saved_agent;
+
+    let lab_a = Lab::new("A", PathBuf::from("/tmp/a"), [0.0, 0.0]);
+    let cmd = Lab::new_command_lab(PathBuf::from("/tmp/cmd"), [0.0, 0.0]);
+    let labs = vec![lab_a.clone(), cmd.clone()];
+    let worker = AgentConfig::new(lab_a.id, "W", "r", Provider::Agy);
+    let mut moved = worker.clone();
+    moved.lab_id = cmd.id;
+    assert_eq!(merge_saved_agent(&worker, moved, None, &labs).lab_id, lab_a.id);
+}
+
+#[test]
+fn dialogs_default_to_standard_labs_and_linked_dirs_skip_the_command_lab() {
+    use agent_lab::model::{LabLink, LinkKind};
+    use agent_lab::runtime::scheduler::resolve_linked_dirs;
+    use agent_lab::ui::lab_dialog::ConnectLabsDialogState;
+
+    let cmd = Lab::new_command_lab(PathBuf::from("/tmp/cmd"), [0.0, 0.0]);
+    let a = Lab::new("A", PathBuf::from("/tmp/a"), [0.0, 0.0]);
+    let b = Lab::new("B", PathBuf::from("/tmp/b"), [0.0, 0.0]);
+    let labs = vec![cmd.clone(), a.clone(), b.clone()];
+
+    let st = ConnectLabsDialogState::new(&labs);
+    assert_eq!(st.from_lab_id, Some(a.id));
+    assert_eq!(st.to_lab_id, Some(b.id));
+
+    // A stale link into the Command Lab must not grant its folder via --add-dir.
+    let link = LabLink::new(a.id, cmd.id, LinkKind::SharedFolder, "", true);
+    let map: HashMap<_, _> = labs.iter().map(|l| (l.id, l.clone())).collect();
+    assert!(resolve_linked_dirs(a.id, &map, &[link]).is_empty());
+}

@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use uuid::Uuid;
 
 use crate::model::{
-    ActivityEntry, AgentConfig, AgentStatus, AgentUsageStats, AgyQuotaSnapshot, AvatarShape,
+    ActivityEntry, AgentConfig, AgentKind, AgentStatus, AgentUsageStats, AgyQuotaSnapshot, AvatarShape,
     ChatMessage, ClaudeUsageSnapshot, EffortLevel, Lab, MessageRole, ModelOption, PermissionMode,
     Provider, ToolCallStatus,
 };
@@ -907,13 +907,18 @@ fn show_config_tab(
                         .find(|l| l.id == draft.lab_id)
                         .map(|l| l.name.clone())
                         .unwrap_or_else(|| "Select Lab".to_string());
-                    egui::ComboBox::from_id_salt(("cfg_lab", agent.id))
-                        .selected_text(cur_lab_name)
-                        .show_ui(ui, |ui| {
-                            for lab in labs {
-                                ui.selectable_value(&mut draft.lab_id, lab.id, &lab.name);
-                            }
-                        });
+                    if agent.is_overseer() {
+                        // Overseers belong to their Lab for good.
+                        ui.label(format!("{cur_lab_name} ({})", agent.kind.label()));
+                    } else {
+                        egui::ComboBox::from_id_salt(("cfg_lab", agent.id))
+                            .selected_text(cur_lab_name)
+                            .show_ui(ui, |ui| {
+                                for lab in labs.iter().filter(|l| !l.is_command()) {
+                                    ui.selectable_value(&mut draft.lab_id, lab.id, &lab.name);
+                                }
+                            });
+                    }
                     ui.end_row();
 
                     ui.label("Backend CLI:");
@@ -1097,11 +1102,28 @@ fn show_config_tab(
                     actions.push(AgentWindowAction::SaveConfig(draft.clone()));
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .button(RichText::new("Delete Agent").color(pal.color_error))
-                        .clicked()
-                    {
-                        actions.push(AgentWindowAction::DeleteAgent(agent.id));
+                    match agent.kind {
+                        // The Environment Overseer cannot be deleted.
+                        AgentKind::EnvOverseer => {}
+                        AgentKind::LabOverseer => {
+                            if ui
+                                .button(RichText::new("Delete Overseer").color(pal.color_error))
+                                .on_hover_text(
+                                    "This Lab will have no overseer. It is not re-created on restart.",
+                                )
+                                .clicked()
+                            {
+                                actions.push(AgentWindowAction::DeleteAgent(agent.id));
+                            }
+                        }
+                        AgentKind::Worker => {
+                            if ui
+                                .button(RichText::new("Delete Agent").color(pal.color_error))
+                                .clicked()
+                            {
+                                actions.push(AgentWindowAction::DeleteAgent(agent.id));
+                            }
+                        }
                     }
                 });
             });

@@ -187,7 +187,7 @@ pub fn resolve_linked_dirs(
     let mut dirs = Vec::new();
     for link in links {
         if link.share_workspace_dir && link.from_lab_id == lab_id {
-            if let Some(target_lab) = labs.get(&link.to_lab_id) {
+            if let Some(target_lab) = labs.get(&link.to_lab_id).filter(|l| !l.is_command()) {
                 if !dirs.contains(&target_lab.root_path) {
                     dirs.push(target_lab.root_path.clone());
                 }

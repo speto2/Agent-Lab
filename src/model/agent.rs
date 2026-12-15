@@ -179,6 +179,48 @@ impl AvatarShape {
     }
 }
 
+/// An agent's role in the overseer hierarchy. Stored as plain text
+/// (`worker` / `lab_overseer` / `env_overseer`).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, Default)]
+pub enum AgentKind {
+    #[default]
+    Worker,
+    /// Default per-Lab agent that watches and steers only its own Lab.
+    LabOverseer,
+    /// The single agent in the Command Lab that controls the whole environment.
+    EnvOverseer,
+}
+
+impl AgentKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            AgentKind::Worker => "worker",
+            AgentKind::LabOverseer => "lab_overseer",
+            AgentKind::EnvOverseer => "env_overseer",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s {
+            "lab_overseer" => AgentKind::LabOverseer,
+            "env_overseer" => AgentKind::EnvOverseer,
+            _ => AgentKind::Worker,
+        }
+    }
+
+    pub fn is_overseer(&self) -> bool {
+        !matches!(self, AgentKind::Worker)
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            AgentKind::Worker => "Worker",
+            AgentKind::LabOverseer => "Lab Overseer",
+            AgentKind::EnvOverseer => "Environment Overseer",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AgentConfig {
     pub id: Uuid,
@@ -195,6 +237,8 @@ pub struct AgentConfig {
     pub avatar_shape: AvatarShape,
     pub session_id: Option<String>,
     pub created_at: DateTime<Utc>,
+    #[serde(default)]
+    pub kind: AgentKind,
 }
 
 impl AgentConfig {
@@ -223,7 +267,28 @@ impl AgentConfig {
             avatar_shape: shape,
             session_id: None,
             created_at: Utc::now(),
+            kind: AgentKind::Worker,
         }
+    }
+
+    /// The default Lab Overseer for a Lab. Overseer turns default to `Plan`.
+    pub fn new_lab_overseer(lab_id: Uuid, provider: Provider) -> Self {
+        let mut a = Self::new(lab_id, "Overseer", "Lab Overseer", provider);
+        a.kind = AgentKind::LabOverseer;
+        a.permission_mode = PermissionMode::Plan;
+        a
+    }
+
+    /// The Environment Overseer that lives in the Command Lab.
+    pub fn new_env_overseer(lab_id: Uuid, provider: Provider) -> Self {
+        let mut a = Self::new(lab_id, "Environment Overseer", "Environment Overseer", provider);
+        a.kind = AgentKind::EnvOverseer;
+        a.permission_mode = PermissionMode::Plan;
+        a
+    }
+
+    pub fn is_overseer(&self) -> bool {
+        self.kind.is_overseer()
     }
 }
 

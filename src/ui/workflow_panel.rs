@@ -262,7 +262,7 @@ fn show_editor_view(
                         .width(210.0)
                         .show_ui(ui, |ui| {
                             ui.selectable_value(&mut draft.lab_id, None, "Unassigned");
-                            for l in labs {
+                            for l in labs.iter().filter(|l| !l.is_command()) {
                                 ui.selectable_value(&mut draft.lab_id, Some(l.id), &l.name);
                             }
                         });
@@ -390,7 +390,8 @@ fn show_editor_view(
                                     .selected_text(selected_agent_label)
                                     .width(210.0)
                                     .show_ui(ui, |ui| {
-                                        for a in agents {
+                                        // Overseers act on chat turns only, not as workflow steps.
+                                        for a in agents.iter().filter(|a| !a.is_overseer()) {
                                             ui.selectable_value(
                                                 &mut step.agent_id,
                                                 a.id,
