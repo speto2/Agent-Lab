@@ -1,4 +1,5 @@
 use chrono::Local;
+use std::ffi::OsString;
 use std::process::Stdio;
 use std::time::Instant;
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -12,6 +13,79 @@ use crate::runtime::protocol::{
     summarize_tool_call, ParsedStreamItem, RuntimeEvent, TurnOutcome, TurnRequest,
 };
 
+/// Inline `--settings` JSON that turns on Claude Code's OS-level Bash sandbox
+/// (bubblewrap on Linux) for one session, without touching settings files.
+pub const CLAUDE_SANDBOX_SETTINGS: &str = r#"{"sandbox":{"enabled":true}}"#;
+
+/// Builds the `claude` argument list for one turn (everything after the program name).
+pub fn build_claude_args(req: &TurnRequest) -> Vec<OsString> {
+    let mut args: Vec<OsString> = vec![
+        "-p".into(),
+        "--output-format".into(),
+        "stream-json".into(),
+        "--verbose".into(),
+        "--include-partial-messages".into(),
+    ];
+
+    if let Some(ref sid) = req.agent.session_id {
+        if !sid.is_empty() {
+            args.push("--resume".into());
+            args.push(sid.into());
+        }
+    }
+
+    if let Some(ref model) = req.agent.model {
+        if !model.is_empty() {
+            args.push("--model".into());
+            args.push(model.into());
+        }
+    }
+
+    if let Some(effort) = req.agent.effort {
+        args.push("--effort".into());
+        args.push(effort.as_cli_arg().into());
+    }
+
+    if !req.agent.system_prompt.trim().is_empty() {
+        args.push("--append-system-prompt".into());
+        args.push(req.agent.system_prompt.trim().into());
+    }
+
+    match req.effective_permission_mode() {
+        PermissionMode::Plan => {
+            args.push("--permission-mode".into());
+            args.push("plan".into());
+        }
+        PermissionMode::AcceptEdits => {
+            args.push("--permission-mode".into());
+            args.push("acceptEdits".into());
+        }
+        PermissionMode::Auto => {
+            args.push("--permission-mode".into());
+            args.push("auto".into());
+        }
+        PermissionMode::Sandbox => {
+            // Same meaning as agy's `--sandbox --mode auto`: autonomous, but shell
+            // commands run inside the OS sandbox.
+            args.push("--settings".into());
+            args.push(CLAUDE_SANDBOX_SETTINGS.into());
+            args.push("--permission-mode".into());
+            args.push("auto".into());
+        }
+        PermissionMode::Bypass => {
+            args.push("--dangerously-skip-permissions".into());
+        }
+    }
+
+    for dir in req.extra_dirs_dedup() {
+        args.push("--add-dir".into());
+        args.push(dir.into());
+    }
+
+    args.push(req.prompt.clone().into());
+    args
+}
+
 pub async fn run_claude_turn(
     req: TurnRequest,
     event_tx: mpsc::UnboundedSender<RuntimeEvent>,
@@ -23,56 +97,7 @@ pub async fn run_claude_turn(
 
     let mut cmd = Command::new("claude");
     cmd.current_dir(&req.lab.root_path);
-    cmd.arg("-p")
-        .arg("--output-format")
-        .arg("stream-json")
-        .arg("--verbose")
-        .arg("--include-partial-messages");
-
-    if let Some(ref sid) = req.agent.session_id {
-        if !sid.is_empty() {
-            cmd.arg("--resume").arg(sid);
-        }
-    }
-
-    if let Some(ref model) = req.agent.model {
-        if !model.is_empty() {
-            cmd.arg("--model").arg(model);
-        }
-    }
-
-    if let Some(effort) = req.agent.effort {
-        cmd.arg("--effort").arg(effort.as_cli_arg());
-    }
-
-    if !req.agent.system_prompt.trim().is_empty() {
-        cmd.arg("--append-system-prompt")
-            .arg(req.agent.system_prompt.trim());
-    }
-
-    match req.effective_permission_mode() {
-        PermissionMode::Plan => {
-            cmd.arg("--permission-mode").arg("plan");
-        }
-        PermissionMode::AcceptEdits => {
-            cmd.arg("--permission-mode").arg("acceptEdits");
-        }
-        PermissionMode::Auto => {
-            cmd.arg("--permission-mode").arg("auto");
-        }
-        PermissionMode::Sandbox => {
-            cmd.arg("--restricted");
-        }
-        PermissionMode::Bypass => {
-            cmd.arg("--dangerously-skip-permissions");
-        }
-    }
-
-    for dir in req.extra_dirs_dedup() {
-        cmd.arg("--add-dir").arg(dir);
-    }
-
-    cmd.arg(&req.prompt);
+    cmd.args(build_claude_args(&req));
     cmd.stdin(Stdio::null());
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());

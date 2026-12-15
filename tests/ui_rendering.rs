@@ -200,7 +200,7 @@ fn default_observatory_void_theme_meets_brief_and_wcag_aa_without_glare() {
     let primary_cr = contrast_ratio(pal.text_primary, pal.bg_panel);
     let muted_cr = contrast_ratio(pal.text_muted, pal.bg_panel);
     assert!(
-        primary_cr >= 7.0 && primary_cr <= 14.0,
+        (7.0..=14.0).contains(&primary_cr),
         "primary text contrast ({primary_cr:.2}) should be clearly legible without harsh pure-white glare"
     );
     assert!(

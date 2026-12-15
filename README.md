@@ -25,4 +25,6 @@ cargo build --release
 
 ## Local Data
 All Labs, Agents, chat transcripts, usage stats, workflows, and run history are stored locally in SQLite at:
-`~/.local/share/agent-lab/agent_lab.db`
+`~/.local/share/agentlab/agent_lab.db`
+
+The schema version is tracked with SQLite `PRAGMA user_version`; Agent Lab applies pending migrations (`MIGRATIONS` in `src/db/store.rs`) on startup.

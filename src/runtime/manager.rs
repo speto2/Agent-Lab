@@ -13,7 +13,7 @@ use crate::model::{AgentStatus, AgentUsageStats, Provider};
 use crate::runtime::agy::{fetch_agy_mcps, fetch_agy_models, fetch_agy_usage, run_agy_turn};
 use crate::runtime::claude::{fetch_claude_mcps, read_claude_local_stats, run_claude_turn};
 use crate::runtime::protocol::{RuntimeEvent, TurnOutcome, TurnRequest};
-use crate::runtime::scheduler::{compute_next_run, execute_workflow, StepExecutor};
+use crate::runtime::scheduler::{claim_due_workflows, execute_workflow, StepExecutor};
 
 #[derive(Debug, Clone)]
 pub enum RuntimeCommand {
@@ -265,42 +265,21 @@ pub fn spawn_runtime(store: Store, initial_scheduler_enabled: bool) -> RuntimeHa
                         if !sched_flag.load(Ordering::Relaxed) {
                             continue;
                         }
-                        let now = Utc::now();
-                        let workflows = sched_store.load_all_workflows().unwrap_or_default();
-                        for mut wf in workflows {
-                            if !wf.enabled {
-                                continue;
-                            }
-                            match wf.next_run_at {
-                                Some(next_at) if next_at <= now => {
-                                    // Advance next_run_at immediately so it won't double-fire
-                                    wf.next_run_at =
-                                        compute_next_run(&wf.trigger, now).ok().flatten();
-                                    let _ = sched_store.upsert_workflow(&wf);
-
-                                    let s_clone = sched_store.clone();
-                                    let r_clone = sched_runner.clone();
-                                    let tx_clone = sched_tx.clone();
-                                    tokio::spawn(async move {
-                                        execute_workflow(
-                                            wf,
-                                            String::new(),
-                                            "Schedule".to_string(),
-                                            s_clone,
-                                            r_clone,
-                                            tx_clone,
-                                        )
-                                        .await;
-                                    });
-                                }
-                                None => {
-                                    if let Ok(Some(next_at)) = compute_next_run(&wf.trigger, now) {
-                                        wf.next_run_at = Some(next_at);
-                                        let _ = sched_store.upsert_workflow(&wf);
-                                    }
-                                }
-                                _ => {}
-                            }
+                        for wf in claim_due_workflows(&sched_store, Utc::now()) {
+                            let s_clone = sched_store.clone();
+                            let r_clone = sched_runner.clone();
+                            let tx_clone = sched_tx.clone();
+                            tokio::spawn(async move {
+                                execute_workflow(
+                                    wf,
+                                    String::new(),
+                                    "Schedule".to_string(),
+                                    s_clone,
+                                    r_clone,
+                                    tx_clone,
+                                )
+                                .await;
+                            });
                         }
                     }
                 });

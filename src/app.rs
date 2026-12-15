@@ -411,6 +411,20 @@ impl AgentLabApp {
         self.agent_window_states.entry(agent_id).or_default();
     }
 
+    /// Cancels any running turn for a deleted agent and drops all of its
+    /// in-memory state. The caller is responsible for the SQLite delete.
+    fn forget_agent(&mut self, agent_id: Uuid) {
+        self.runtime.send(RuntimeCommand::CancelAgent { agent_id });
+        self.agents.retain(|a| a.id != agent_id);
+        self.open_agent_windows.retain(|id| *id != agent_id);
+        self.agent_window_states.remove(&agent_id);
+        self.messages.remove(&agent_id);
+        self.statuses.remove(&agent_id);
+        self.activities.remove(&agent_id);
+        self.usage_stats.remove(&agent_id);
+        self.sim.agents.remove(&agent_id);
+    }
+
     fn send_prompt_to_agent(
         &mut self,
         agent_id: Uuid,
@@ -706,13 +720,10 @@ impl eframe::App for AgentLabApp {
                     self.statuses.insert(agent_id, AgentStatus::Idle);
                 }
                 AgentWindowAction::DeleteAgent(agent_id) => {
-                    self.runtime.send(RuntimeCommand::CancelAgent { agent_id });
-                    let _ = self.store.delete_agent(agent_id);
-                    self.agents.retain(|a| a.id != agent_id);
-                    self.open_agent_windows.retain(|id| *id != agent_id);
-                    self.agent_window_states.remove(&agent_id);
-                    self.messages.remove(&agent_id);
-                    self.statuses.remove(&agent_id);
+                    if let Err(e) = self.store.delete_agent(agent_id) {
+                        tracing::error!(%agent_id, "Failed to delete agent: {e}");
+                    }
+                    self.forget_agent(agent_id);
                 }
                 AgentWindowAction::CloseWindow(agent_id) => {
                     self.open_agent_windows.retain(|id| *id != agent_id);
@@ -732,7 +743,9 @@ impl eframe::App for AgentLabApp {
                     }
                 }
                 Some(LabDialogAction::DeleteLab(lab_id)) => {
-                    let _ = self.store.delete_lab(lab_id);
+                    if let Err(e) = self.store.delete_lab(lab_id) {
+                        tracing::error!(%lab_id, "Failed to delete lab: {e}");
+                    }
                     self.labs.retain(|l| l.id != lab_id);
                     self.links
                         .retain(|lk| lk.from_lab_id != lab_id && lk.to_lab_id != lab_id);
@@ -742,9 +755,8 @@ impl eframe::App for AgentLabApp {
                         .filter(|a| a.lab_id == lab_id)
                         .map(|a| a.id)
                         .collect();
-                    self.agents.retain(|a| a.lab_id != lab_id);
                     for aid in removed_agents {
-                        self.open_agent_windows.retain(|id| *id != aid);
+                        self.forget_agent(aid);
                     }
                 }
                 Some(LabDialogAction::Close) => {}

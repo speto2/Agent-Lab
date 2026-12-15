@@ -24,7 +24,9 @@ Abstracting step execution behind the `StepExecutor` trait (`src/runtime/schedul
 - `Workflow` (`src/model/workflow.rs:50-76`): `id`, `name`, `description`, `enabled`, `trigger`, `steps`, `last_run_at`, `next_run_at`, `created_at`.
 - `WorkflowRun` & `StepRun` (`src/model/workflow.rs:79-131`): `RunStatus` (`Queued | Running | Succeeded | Failed | Cancelled`), per-step rendered prompt, output, error, token count, timestamps.
 - Template engine (`src/runtime/scheduler.rs:20-41`): substitutes `{{input}}`, `{{workflow.input}}`, `{{prev.output}}` (falls back to initial input on step 1), and 1-indexed `{{step.N.output}}`.
-- `recommended_workflow_permission()` (`src/runtime/scheduler.rs:279-284`): upgrades `AcceptEdits` to `Auto` for unattended runs.
+- `recommended_workflow_permission()` (`src/runtime/scheduler.rs:323-328`): upgrades `AcceptEdits` to `Auto` for unattended runs.
+- `claim_due_workflows()` (`src/runtime/scheduler.rs:298-320`): one Night Shift tick; returns due enabled workflows after advancing and persisting their `next_run_at`.
+- Run end state: steps never reached after an aborting failure are `Cancelled`; `last_run_at`/`next_run_at` are written onto a fresh copy of the workflow from SQLite, never the run's starting snapshot.
 
 ## Connected to
 

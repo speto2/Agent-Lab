@@ -22,13 +22,13 @@ Advancing `next_run_at` in SQLite *before* spawning `execute_workflow` prevents 
 
 ## Steps
 
-1. Trigger arrives via `RuntimeCommand::TriggerWorkflow` (`src/runtime/manager.rs:323-345`) or the 5-second scheduler loop when `scheduler_enabled && wf.enabled && next_run_at <= now` (`src/runtime/manager.rs:261-306`), which immediately advances and persists `next_run_at`.
+1. Trigger arrives via `RuntimeCommand::TriggerWorkflow` (`src/runtime/manager.rs:302-324`) or the 5-second scheduler loop (`src/runtime/manager.rs:258-285`). Each tick calls `claim_due_workflows` (`src/runtime/scheduler.rs:298-320`), which returns workflows with `wf.enabled && next_run_at <= now` after advancing and persisting their `next_run_at`, and schedules (without running) enabled workflows that have none.
 2. `execute_workflow` creates a `WorkflowRun` with all `StepRun`s `Queued`, persists it, and emits `WorkflowRunUpdated` (`src/runtime/scheduler.rs:108-145`).
 3. Loads current `labs`, `agents`, and `lab_links` snapshots from `Store` (`src/runtime/scheduler.rs:147-159`).
 4. For each step: renders prompt with `render_prompt_template` (`src/runtime/scheduler.rs:20-41`, `166-167`), marks step `Running`, persists, and emits `WorkflowRunUpdated`.
 5. On step 2+, emits `HandoffPacketFired` (`src/runtime/scheduler.rs:202-210`) so `AgentLabApp` calls `WorldSim::fire_packet` (`src/app.rs:335-344`); emits `WorkflowTriggeredMessage` (`src/runtime/scheduler.rs:212-216`) so the prompt is logged in the agent's chat.
 6. Builds `TurnRequest` (with `resolve_linked_dirs`, `permission_override`, `timeout_secs.max(15)`, `is_workflow: true`) and awaits `executor.execute_step(req)` (`src/runtime/scheduler.rs:218-229`) — delegating to [run-agent-turn.md](run-agent-turn.md) via `TurnRunner`.
-7. Records step `Succeeded`/`Failed` (aborting unless `continue_on_error`), persists `WorkflowRun`, then marks final run status and updates `workflow.last_run_at`/`next_run_at` in SQLite (`src/runtime/scheduler.rs:230-275`).
+7. Records step `Succeeded`/`Failed` (aborting unless `continue_on_error`), persists `WorkflowRun`, marks steps never reached as `Cancelled`, sets the final run status, then reloads the workflow from SQLite and updates only `last_run_at`/`next_run_at`, so edits made mid-run survive and a workflow deleted mid-run is not recreated (`src/runtime/scheduler.rs:230-291`).
 8. When `AgentLabApp` receives a terminal `WorkflowRunUpdated`, it reloads `self.workflows` from `Store` so `last_run_at`/`next_run_at` reflect in the UI (`src/app.rs:323-334`).
 
 ## If you change this

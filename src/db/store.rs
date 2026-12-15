@@ -149,7 +149,14 @@ impl Store {
             );
             ",
         )?;
+        run_migrations(&conn, MIGRATIONS)?;
         Ok(())
+    }
+
+    /// Current `PRAGMA user_version` of the database (number of applied migrations).
+    pub fn schema_version(&self) -> Result<u32, DbError> {
+        let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
+        Ok(read_user_version(&conn)?)
     }
 
     pub fn bootstrap_if_empty(&self, default_root: PathBuf) -> Result<bool, DbError> {
@@ -256,15 +263,27 @@ impl Store {
         Ok(())
     }
 
+    /// Deletes a Lab together with its links, its agents, and every agent's
+    /// messages and usage stats, in one transaction.
     pub fn delete_lab(&self, lab_id: Uuid) -> Result<(), DbError> {
-        let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
+        let mut conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
+        let tx = conn.transaction()?;
         let id = lab_id.to_string();
-        conn.execute(
+        tx.execute(
+            "DELETE FROM messages WHERE agent_id IN (SELECT id FROM agents WHERE lab_id = ?1)",
+            params![&id],
+        )?;
+        tx.execute(
+            "DELETE FROM usage_stats WHERE agent_id IN (SELECT id FROM agents WHERE lab_id = ?1)",
+            params![&id],
+        )?;
+        tx.execute(
             "DELETE FROM lab_links WHERE from_lab_id = ?1 OR to_lab_id = ?1",
             params![&id],
         )?;
-        conn.execute("DELETE FROM agents WHERE lab_id = ?1", params![&id])?;
-        conn.execute("DELETE FROM labs WHERE id = ?1", params![&id])?;
+        tx.execute("DELETE FROM agents WHERE lab_id = ?1", params![&id])?;
+        tx.execute("DELETE FROM labs WHERE id = ?1", params![&id])?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -448,12 +467,25 @@ impl Store {
     }
 
     pub fn delete_agent(&self, agent_id: Uuid) -> Result<(), DbError> {
-        let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
+        let mut conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
+        let tx = conn.transaction()?;
         let id = agent_id.to_string();
-        conn.execute("DELETE FROM messages WHERE agent_id = ?1", params![&id])?;
-        conn.execute("DELETE FROM usage_stats WHERE agent_id = ?1", params![&id])?;
-        conn.execute("DELETE FROM agents WHERE id = ?1", params![&id])?;
+        tx.execute("DELETE FROM messages WHERE agent_id = ?1", params![&id])?;
+        tx.execute("DELETE FROM usage_stats WHERE agent_id = ?1", params![&id])?;
+        tx.execute("DELETE FROM agents WHERE id = ?1", params![&id])?;
+        tx.commit()?;
         Ok(())
+    }
+
+    /// Number of message rows stored for an agent (used by cleanup checks).
+    pub fn count_messages(&self, agent_id: Uuid) -> Result<u64, DbError> {
+        let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
+        let n: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM messages WHERE agent_id = ?1",
+            params![agent_id.to_string()],
+            |row| row.get(0),
+        )?;
+        Ok(n as u64)
     }
 
     // --- Messages ---
@@ -790,4 +822,75 @@ impl Store {
         )?;
         Ok(())
     }
+}
+
+// --- Schema migrations ---
+
+/// One schema change, applied after the baseline `CREATE TABLE IF NOT EXISTS` block.
+pub type Migration = fn(&Connection) -> rusqlite::Result<()>;
+
+/// Ordered schema migrations, tracked with SQLite `PRAGMA user_version`.
+///
+/// Entry `i` upgrades the database from version `i` to version `i + 1`.
+/// Append new entries only: never edit, remove, or reorder one that has shipped,
+/// because existing user databases have already recorded it as applied.
+///
+/// To add a column to an existing table, append e.g.
+/// `|c| add_column_if_missing(c, "agents", "notes", "TEXT NOT NULL DEFAULT ''")`.
+pub const MIGRATIONS: &[Migration] = &[
+    // v1: baseline schema, created by `init_schema`. Nothing to change.
+    |_conn| Ok(()),
+];
+
+fn read_user_version(conn: &Connection) -> rusqlite::Result<u32> {
+    conn.query_row("PRAGMA user_version", [], |row| row.get(0))
+}
+
+/// Applies every migration in `migrations` that the database has not seen yet.
+/// Each migration and its version bump run in one transaction, so a failure
+/// leaves the database at the last good version.
+pub fn run_migrations(conn: &Connection, migrations: &[Migration]) -> Result<(), DbError> {
+    let current = read_user_version(conn)? as usize;
+    if current > migrations.len() {
+        tracing::warn!(
+            db_version = current,
+            known_versions = migrations.len(),
+            "Database schema is newer than this build of Agent Lab; skipping migrations"
+        );
+        return Ok(());
+    }
+    for (idx, migration) in migrations.iter().enumerate().skip(current) {
+        let tx = conn.unchecked_transaction()?;
+        migration(&tx)?;
+        tx.execute_batch(&format!("PRAGMA user_version = {};", idx + 1))?;
+        tx.commit()?;
+    }
+    Ok(())
+}
+
+/// Adds `column` to `table` unless it already exists. `decl` is the SQL type and
+/// constraints, e.g. `"TEXT NOT NULL DEFAULT ''"`. A `NOT NULL` column needs a
+/// `DEFAULT` so existing rows stay valid.
+pub fn add_column_if_missing(
+    conn: &Connection,
+    table: &str,
+    column: &str,
+    decl: &str,
+) -> rusqlite::Result<()> {
+    let exists = {
+        let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+        let names = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        let mut found = false;
+        for name in names {
+            if name? == column {
+                found = true;
+                break;
+            }
+        }
+        found
+    };
+    if !exists {
+        conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl};"))?;
+    }
+    Ok(())
 }

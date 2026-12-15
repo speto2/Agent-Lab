@@ -28,7 +28,7 @@ A local-first, subscription-native spatial floorplan for CLI agents: instead of 
 
 - **Stack**: Native Rust desktop app (`eframe`/`egui`, `tokio`, `rusqlite`). Not a web app; all rendering uses `egui` widgets and custom `egui::Painter` canvas drawing.
 - **Core features to preserve**: Zoomable 2D multi-lab canvas with pan/zoom and minimap; Lab rooms with Folder/MCP/Tool stations; moving agent avatars with status pills and tether beams; floating draggable agent windows (Chat, Status & Activity, Usage & Stats, Config); cross-lab visual conduits with animated handoff packets; Workflows & Night Shift scheduler; Top Bar, Left Sidebar, and Lab/Agent/Link dialogs.
-- **Persistence constraint**: `Store::init_schema()` uses `CREATE TABLE IF NOT EXISTS` with no migration framework; new settings should use the existing `app_settings` key-value table (or idempotent schema guards).
+- **Persistence constraint**: `Store::init_schema()` creates the baseline tables, then applies append-only `MIGRATIONS` tracked by `PRAGMA user_version`; new settings should use the existing `app_settings` key-value table, and table changes need a new migration.
 - **Theme configurability**: Default theme must be void black main window/panes with a terminal green canvas grid and comfortable, non-glaring legible text; theme/color settings must be user-configurable in the UI and persisted in SQLite.
 
 ## Brand Commitments

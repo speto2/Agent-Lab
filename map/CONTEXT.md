@@ -30,4 +30,4 @@ How to read, use, and keep the Agent Lab system map truthful.
 ## External boundaries
 
 - **No known outside repo consumers** point into `/home/ty/Documents/Agent Lab` (confirmed by owner 2026-12-14).
-- **External runtime surfaces** accessed by the binary are recorded on their owning cards: SQLite DB via `ProjectDirs::from("dev", "agent-lab", "AgentLab")` (`~/.local/share/agentlab/agent_lab.db` on Linux; `README.md` says `agent-lab`), `~/.claude/history.jsonl`, `~/.claude/stats-cache.json`, `~/.gemini/antigravity-cli/mcp/`, and local `agy` / `claude` CLIs.
+- **External runtime surfaces** accessed by the binary are recorded on their owning cards: SQLite DB via `ProjectDirs::from("dev", "agent-lab", "AgentLab")` (`~/.local/share/agentlab/agent_lab.db` on Linux), `~/.claude/history.jsonl`, `~/.claude/stats-cache.json`, `~/.gemini/antigravity-cli/mcp/`, and local `agy` / `claude` CLIs.

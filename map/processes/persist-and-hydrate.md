@@ -23,8 +23,8 @@ Write-through persistence on every mutation eliminates "unsaved changes" state a
 ## Steps
 
 1. `main()` resolves DB path via `ProjectDirs::from("dev", "agent-lab", "AgentLab")` -> `data_local_dir()/agent_lab.db` (fallback `.agent_lab.db`) and calls `Store::open(&db_path)` (`src/main.rs:16-20`).
-2. `Store::init_schema` enables `PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;` and ensures all 8 tables and 2 indexes exist (`src/db/store.rs:51-153`).
-3. `Store::bootstrap_if_empty(cwd)` checks `labs`; if empty, creates `"Main Lab"` plus `Nova` (`Agy`) and `Forge` (`Claude`) (`src/main.rs:22-27`, `src/db/store.rs:155-175`).
+2. `Store::init_schema` enables `PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;` and ensures all 8 tables and 2 indexes exist, then applies pending `MIGRATIONS` tracked by `PRAGMA user_version` (`src/db/store.rs:51-160`, `840-871`).
+3. `Store::bootstrap_if_empty(cwd)` checks `labs`; if empty, creates `"Main Lab"` plus `Nova` (`Agy`) and `Forge` (`Claude`) (`src/main.rs:22-27`, `src/db/store.rs:162-182`).
 4. `main()` reads `app_settings["scheduler_enabled"]`, clones `Store` into `spawn_runtime`, and passes `Store` into `AgentLabApp::new` (`src/main.rs:29-50`).
 5. `AgentLabApp::new` hydrates all labs, links, agents, workflows, usage stats, last 40 workflow runs, last 100 messages per agent, and unexpired `app_settings["claude_rate_limits_json"]` (`src/app.rs:72-102`).
 6. During execution, **UI thread** writes labs (including drag/resize release), links, agent configs/deletes, user & finalized assistant messages, workflows, `scheduler_enabled`, and `claude_rate_limits_json` (`src/app.rs:253`, `278-282`, `317`, `416`, `516`, `601`, `672-833`), while **Tokio thread** writes `session_id`, `usage_stats`, `workflows` (`last_run_at`/`next_run_at`), and `workflow_runs` (`src/runtime/manager.rs:114`, `152`, `164`, `279`, `299`; `src/runtime/scheduler.rs:144`, `172`, `245`, `253`, `263`, `273`).

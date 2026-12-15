@@ -1,3 +1,4 @@
+use std::ffi::OsString;
 use std::process::Stdio;
 use std::time::Instant;
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -15,6 +16,59 @@ use crate::runtime::protocol::{
     ParsedStreamItem, RuntimeEvent, TurnOutcome, TurnRequest,
 };
 
+/// Builds the `agy` argument list for one turn (everything after the program name).
+pub fn build_agy_args(req: &TurnRequest) -> Vec<OsString> {
+    let mut args: Vec<OsString> = vec!["-p".into(), "--output-format".into(), "stream-json".into()];
+
+    if let Some(ref sid) = req.agent.session_id {
+        if !sid.is_empty() {
+            args.push("--conversation".into());
+            args.push(sid.into());
+        }
+    }
+
+    if let Some(ref model) = req.agent.model {
+        if !model.is_empty() {
+            args.push("--model".into());
+            args.push(model.into());
+        }
+    }
+
+    if let Some(effort) = req.agent.effort {
+        args.push("--effort".into());
+        args.push(effort.as_cli_arg().into());
+    }
+
+    let mode_args: &[&str] = match req.effective_permission_mode() {
+        PermissionMode::Plan => &["--mode", "plan"],
+        PermissionMode::AcceptEdits => &["--mode", "accept-edits"],
+        PermissionMode::Auto => &["--mode", "auto"],
+        PermissionMode::Sandbox => &["--sandbox", "--mode", "auto"],
+        PermissionMode::Bypass => &["--dangerously-skip-permissions"],
+    };
+    args.extend(mode_args.iter().map(OsString::from));
+
+    for dir in req.extra_dirs_dedup() {
+        args.push("--add-dir".into());
+        args.push(dir.into());
+    }
+
+    // agy has no system-prompt flag, so the persona rides on the first prompt
+    // of a conversation only.
+    let prompt_text = if req.agent.session_id.is_none() && !req.agent.system_prompt.trim().is_empty()
+    {
+        format!(
+            "[System Persona & Instructions]\n{}\n\n[User Request]\n{}",
+            req.agent.system_prompt.trim(),
+            req.prompt
+        )
+    } else {
+        req.prompt.clone()
+    };
+    args.push(prompt_text.into());
+    args
+}
+
 pub async fn run_agy_turn(
     req: TurnRequest,
     event_tx: mpsc::UnboundedSender<RuntimeEvent>,
@@ -26,58 +80,7 @@ pub async fn run_agy_turn(
 
     let mut cmd = Command::new("agy");
     cmd.current_dir(&req.lab.root_path);
-    cmd.arg("-p").arg("--output-format").arg("stream-json");
-
-    if let Some(ref sid) = req.agent.session_id {
-        if !sid.is_empty() {
-            cmd.arg("--conversation").arg(sid);
-        }
-    }
-
-    if let Some(ref model) = req.agent.model {
-        if !model.is_empty() {
-            cmd.arg("--model").arg(model);
-        }
-    }
-
-    if let Some(effort) = req.agent.effort {
-        cmd.arg("--effort").arg(effort.as_cli_arg());
-    }
-
-    match req.effective_permission_mode() {
-        PermissionMode::Plan => {
-            cmd.arg("--mode").arg("plan");
-        }
-        PermissionMode::AcceptEdits => {
-            cmd.arg("--mode").arg("accept-edits");
-        }
-        PermissionMode::Auto => {
-            cmd.arg("--mode").arg("auto");
-        }
-        PermissionMode::Sandbox => {
-            cmd.arg("--sandbox").arg("--mode").arg("auto");
-        }
-        PermissionMode::Bypass => {
-            cmd.arg("--dangerously-skip-permissions");
-        }
-    }
-
-    for dir in req.extra_dirs_dedup() {
-        cmd.arg("--add-dir").arg(dir);
-    }
-
-    let prompt_text = if req.agent.session_id.is_none() && !req.agent.system_prompt.trim().is_empty()
-    {
-        format!(
-            "[System Persona & Instructions]\n{}\n\n[User Request]\n{}",
-            req.agent.system_prompt.trim(),
-            req.prompt
-        )
-    } else {
-        req.prompt.clone()
-    };
-
-    cmd.arg(&prompt_text);
+    cmd.args(build_agy_args(&req));
     cmd.stdin(Stdio::null());
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());

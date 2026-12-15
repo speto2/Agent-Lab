@@ -22,14 +22,14 @@ The dedicated background Tokio thread (`spawn_runtime`), its UI-facing handle (`
 - `RuntimeCommand` (`src/runtime/manager.rs:19-33`): `SendPrompt`, `CancelAgent`, `RefreshDiscovery`, `TriggerWorkflow`, `SetSchedulerEnabled(bool)`.
 - `RuntimeHandle` (`src/runtime/manager.rs:35-55`): holds `cmd_tx`, `event_rx`, and `Arc<Mutex<Option<egui::Context>>>`.
 - `TurnRunner` (`src/runtime/manager.rs:57-215`): tracks `active_cancels: AsyncMutex<HashMap<Uuid, oneshot::Sender<()>>>` (cancels any prior run for the same agent before spawning a new one), forwards inner stream events (persisting `SessionBound` immediately), enforces `timeout_secs`, persists `AgentUsageStats` on completion, triggers `spawn_usage_refresh`, and implements `StepExecutor` for workflows.
-- `spawn_runtime` (`src/runtime/manager.rs:217-360`): spawns initial discovery + 60s periodic `spawn_discovery` loop + 5s scheduler loop (advances `next_run_at` before spawning `execute_workflow` to prevent double-firing) + main command dispatcher.
+- `spawn_runtime` (`src/runtime/manager.rs:217-339`): spawns initial discovery + 60s periodic `spawn_discovery` loop + 5s scheduler loop (each tick calls `claim_due_workflows`, which advances `next_run_at` before `execute_workflow` is spawned, to prevent double-firing) + main command dispatcher.
 
 ## Connected to
 
 - **owns:** Tokio runtime thread, `active_cancels` map, periodic discovery & scheduler loops
 - **owned-by:** `AgentLabApp.runtime` (`src/app.rs`)
 - **joins:** [provider-adapters.md](provider-adapters.md) (`run_agy_turn`, `run_claude_turn`), [stream-protocol.md](stream-protocol.md) (`RuntimeEvent`, `TurnRequest`), [workflow.md](workflow.md) (`execute_workflow`), [sqlite-store.md](sqlite-store.md) (`Store` clone)
-- **looks-like-but-is-not:** `spawn_usage_refresh` (`src/runtime/manager.rs:393-412`) emits `DiscoveryUpdated` with empty `agy_models` and `mcps` vectors—it only refreshes quota/stats, not full MCP/model discovery.
+- **looks-like-but-is-not:** `spawn_usage_refresh` (`src/runtime/manager.rs:372-391`) emits `DiscoveryUpdated` with empty `agy_models` and `mcps` vectors—it only refreshes quota/stats, not full MCP/model discovery.
 
 ## If you change this
 

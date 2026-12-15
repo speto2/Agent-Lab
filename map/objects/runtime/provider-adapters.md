@@ -20,11 +20,11 @@ Agent Lab intentionally avoids API keys and SDK wrappers, driving the user's ins
 ## Shape
 
 - **`agy` adapter (`src/runtime/agy.rs`):**
-  - `run_agy_turn` (`src/runtime/agy.rs:18-301`): invokes `agy -p --output-format stream-json`, `--conversation <sid>`, `--model`, `--effort`, permission flags (`--mode plan|accept-edits|auto`, `--sandbox --mode auto`, or `--dangerously-skip-permissions`), `--add-dir`, and prepends `[System Persona & Instructions]` into the first turn prompt when `session_id.is_none()`.
-  - Discovery (`src/runtime/agy.rs:303-354`): `agy usage --json`, `agy models`, `agy mcp list` plus plugin directories scanned from `~/.gemini/antigravity-cli/mcp/`.
+  - `build_agy_args` (`src/runtime/agy.rs:20-70`) builds the argument list; `run_agy_turn` (`src/runtime/agy.rs:72-304`) spawns it. Flags: `agy -p --output-format stream-json`, `--conversation <sid>`, `--model`, `--effort`, permission flags (`--mode plan|accept-edits|auto`, `--sandbox --mode auto`, or `--dangerously-skip-permissions`), `--add-dir`, and prepends `[System Persona & Instructions]` into the first turn prompt when `session_id.is_none()`.
+  - Discovery (`src/runtime/agy.rs:306-357`): `agy usage --json`, `agy models`, `agy mcp list` plus plugin directories scanned from `~/.gemini/antigravity-cli/mcp/`.
 - **`claude` adapter (`src/runtime/claude.rs`):**
-  - `run_claude_turn` (`src/runtime/claude.rs:15-288`): invokes `claude -p --output-format stream-json --verbose --include-partial-messages`, `--resume <sid>`, `--model`, `--effort`, `--append-system-prompt`, permission flags (`--permission-mode plan|acceptEdits|auto`, `--restricted`, or `--dangerously-skip-permissions`), `--add-dir`.
-  - Discovery (`src/runtime/claude.rs:290-335`): `claude mcp list`, plus local stats preferring `~/.claude/history.jsonl` enriched with tool-call counts from `~/.claude/stats-cache.json`.
+  - `build_claude_args` (`src/runtime/claude.rs:21-87`) builds the argument list; `run_claude_turn` (`src/runtime/claude.rs:89-313`) spawns it. Flags: `claude -p --output-format stream-json --verbose --include-partial-messages`, `--resume <sid>`, `--model`, `--effort`, `--append-system-prompt`, permission flags (`--permission-mode plan|acceptEdits|auto`, Sandbox = `--settings CLAUDE_SANDBOX_SETTINGS --permission-mode auto` to match agy's `--sandbox --mode auto`, or `--dangerously-skip-permissions`), `--add-dir`. Not `--restricted`: that flag removes Bash/WebFetch instead of sandboxing them.
+  - Discovery (`src/runtime/claude.rs:315-360`): `claude mcp list`, plus local stats preferring `~/.claude/history.jsonl` enriched with tool-call counts from `~/.claude/stats-cache.json`.
 - Both adapters run inside `req.lab.root_path`, capture stderr in a separate task, support immediate `child.kill()` via `cancel_rx`, and emit `PermissionBlocked` if stream items or final error match `looks_like_permission_block()`.
 
 ## Connected to

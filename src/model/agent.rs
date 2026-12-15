@@ -84,7 +84,7 @@ impl PermissionMode {
             PermissionMode::Plan => "Read-only planning & inspection; no file edits or commands.",
             PermissionMode::AcceptEdits => "Default for interactive chat: auto-accepts workspace edits, prompts/blocks risky actions.",
             PermissionMode::Auto => "Autonomous execution suitable for trusted unattended workflows.",
-            PermissionMode::Sandbox => "Runs tools with CLI terminal/workspace sandboxing enabled.",
+            PermissionMode::Sandbox => "Autonomous, but shell commands run inside the CLI's OS sandbox (agy --sandbox; claude sandbox.enabled).",
             PermissionMode::Bypass => "Skips all CLI permission checks (--dangerously-skip-permissions). Use with care.",
         }
     }

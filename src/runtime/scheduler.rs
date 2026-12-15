@@ -254,6 +254,13 @@ pub async fn execute_workflow<E: StepExecutor>(
         let _ = event_tx.send(RuntimeEvent::WorkflowRunUpdated(run.clone()));
     }
 
+    // Steps never reached because an earlier step failed and aborted the run.
+    for step_run in run.step_runs.iter_mut() {
+        if step_run.status == RunStatus::Queued {
+            step_run.status = RunStatus::Cancelled;
+        }
+    }
+
     run.status = if any_failed {
         RunStatus::Failed
     } else {
@@ -263,16 +270,53 @@ pub async fn execute_workflow<E: StepExecutor>(
     let _ = store.upsert_workflow_run(&run);
     let _ = event_tx.send(RuntimeEvent::WorkflowRunUpdated(run.clone()));
 
-    // Update workflow timestamps
-    let mut updated_wf = workflow;
+    // Update only the run timestamps on the *current* stored workflow, so edits
+    // made while this run was in flight are kept and a workflow deleted mid-run
+    // is not recreated.
     let now = Utc::now();
-    updated_wf.last_run_at = Some(now);
-    if updated_wf.enabled {
-        updated_wf.next_run_at = compute_next_run(&updated_wf.trigger, now).ok().flatten();
+    let current = store
+        .load_all_workflows()
+        .unwrap_or_default()
+        .into_iter()
+        .find(|w| w.id == workflow.id);
+    if let Some(mut updated_wf) = current {
+        updated_wf.last_run_at = Some(now);
+        if updated_wf.enabled {
+            updated_wf.next_run_at = compute_next_run(&updated_wf.trigger, now).ok().flatten();
+        }
+        let _ = store.upsert_workflow(&updated_wf);
     }
-    let _ = store.upsert_workflow(&updated_wf);
 
     run
+}
+
+/// One Night Shift scheduler tick: returns the enabled workflows due at `now`.
+///
+/// Each returned workflow has its `next_run_at` advanced and persisted *before*
+/// it is returned, so the next tick cannot fire it again while it is still
+/// running. Enabled workflows with no `next_run_at` get one scheduled (not run).
+pub fn claim_due_workflows(store: &Store, now: DateTime<Utc>) -> Vec<Workflow> {
+    let mut due = Vec::new();
+    for mut wf in store.load_all_workflows().unwrap_or_default() {
+        if !wf.enabled {
+            continue;
+        }
+        match wf.next_run_at {
+            Some(next_at) if next_at <= now => {
+                wf.next_run_at = compute_next_run(&wf.trigger, now).ok().flatten();
+                let _ = store.upsert_workflow(&wf);
+                due.push(wf);
+            }
+            None => {
+                if let Ok(Some(next_at)) = compute_next_run(&wf.trigger, now) {
+                    wf.next_run_at = Some(next_at);
+                    let _ = store.upsert_workflow(&wf);
+                }
+            }
+            _ => {}
+        }
+    }
+    due
 }
 
 /// Helper to suggest a safe default permission mode for unattended workflow steps.
