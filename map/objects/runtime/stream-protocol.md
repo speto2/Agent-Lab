@@ -1,0 +1,52 @@
+---
+type: object
+cluster: runtime
+universe: live
+status: verified
+verified_date: 2026-12-14
+verified_ref: working-tree
+description: TurnRequest/Outcome, RuntimeEvent bus, stream-json/discovery parsers, and tool-to-station classifier
+entity: src/runtime/protocol.rs
+---
+
+# Stream Protocol
+
+The shared runtime contract (`TurnRequest`, `TurnOutcome`, `RuntimeEvent`, `ParsedStreamItem`), NDJSON `stream-json` parser, discovery output parsers, and `classify_tool_station()` router.
+
+## Why this shape
+
+Both `agy` and `claude` emit variations of NDJSON `stream-json` and plain-text/JSON discovery output. Concentrating all pure parsing and station classification in `src/runtime/protocol.rs` keeps subprocess orchestration thin and makes every parser unit-testable without spawning real CLIs.
+
+## Shape
+
+- `TurnRequest` (`src/runtime/protocol.rs:14-55`): `agent`, `lab`, `linked_dirs`, `prompt`, `permission_override`, `timeout_secs`, `is_workflow`. `extra_dirs_dedup()` combines `lab.extra_dirs + linked_dirs + agent.extra_dirs`, filtering out `lab.root_path` and non-existent paths.
+- `TurnOutcome` (`src/runtime/protocol.rs:58-64`): `final_text`, `session_id`, `usage`, `duration_secs`, `permission_blocked`.
+- `RuntimeEvent` (`src/runtime/protocol.rs:67-129`): 13 variants carrying streaming text, tool lifecycle, session binding, permission blocks, turn completion/failure, discovery updates, Claude rate-limit windows, workflow runs, and handoff packets.
+- `classify_tool_station()` (`src/runtime/protocol.rs:159-257`): priority order is (1) MCP tools (`call_mcp_tool`, `mcp__*`, `mcp_*`, `server:tool`), (2) Git commands, (3) Terminal/shell, (4) Web/browser/HTTP, (5) File tools -> longest matching folder via `find_matching_folder()` (relative paths map to root folder), fallback `ToolCode`.
+- `parse_stream_json_line()` (`src/runtime/protocol.rs:367-575`): handles Claude (`stream_event`, `assistant`, `user` tool_result, `rate_limit_event`, `result`) and `agy` (`tool_call`, `text_delta`, untyped final envelope with `conversation_id`/`response`/`usage`).
+- Discovery parsers (`src/runtime/protocol.rs:795-1142`): `parse_agy_usage_json` (tolerates banner lines), `parse_agy_models_output`, `parse_agy_mcp_list`, `parse_claude_mcp_list`, `parse_claude_stats_json_as_of`, `parse_claude_history_jsonl_as_of`.
+
+## Connected to
+
+- **owns:** `TurnRequest`, `TurnOutcome`, `RuntimeEvent`, `ParsedStreamItem`, all pure parsers
+- **owned-by:** `runtime` module
+- **joins:** [provider-adapters.md](provider-adapters.md), [station-and-world-sim.md](../workspace/station-and-world-sim.md) (`StationKind`), [usage-and-quotas.md](../agents/usage-and-quotas.md)
+- **looks-like-but-is-not:** `ParsedStreamItem` is internal between `protocol.rs` and `agy.rs`/`claude.rs`; UI code only consumes `RuntimeEvent`.
+
+## If you change this
+
+- **Hits:** [provider-adapters.md](provider-adapters.md) (consumes `ParsedStreamItem`, emits `RuntimeEvent`), [app-shell.md](../ui/app-shell.md) (matches every `RuntimeEvent`), [tests/protocol_parsing.rs](../../../tests/protocol_parsing.rs)
+- **Does not hit:** [sqlite-store.md](sqlite-store.md) (`RuntimeEvent` and `ParsedStreamItem` are never persisted directly)
+
+## Surfaces
+
+| Surface | Role |
+|---|---|
+| `agy.rs` / `claude.rs` | calls stream & discovery parsers and station classifier |
+| `manager.rs` / `scheduler.rs` / `app.rs` | passes `TurnRequest` and `RuntimeEvent` |
+| `tests/protocol_parsing.rs` | exercises all parsers and station routing |
+
+## See
+
+- Source: [src/runtime/protocol.rs](../../../src/runtime/protocol.rs)
+- Tests: [tests/protocol_parsing.rs](../../../tests/protocol_parsing.rs)

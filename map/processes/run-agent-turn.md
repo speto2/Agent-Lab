@@ -1,0 +1,49 @@
+---
+type: process
+status: verified
+verified_date: 2026-12-14
+verified_ref: working-tree
+description: User or workflow prompt -> CLI subprocess -> stream-json events -> avatar motion, chat transcript, and SQLite stats
+consumes: [../objects/agents/agent.md, ../objects/workspace/lab.md, ../objects/workspace/lab-link-and-conduit.md]
+produces: [../objects/agents/chat-and-activity.md, ../objects/agents/usage-and-quotas.md, ../objects/runtime/sqlite-store.md]
+---
+
+# run-agent-turn
+
+Executes one conversational or workflow prompt against a local `agy` or `claude` CLI subprocess, streaming live tool activity to the 2D canvas and persisting the transcript, session handle, and token usage.
+
+## Input -> Movement -> Output
+
+Input is a user prompt from an open agent window (or a rendered workflow step prompt) paired with `AgentConfig`, `Lab`, and resolved `linked_dirs`. Movement spawns `agy` or `claude` in `lab.root_path`, parses NDJSON `stream-json` lines into `RuntimeEvent`s, steers the avatar across stations, and wakes the UI frame loop. Output is a persisted `ChatMessage`, updated `AgentConfig.session_id`, incremented `AgentUsageStats`, and a post-turn subscription quota refresh.
+
+## Why this shape
+
+Cancelling any prior run for the same `agent_id` inside `TurnRunner::run_turn` prevents interleaved CLI stdout streams against the same session, while forwarding events over an unbounded channel with `egui::Context::request_repaint()` keeps the desktop UI responsive at 60 FPS without polling subprocesses on the UI thread.
+
+## Steps
+
+1. UI submits `AgentWindowAction::SendPrompt`; `AgentLabApp::send_prompt_to_agent` persists the user `ChatMessage`, resolves `linked_dirs` via `resolve_linked_dirs`, and sends `RuntimeCommand::SendPrompt(TurnRequest)` (`src/app.rs:402-433`).
+2. `spawn_runtime` dispatches `TurnRunner::run_turn` on a Tokio task (`src/runtime/manager.rs:311-316`).
+3. `TurnRunner::run_turn` cancels any active turn for `agent_id`, registers a new `oneshot` cancel token, emits `AgentStatus::Thinking`, and spawns an event forwarder that persists `SessionBound` immediately and calls `request_repaint()` (`src/runtime/manager.rs:84-123`).
+4. Dispatches by `Provider` to `run_agy_turn` (`src/runtime/agy.rs:18-301`) or `run_claude_turn` (`src/runtime/claude.rs:15-288`), spawning the CLI inside `lab.root_path` with `--add-dir` from `TurnRequest::extra_dirs_dedup()`.
+5. Each stdout line passes through `parse_stream_json_line` (`src/runtime/protocol.rs:367-575`); `ToolUse` items call `classify_tool_station` (`src/runtime/protocol.rs:159-257`) and emit `StatusChanged(RunningTool)` + `ToolStarted`, moving the avatar via `WorldSim::step` (`src/sim/world.rs:86-203`).
+6. On exit (or timeout/cancel), `TurnRunner` persists `session_id` and `AgentUsageStats`, emits `TurnCompleted` (or `TurnFailed`), schedules `spawn_usage_refresh`, and sets status to `NeedsApproval` or `Idle` (`src/runtime/manager.rs:149-202`).
+7. `AgentLabApp::drain_runtime_events` finalizes and persists the streaming assistant `ChatMessage`, updates in-memory `usage_stats`, and appends to `activities` (`src/app.rs:138-285`).
+
+## If you change this
+
+- **Hits:** [runtime-manager.md](../objects/runtime/runtime-manager.md), [provider-adapters.md](../objects/runtime/provider-adapters.md), [stream-protocol.md](../objects/runtime/stream-protocol.md), [app-shell.md](../objects/ui/app-shell.md)
+- **Does not hit:** [world-canvas.md](../objects/ui/world-canvas.md) camera/grid code or [workflow.md](../objects/runtime/workflow.md) cron parsing
+
+## Surfaces
+
+| Surface | Role |
+|---|---|
+| `AgentLabApp` (`src/app.rs`) | initiates interactive turns and drains `RuntimeEvent` |
+| `TurnRunner` (`src/runtime/manager.rs`) | owns subprocess cancellation, timeout, DB usage writes |
+| `agy` / `claude` CLIs | external child processes producing `stream-json` |
+
+## See
+
+- Objects: [agent.md](../objects/agents/agent.md), [runtime-manager.md](../objects/runtime/runtime-manager.md), [stream-protocol.md](../objects/runtime/stream-protocol.md), [provider-adapters.md](../objects/runtime/provider-adapters.md), [chat-and-activity.md](../objects/agents/chat-and-activity.md)
+- Source: [src/app.rs](../../src/app.rs), [src/runtime/manager.rs](../../src/runtime/manager.rs), [src/runtime/agy.rs](../../src/runtime/agy.rs), [src/runtime/claude.rs](../../src/runtime/claude.rs)

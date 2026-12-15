@@ -1,0 +1,335 @@
+use chrono::Local;
+use std::process::Stdio;
+use std::time::Instant;
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::Command;
+use tokio::sync::{mpsc, oneshot};
+
+use crate::model::{AgentStatus, ClaudeUsageSnapshot, DiscoveredMcp, PermissionMode, TurnUsage};
+use crate::runtime::protocol::{
+    classify_tool_station, looks_like_permission_block, parse_claude_history_jsonl_as_of,
+    parse_claude_mcp_list, parse_claude_stats_json_as_of, parse_stream_json_line,
+    summarize_tool_call, ParsedStreamItem, RuntimeEvent, TurnOutcome, TurnRequest,
+};
+
+pub async fn run_claude_turn(
+    req: TurnRequest,
+    event_tx: mpsc::UnboundedSender<RuntimeEvent>,
+    mut cancel_rx: oneshot::Receiver<()>,
+) -> Result<TurnOutcome, String> {
+    let started = Instant::now();
+    let agent_id = req.agent.id;
+    let lab_folders = req.all_lab_folders();
+
+    let mut cmd = Command::new("claude");
+    cmd.current_dir(&req.lab.root_path);
+    cmd.arg("-p")
+        .arg("--output-format")
+        .arg("stream-json")
+        .arg("--verbose")
+        .arg("--include-partial-messages");
+
+    if let Some(ref sid) = req.agent.session_id {
+        if !sid.is_empty() {
+            cmd.arg("--resume").arg(sid);
+        }
+    }
+
+    if let Some(ref model) = req.agent.model {
+        if !model.is_empty() {
+            cmd.arg("--model").arg(model);
+        }
+    }
+
+    if let Some(effort) = req.agent.effort {
+        cmd.arg("--effort").arg(effort.as_cli_arg());
+    }
+
+    if !req.agent.system_prompt.trim().is_empty() {
+        cmd.arg("--append-system-prompt")
+            .arg(req.agent.system_prompt.trim());
+    }
+
+    match req.effective_permission_mode() {
+        PermissionMode::Plan => {
+            cmd.arg("--permission-mode").arg("plan");
+        }
+        PermissionMode::AcceptEdits => {
+            cmd.arg("--permission-mode").arg("acceptEdits");
+        }
+        PermissionMode::Auto => {
+            cmd.arg("--permission-mode").arg("auto");
+        }
+        PermissionMode::Sandbox => {
+            cmd.arg("--restricted");
+        }
+        PermissionMode::Bypass => {
+            cmd.arg("--dangerously-skip-permissions");
+        }
+    }
+
+    for dir in req.extra_dirs_dedup() {
+        cmd.arg("--add-dir").arg(dir);
+    }
+
+    cmd.arg(&req.prompt);
+    cmd.stdin(Stdio::null());
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to spawn `claude`: {}", e))?;
+
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "Failed to capture claude stdout".to_string())?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| "Failed to capture claude stderr".to_string())?;
+
+    let stderr_task = tokio::spawn(async move {
+        let mut reader = BufReader::new(stderr).lines();
+        let mut buf = String::new();
+        while let Ok(Some(line)) = reader.next_line().await {
+            if !buf.is_empty() {
+                buf.push('\n');
+            }
+            buf.push_str(&line);
+        }
+        buf
+    });
+
+    let mut reader = BufReader::new(stdout).lines();
+    let mut accumulated_text = String::new();
+    let mut final_text_override: Option<String> = None;
+    let mut bound_session: Option<String> = req.agent.session_id.clone();
+    let mut usage = TurnUsage::default();
+    let mut tool_calls_count = 0u64;
+    let mut reported_duration = 0.0f64;
+    let mut permission_blocked: Option<String> = None;
+    let mut final_error: Option<String> = None;
+
+    loop {
+        tokio::select! {
+            _ = &mut cancel_rx => {
+                let _ = child.kill().await;
+                return Err("Turn cancelled by user".to_string());
+            }
+            line_res = reader.next_line() => {
+                match line_res {
+                    Ok(Some(line)) => {
+                        let parsed = parse_stream_json_line(&line);
+                        for item in parsed {
+                            match item {
+                                ParsedStreamItem::SessionId(sid) => {
+                                    if bound_session.as_deref() != Some(sid.as_str()) {
+                                        bound_session = Some(sid.clone());
+                                        let _ = event_tx.send(RuntimeEvent::SessionBound {
+                                            agent_id,
+                                            session_id: sid,
+                                        });
+                                    }
+                                }
+                                ParsedStreamItem::TextDelta(delta) => {
+                                    accumulated_text.push_str(&delta);
+                                    let _ = event_tx.send(RuntimeEvent::TextDelta { agent_id, delta });
+                                }
+                                ParsedStreamItem::FullAssistantText(full) => {
+                                    if accumulated_text.is_empty() {
+                                        accumulated_text = full.clone();
+                                        let _ = event_tx.send(RuntimeEvent::TextDelta {
+                                            agent_id,
+                                            delta: full,
+                                        });
+                                    } else if full.len() > accumulated_text.len() && full.starts_with(&accumulated_text) {
+                                        let diff = full[accumulated_text.len()..].to_string();
+                                        accumulated_text = full;
+                                        let _ = event_tx.send(RuntimeEvent::TextDelta {
+                                            agent_id,
+                                            delta: diff,
+                                        });
+                                    }
+                                }
+                                ParsedStreamItem::ToolUse { id, name, args } => {
+                                    tool_calls_count += 1;
+                                    let station = classify_tool_station(&name, args.as_ref(), &lab_folders);
+                                    let summary = summarize_tool_call(&name, args.as_ref());
+                                    let _ = event_tx.send(RuntimeEvent::StatusChanged {
+                                        agent_id,
+                                        status: AgentStatus::RunningTool {
+                                            tool_name: name.clone(),
+                                            summary: summary.clone(),
+                                            target_station: station.clone(),
+                                        },
+                                    });
+                                    let _ = event_tx.send(RuntimeEvent::ToolStarted {
+                                        agent_id,
+                                        call_id: id,
+                                        tool_name: name,
+                                        summary,
+                                        station,
+                                    });
+                                }
+                                ParsedStreamItem::ToolResult { id, ok, summary } => {
+                                    let _ = event_tx.send(RuntimeEvent::ToolFinished {
+                                        agent_id,
+                                        call_id: id,
+                                        ok,
+                                        summary,
+                                    });
+                                    let _ = event_tx.send(RuntimeEvent::StatusChanged {
+                                        agent_id,
+                                        status: AgentStatus::Thinking,
+                                    });
+                                }
+                                ParsedStreamItem::PermissionBlocked(reason) => {
+                                    permission_blocked = Some(reason.clone());
+                                    let _ = event_tx.send(RuntimeEvent::PermissionBlocked {
+                                        agent_id,
+                                        reason,
+                                        pending_prompt: req.prompt.clone(),
+                                    });
+                                }
+                                ParsedStreamItem::RateLimit(rl) => {
+                                    let _ = event_tx.send(RuntimeEvent::ClaudeRateLimitUpdated(rl));
+                                }
+                                ParsedStreamItem::FinalResult {
+                                    text,
+                                    session_id,
+                                    usage: u,
+                                    duration_secs,
+                                    is_error,
+                                    error_msg,
+                                } => {
+                                    if let Some(sid) = session_id {
+                                        bound_session = Some(sid.clone());
+                                        let _ = event_tx.send(RuntimeEvent::SessionBound {
+                                            agent_id,
+                                            session_id: sid,
+                                        });
+                                    }
+                                    if u.effective_total() > 0 || u.cache_read_tokens > 0 {
+                                        usage = u;
+                                    }
+                                    if duration_secs > 0.0 {
+                                        reported_duration = duration_secs;
+                                    }
+                                    if let Some(t) = text {
+                                        if !t.is_empty() {
+                                            final_text_override = Some(t);
+                                        }
+                                    }
+                                    if is_error {
+                                        final_error = error_msg;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(e) => {
+                        final_error = Some(format!("Error reading claude stdout: {}", e));
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    let exit_status = child
+        .wait()
+        .await
+        .map_err(|e| format!("Failed awaiting claude exit: {}", e))?;
+    let stderr_text = stderr_task.await.unwrap_or_default();
+
+    if let Some(err) = final_error {
+        if looks_like_permission_block(&err) && permission_blocked.is_none() {
+            let _ = event_tx.send(RuntimeEvent::PermissionBlocked {
+                agent_id,
+                reason: err.clone(),
+                pending_prompt: req.prompt.clone(),
+            });
+        }
+        return Err(err);
+    }
+
+    let final_text = if !accumulated_text.is_empty() {
+        accumulated_text
+    } else if let Some(ov) = final_text_override {
+        ov
+    } else if !exit_status.success() {
+        let msg = if stderr_text.trim().is_empty() {
+            format!("claude exited with status {}", exit_status)
+        } else {
+            stderr_text.trim().to_string()
+        };
+        return Err(msg);
+    } else {
+        "(Completed with no text output)".to_string()
+    };
+
+    usage.tool_calls = tool_calls_count;
+    let elapsed = if reported_duration > 0.0 {
+        reported_duration
+    } else {
+        started.elapsed().as_secs_f64()
+    };
+
+    Ok(TurnOutcome {
+        final_text,
+        session_id: bound_session,
+        usage,
+        duration_secs: elapsed,
+        permission_blocked,
+    })
+}
+
+pub async fn fetch_claude_mcps() -> Vec<DiscoveredMcp> {
+    let Ok(out) = Command::new("claude").arg("mcp").arg("list").output().await else {
+        return Vec::new();
+    };
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    parse_claude_mcp_list(&stdout)
+}
+
+pub async fn read_claude_local_stats() -> Option<ClaudeUsageSnapshot> {
+    let home = directories::UserDirs::new()?.home_dir().to_path_buf();
+    let today = Local::now().date_naive();
+
+    // Prefer real-time ~/.claude/history.jsonl (updated on every prompt) over
+    // lazily-computed ~/.claude/stats-cache.json which can be days stale and
+    // counts raw internal JSONL transcript events.
+    let history_path = home.join(".claude/history.jsonl");
+    let stats_path = home.join(".claude/stats-cache.json");
+
+    let stats_snap = tokio::fs::read_to_string(&stats_path)
+        .await
+        .ok()
+        .and_then(|raw| parse_claude_stats_json_as_of(&raw, today).ok());
+
+    if let Ok(raw_history) = tokio::fs::read_to_string(&history_path).await {
+        let mut snap = parse_claude_history_jsonl_as_of(&raw_history, today, false);
+        // Optionally enrich daily tool-call counts from date-filtered stats-cache where dates overlap
+        if let Some(cache) = stats_snap {
+            let mut total_tools = 0u64;
+            for day in &mut snap.recent_days {
+                if let Some(cached_day) = cache.recent_days.iter().find(|d| d.date == day.date) {
+                    day.tool_call_count = cached_day.tool_call_count;
+                    total_tools = total_tools.saturating_add(cached_day.tool_call_count);
+                }
+            }
+            snap.total_tool_calls_7d = total_tools;
+            snap.latest_tool_calls = snap
+                .recent_days
+                .last()
+                .map(|d| d.tool_call_count)
+                .unwrap_or(0);
+        }
+        return Some(snap);
+    }
+
+    stats_snap
+}

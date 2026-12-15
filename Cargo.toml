@@ -1,0 +1,31 @@
+[package]
+name = "agent-lab"
+version = "0.1.0"
+edition = "2021"
+description = "Native Linux desktop multi-agent lab harness for agy and claude subscriptions"
+
+[lib]
+name = "agent_lab"
+path = "src/lib.rs"
+
+[[bin]]
+name = "agent-lab"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "sync", "time", "io-util", "fs"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+cron = "0.15"
+directories = "6"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+thiserror = "2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"

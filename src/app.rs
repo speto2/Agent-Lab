@@ -1,0 +1,877 @@
+use chrono::Utc;
+use eframe::egui;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+use uuid::Uuid;
+
+use crate::db::Store;
+use crate::model::{
+    ActivityEntry, AgentConfig, AgentStatus, AgentUsageStats, AgyQuotaSnapshot, ChatMessage,
+    ClaudeRateLimitWindow, ClaudeUsageSnapshot, DiscoveredMcp, Lab, LabLink, MessageRole,
+    ModelOption, PermissionMode, ToolCallRecord, ToolCallStatus, Workflow, WorkflowRun,
+};
+use crate::runtime::scheduler::{compute_next_run, resolve_linked_dirs};
+use crate::runtime::{RuntimeCommand, RuntimeEvent, RuntimeHandle, TurnRequest};
+use crate::sim::WorldSim;
+use crate::ui::agent_window::{show_agent_window, AgentWindowAction, AgentWindowState};
+use crate::ui::canvas::{show_world_canvas, CanvasAction, CanvasCamera, CanvasInteraction};
+use crate::ui::lab_dialog::{
+    show_add_agent_dialog, show_connect_labs_dialog, show_lab_dialog, AddAgentAction,
+    AddAgentDialogState, ConnectLabsAction, ConnectLabsDialogState, LabDialogAction,
+    LabDialogState,
+};
+use crate::ui::sidebar::{show_sidebar, SidebarAction};
+use crate::ui::theme::{self, ThemeConfig};
+use crate::ui::theme_dialog::{show_theme_dialog, ThemeDialogAction};
+use crate::ui::top_bar::{show_top_bar, TopBarAction};
+use crate::ui::workflow_panel::{show_workflow_panel, WorkflowPanelAction, WorkflowPanelState};
+
+pub struct AgentLabApp {
+    store: Store,
+    runtime: RuntimeHandle,
+    repaint_registered: bool,
+
+    // Domain state
+    labs: Vec<Lab>,
+    links: Vec<LabLink>,
+    agents: Vec<AgentConfig>,
+    statuses: HashMap<Uuid, AgentStatus>,
+    messages: HashMap<Uuid, Vec<ChatMessage>>,
+    activities: HashMap<Uuid, Vec<ActivityEntry>>,
+    usage_stats: HashMap<Uuid, AgentUsageStats>,
+    workflows: Vec<Workflow>,
+    runs: Vec<WorkflowRun>,
+
+    // Live discovery state
+    agy_quota: Option<AgyQuotaSnapshot>,
+    agy_models: Vec<ModelOption>,
+    mcps: Vec<DiscoveredMcp>,
+    claude_stats: Option<ClaudeUsageSnapshot>,
+    claude_rate_limits: Vec<ClaudeRateLimitWindow>,
+
+    // Simulation & canvas state
+    sim: WorldSim,
+    camera: CanvasCamera,
+    canvas_interaction: CanvasInteraction,
+    last_frame: Instant,
+    initial_fit_done: bool,
+
+    // UI chrome state
+    sidebar_open: bool,
+    workflows_open: bool,
+    theme_settings_open: bool,
+    theme_config: ThemeConfig,
+    scheduler_enabled: bool,
+    open_agent_windows: Vec<Uuid>,
+    agent_window_states: HashMap<Uuid, AgentWindowState>,
+    lab_dialog: Option<LabDialogState>,
+    add_agent_dialog: Option<AddAgentDialogState>,
+    connect_labs_dialog: Option<ConnectLabsDialogState>,
+    workflow_panel_state: WorkflowPanelState,
+}
+
+impl AgentLabApp {
+    pub fn new(store: Store, runtime: RuntimeHandle, scheduler_enabled: bool) -> Self {
+        let labs = store.load_all_labs().unwrap_or_default();
+        let links = store.load_all_links().unwrap_or_default();
+        let agents = store.load_all_agents().unwrap_or_default();
+        let workflows = store.load_all_workflows().unwrap_or_default();
+        let runs = store.load_recent_workflow_runs(40).unwrap_or_default();
+
+        let mut usage_stats = HashMap::new();
+        for st in store.load_all_usage_stats().unwrap_or_default() {
+            usage_stats.insert(st.agent_id, st);
+        }
+
+        let mut messages = HashMap::new();
+        let mut statuses = HashMap::new();
+        for a in &agents {
+            let msgs = store.load_messages(a.id, 100).unwrap_or_default();
+            messages.insert(a.id, msgs);
+            statuses.insert(a.id, AgentStatus::Idle);
+        }
+
+        let now = Utc::now();
+        let claude_rate_limits: Vec<ClaudeRateLimitWindow> = store
+            .get_setting("claude_rate_limits_json")
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str::<Vec<ClaudeRateLimitWindow>>(&raw).ok())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|rl| !rl.is_expired(now))
+            .collect();
+
+        let theme_config: ThemeConfig = store
+            .get_setting(theme::THEME_SETTINGS_KEY)
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str::<ThemeConfig>(&raw).ok())
+            .unwrap_or_default();
+
+        Self {
+            store,
+            runtime,
+            repaint_registered: false,
+            labs,
+            links,
+            agents,
+            statuses,
+            messages,
+            activities: HashMap::new(),
+            usage_stats,
+            workflows,
+            runs,
+            agy_quota: None,
+            agy_models: Vec::new(),
+            mcps: Vec::new(),
+            claude_stats: None,
+            claude_rate_limits,
+            sim: WorldSim::default(),
+            camera: CanvasCamera::default(),
+            canvas_interaction: CanvasInteraction::default(),
+            last_frame: Instant::now(),
+            initial_fit_done: false,
+            sidebar_open: true,
+            workflows_open: false,
+            theme_settings_open: false,
+            theme_config,
+            scheduler_enabled,
+            open_agent_windows: Vec::new(),
+            agent_window_states: HashMap::new(),
+            lab_dialog: None,
+            add_agent_dialog: None,
+            connect_labs_dialog: None,
+            workflow_panel_state: WorkflowPanelState::default(),
+        }
+    }
+
+    fn drain_runtime_events(&mut self) {
+        while let Some(ev) = self.runtime.try_recv_event() {
+            match ev {
+                RuntimeEvent::SessionBound {
+                    agent_id,
+                    session_id,
+                } => {
+                    if let Some(a) = self.agents.iter_mut().find(|a| a.id == agent_id) {
+                        a.session_id = Some(session_id);
+                    }
+                }
+                RuntimeEvent::StatusChanged { agent_id, status } => {
+                    self.push_activity(
+                        agent_id,
+                        "STATUS",
+                        status.short_text(),
+                        Some(status.target_station()),
+                    );
+                    self.statuses.insert(agent_id, status);
+                }
+                RuntimeEvent::TextDelta { agent_id, delta } => {
+                    let msg = self.ensure_streaming_assistant_message(agent_id);
+                    msg.content.push_str(&delta);
+                }
+                RuntimeEvent::ToolStarted {
+                    agent_id,
+                    call_id,
+                    tool_name,
+                    summary,
+                    station,
+                } => {
+                    self.push_activity(
+                        agent_id,
+                        "TOOL",
+                        format!("{} -> {}", summary, station.short_label()),
+                        Some(station.clone()),
+                    );
+                    let msg = self.ensure_streaming_assistant_message(agent_id);
+                    msg.tool_calls.push(ToolCallRecord {
+                        id: call_id,
+                        name: tool_name,
+                        summary,
+                        station,
+                        status: ToolCallStatus::Running,
+                        started_at: Utc::now(),
+                        finished_at: None,
+                    });
+                }
+                RuntimeEvent::ToolFinished {
+                    agent_id,
+                    call_id,
+                    ok,
+                    summary,
+                } => {
+                    if let Some(msgs) = self.messages.get_mut(&agent_id) {
+                        if let Some(last) = msgs.iter_mut().rev().find(|m| m.streaming) {
+                            if let Some(tc) =
+                                last.tool_calls.iter_mut().rev().find(|t| t.id == call_id)
+                            {
+                                tc.status = if ok {
+                                    ToolCallStatus::Completed
+                                } else {
+                                    ToolCallStatus::Failed
+                                };
+                                tc.finished_at = Some(Utc::now());
+                            }
+                        }
+                    }
+                    self.push_activity(
+                        agent_id,
+                        if ok { "TOOL OK" } else { "TOOL ERR" },
+                        summary,
+                        None,
+                    );
+                }
+                RuntimeEvent::PermissionBlocked {
+                    agent_id,
+                    reason,
+                    pending_prompt,
+                } => {
+                    if let Some(msgs) = self.messages.get_mut(&agent_id) {
+                        if let Some(last) = msgs.iter_mut().rev().find(|m| m.streaming) {
+                            if let Some(tc) = last.tool_calls.last_mut() {
+                                tc.status = ToolCallStatus::Blocked;
+                            }
+                        }
+                    }
+                    self.push_activity(agent_id, "APPROVAL", reason.clone(), None);
+                    self.statuses.insert(
+                        agent_id,
+                        AgentStatus::NeedsApproval {
+                            reason,
+                            pending_prompt,
+                        },
+                    );
+                }
+                RuntimeEvent::TurnCompleted {
+                    agent_id,
+                    final_text,
+                    usage,
+                    duration_secs,
+                    is_workflow: _,
+                } => {
+                    let msg = self.ensure_streaming_assistant_message(agent_id);
+                    if msg.content.trim().is_empty() {
+                        msg.content = final_text;
+                    }
+                    msg.streaming = false;
+                    for tc in &mut msg.tool_calls {
+                        if tc.status == ToolCallStatus::Running {
+                            tc.status = ToolCallStatus::Completed;
+                            tc.finished_at = Some(Utc::now());
+                        }
+                    }
+                    let msg_clone = msg.clone();
+                    let _ = self.store.upsert_message(&msg_clone);
+
+                    let stats = self
+                        .usage_stats
+                        .entry(agent_id)
+                        .or_insert_with(|| AgentUsageStats::empty(agent_id));
+                    stats.record_turn(&usage, duration_secs);
+
+                    self.push_activity(
+                        agent_id,
+                        "DONE",
+                        format!(
+                            "Completed in {:.1}s ({} tok, {} tools)",
+                            duration_secs,
+                            usage.effective_total(),
+                            usage.tool_calls
+                        ),
+                        None,
+                    );
+                }
+                RuntimeEvent::TurnFailed { agent_id, error } => {
+                    // Close any open streaming message first
+                    if let Some(msgs) = self.messages.get_mut(&agent_id) {
+                        if let Some(last) = msgs.iter_mut().rev().find(|m| m.streaming) {
+                            last.streaming = false;
+                            let _ = self.store.upsert_message(last);
+                        }
+                    }
+                    let err_msg = ChatMessage::new(agent_id, MessageRole::System, error.clone());
+                    let _ = self.store.upsert_message(&err_msg);
+                    self.messages.entry(agent_id).or_default().push(err_msg);
+                    self.push_activity(agent_id, "ERROR", error, None);
+                }
+                RuntimeEvent::DiscoveryUpdated {
+                    agy_quota,
+                    agy_models,
+                    mcps,
+                    claude_stats,
+                } => {
+                    if agy_quota.is_some() {
+                        self.agy_quota = agy_quota;
+                    }
+                    if !agy_models.is_empty() {
+                        self.agy_models = agy_models;
+                    }
+                    if !mcps.is_empty() {
+                        self.mcps = mcps;
+                    }
+                    if let Some(mut cs) = claude_stats {
+                        let now = Utc::now();
+                        self.claude_rate_limits.retain(|rl| !rl.is_expired(now));
+                        cs.rate_limits = self.claude_rate_limits.clone();
+                        self.claude_stats = Some(cs);
+                    }
+                }
+                RuntimeEvent::ClaudeRateLimitUpdated(rl) => {
+                    let now = Utc::now();
+                    self.claude_rate_limits.retain(|existing| {
+                        existing.window != rl.window && !existing.is_expired(now)
+                    });
+                    if !rl.is_expired(now) {
+                        self.claude_rate_limits.push(rl);
+                    }
+                    if let Ok(json) = serde_json::to_string(&self.claude_rate_limits) {
+                        let _ = self.store.set_setting("claude_rate_limits_json", &json);
+                    }
+                    if let Some(ref mut cs) = self.claude_stats {
+                        cs.rate_limits = self.claude_rate_limits.clone();
+                    }
+                }
+                RuntimeEvent::WorkflowRunUpdated(run) => {
+                    let finished = run.status.is_terminal();
+                    if let Some(existing) = self.runs.iter_mut().find(|r| r.id == run.id) {
+                        *existing = run;
+                    } else {
+                        self.runs.insert(0, run);
+                        self.runs.truncate(60);
+                    }
+                    if finished {
+                        self.workflows = self.store.load_all_workflows().unwrap_or_default();
+                    }
+                }
+                RuntimeEvent::HandoffPacketFired {
+                    from_lab,
+                    to_lab,
+                    from_agent,
+                    to_agent,
+                    label,
+                } => {
+                    self.sim
+                        .fire_packet(from_lab, to_lab, from_agent, to_agent, label);
+                }
+                RuntimeEvent::WorkflowTriggeredMessage {
+                    agent_id,
+                    prompt,
+                    workflow_name,
+                } => {
+                    let msg = ChatMessage::new(
+                        agent_id,
+                        MessageRole::WorkflowHandoff,
+                        format!("[Workflow: {}]\n{}", workflow_name, prompt),
+                    );
+                    let _ = self.store.upsert_message(&msg);
+                    self.messages.entry(agent_id).or_default().push(msg);
+                }
+            }
+        }
+    }
+
+    fn ensure_streaming_assistant_message(&mut self, agent_id: Uuid) -> &mut ChatMessage {
+        let list = self.messages.entry(agent_id).or_default();
+        let needs_new = list
+            .last()
+            .map(|m| !(m.role == MessageRole::Assistant && m.streaming))
+            .unwrap_or(true);
+        if needs_new {
+            let mut msg = ChatMessage::new(agent_id, MessageRole::Assistant, "");
+            msg.streaming = true;
+            list.push(msg);
+        }
+        list.last_mut().expect("message pushed")
+    }
+
+    fn push_activity(
+        &mut self,
+        agent_id: Uuid,
+        kind: &str,
+        detail: String,
+        station: Option<crate::model::StationKind>,
+    ) {
+        let log = self.activities.entry(agent_id).or_default();
+        log.push(ActivityEntry {
+            timestamp: Utc::now(),
+            kind: kind.to_string(),
+            detail,
+            station,
+        });
+        if log.len() > 150 {
+            log.drain(0..(log.len() - 150));
+        }
+    }
+
+    fn open_agent_window(&mut self, agent_id: Uuid) {
+        if !self.open_agent_windows.contains(&agent_id) {
+            self.open_agent_windows.push(agent_id);
+        }
+        self.agent_window_states.entry(agent_id).or_default();
+    }
+
+    fn send_prompt_to_agent(
+        &mut self,
+        agent_id: Uuid,
+        prompt: String,
+        permission_override: Option<PermissionMode>,
+    ) {
+        let Some(agent) = self.agents.iter().find(|a| a.id == agent_id).cloned() else {
+            return;
+        };
+        let Some(lab) = self.labs.iter().find(|l| l.id == agent.lab_id).cloned() else {
+            return;
+        };
+
+        let user_msg = ChatMessage::new(agent_id, MessageRole::User, prompt.clone());
+        let _ = self.store.upsert_message(&user_msg);
+        self.messages.entry(agent_id).or_default().push(user_msg);
+
+        let labs_map: HashMap<Uuid, Lab> = self.labs.iter().map(|l| (l.id, l.clone())).collect();
+        let linked_dirs = resolve_linked_dirs(lab.id, &labs_map, &self.links);
+
+        self.runtime.send(RuntimeCommand::SendPrompt {
+            req: Box::new(TurnRequest {
+                agent,
+                lab,
+                linked_dirs,
+                prompt,
+                permission_override,
+                timeout_secs: None,
+                is_workflow: false,
+            }),
+        });
+    }
+
+    fn suggested_new_lab_pos(&self) -> [f32; 2] {
+        if let Some(last) = self.labs.last() {
+            [last.canvas_pos[0] + last.canvas_size[0] + 90.0, last.canvas_pos[1]]
+        } else {
+            [80.0, 90.0]
+        }
+    }
+}
+
+impl eframe::App for AgentLabApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if !self.repaint_registered {
+            theme::apply_theme(ctx, &self.theme_config);
+            self.runtime.set_repaint_ctx(ctx.clone());
+            self.repaint_registered = true;
+        }
+
+        // 1. Drain background CLI / workflow / discovery events
+        self.drain_runtime_events();
+
+        // 2. Step 2D simulation
+        let now = Instant::now();
+        let dt = now.duration_since(self.last_frame).as_secs_f32();
+        self.last_frame = now;
+        self.sim.step(
+            dt,
+            &self.labs,
+            &self.agents,
+            &self.statuses,
+            &self.mcps,
+            &self.links,
+        );
+
+        // Request smooth animation repaints (60fps when active/animating, ~30fps calm idle breathing)
+        let any_active = self.statuses.values().any(|s| s.is_busy()) || !self.sim.packets.is_empty();
+        if any_active {
+            ctx.request_repaint_after(Duration::from_millis(16));
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(40));
+        }
+
+        // 3. Top HUD Bar
+        let top_actions = show_top_bar(
+            ctx,
+            self.sidebar_open,
+            self.workflows_open,
+            self.scheduler_enabled,
+            &self.statuses,
+            self.agy_quota.as_ref(),
+            self.claude_stats.as_ref(),
+            &self.runs,
+        );
+        for act in top_actions {
+            match act {
+                TopBarAction::NewLab => {
+                    let default_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+                    self.lab_dialog = Some(LabDialogState::new_lab(
+                        self.suggested_new_lab_pos(),
+                        default_dir,
+                    ));
+                }
+                TopBarAction::ConnectLabs => {
+                    self.connect_labs_dialog = Some(ConnectLabsDialogState::new(&self.labs));
+                }
+                TopBarAction::ToggleWorkflows => {
+                    self.workflows_open = !self.workflows_open;
+                }
+                TopBarAction::FitView => {
+                    if let Some(vp) = self.canvas_interaction.last_viewport {
+                        self.camera.fit_labs(vp, &self.labs);
+                    }
+                }
+                TopBarAction::RefreshDiscovery => {
+                    self.runtime.send(RuntimeCommand::RefreshDiscovery);
+                }
+                TopBarAction::ToggleSidebar => {
+                    self.sidebar_open = !self.sidebar_open;
+                }
+                TopBarAction::ToggleThemeSettings => {
+                    self.theme_settings_open = !self.theme_settings_open;
+                }
+                TopBarAction::SetSchedulerEnabled(val) => {
+                    self.scheduler_enabled = val;
+                    let _ = self
+                        .store
+                        .set_setting("scheduler_enabled", if val { "true" } else { "false" });
+                    self.runtime.send(RuntimeCommand::SetSchedulerEnabled(val));
+                }
+            }
+        }
+
+        // 4. Collapsible Left Navigator Sidebar
+        if self.sidebar_open {
+            let side_actions = show_sidebar(
+                ctx,
+                &self.labs,
+                &self.agents,
+                &self.statuses,
+                &self.workflows,
+                &self.runs,
+            );
+            for act in side_actions {
+                match act {
+                    SidebarAction::FocusLab(lab_id) => {
+                        if let (Some(vp), Some(lab)) = (
+                            self.canvas_interaction.last_viewport,
+                            self.labs.iter().find(|l| l.id == lab_id),
+                        ) {
+                            self.camera.focus_lab(vp, lab);
+                        }
+                    }
+                    SidebarAction::OpenAgent(agent_id) => {
+                        self.open_agent_window(agent_id);
+                    }
+                    SidebarAction::OpenAddAgent(lab_id) => {
+                        self.add_agent_dialog = Some(AddAgentDialogState::new(lab_id));
+                    }
+                    SidebarAction::RunWorkflow(wf_id) => {
+                        self.runtime.send(RuntimeCommand::TriggerWorkflow {
+                            workflow_id: wf_id,
+                            initial_input: String::new(),
+                            trigger_source: "Manual".to_string(),
+                        });
+                    }
+                    SidebarAction::OpenWorkflowPanel => {
+                        self.workflows_open = true;
+                    }
+                }
+            }
+        }
+
+        // 5. Central 2D World Blueprint Canvas
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(theme::palette().bg_canvas))
+            .show(ctx, |ui| {
+                let canvas_actions = show_world_canvas(
+                    ui,
+                    &mut self.camera,
+                    &mut self.canvas_interaction,
+                    &mut self.labs,
+                    &self.agents,
+                    &self.statuses,
+                    &self.links,
+                    &self.workflows,
+                    &self.mcps,
+                    &self.sim,
+                    &self.open_agent_windows,
+                );
+
+                if !self.initial_fit_done {
+                    if let Some(vp) = self.canvas_interaction.last_viewport {
+                        self.camera.fit_labs(vp, &self.labs);
+                        self.initial_fit_done = true;
+                    }
+                }
+
+                for act in canvas_actions {
+                    match act {
+                        CanvasAction::OpenAgent(agent_id) => self.open_agent_window(agent_id),
+                        CanvasAction::OpenAddAgent(lab_id) => {
+                            self.add_agent_dialog = Some(AddAgentDialogState::new(lab_id));
+                        }
+                        CanvasAction::OpenEditLab(lab_id) => {
+                            if let Some(lab) = self.labs.iter().find(|l| l.id == lab_id).cloned() {
+                                self.lab_dialog = Some(LabDialogState::edit_lab(lab));
+                            }
+                        }
+                        CanvasAction::LabMovedOrResized(lab_id) => {
+                            if let Some(lab) = self.labs.iter().find(|l| l.id == lab_id) {
+                                let _ = self.store.upsert_lab(lab);
+                            }
+                        }
+                        CanvasAction::OpenConnectLabs => {
+                            self.connect_labs_dialog = Some(ConnectLabsDialogState::new(&self.labs));
+                        }
+                    }
+                }
+            });
+
+        // 6. Floating Agent Inspector & Chat Windows
+        let open_ids = self.open_agent_windows.clone();
+        let mut collected_agent_actions = Vec::new();
+        for agent_id in open_ids {
+            let Some(agent) = self.agents.iter().find(|a| a.id == agent_id).cloned() else {
+                continue;
+            };
+            let status = self
+                .statuses
+                .get(&agent_id)
+                .cloned()
+                .unwrap_or(AgentStatus::Idle);
+            let msgs = self
+                .messages
+                .get(&agent_id)
+                .map(|v| v.as_slice())
+                .unwrap_or(&[]);
+            let acts = self
+                .activities
+                .get(&agent_id)
+                .map(|v| v.as_slice())
+                .unwrap_or(&[]);
+            let stats = self
+                .usage_stats
+                .get(&agent_id)
+                .cloned()
+                .unwrap_or_else(|| AgentUsageStats::empty(agent_id));
+            let win_state = self.agent_window_states.entry(agent_id).or_default();
+
+            let a_acts = show_agent_window(
+                ctx,
+                &agent,
+                &self.labs,
+                &status,
+                msgs,
+                acts,
+                &stats,
+                self.agy_quota.as_ref(),
+                &self.agy_models,
+                self.claude_stats.as_ref(),
+                win_state,
+            );
+            collected_agent_actions.extend(a_acts);
+        }
+
+        for act in collected_agent_actions {
+            match act {
+                AgentWindowAction::SendPrompt {
+                    agent_id,
+                    prompt,
+                    permission_override,
+                } => {
+                    self.send_prompt_to_agent(agent_id, prompt, permission_override);
+                }
+                AgentWindowAction::CancelTurn(agent_id) => {
+                    self.runtime.send(RuntimeCommand::CancelAgent { agent_id });
+                }
+                AgentWindowAction::ResetSession(agent_id) => {
+                    if let Some(a) = self.agents.iter_mut().find(|a| a.id == agent_id) {
+                        a.session_id = None;
+                    }
+                    let _ = self.store.update_agent_session(agent_id, None);
+                    let _ = self.store.clear_messages(agent_id);
+                    self.messages.insert(agent_id, Vec::new());
+                    self.statuses.insert(agent_id, AgentStatus::Idle);
+                }
+                AgentWindowAction::SaveConfig(updated) => {
+                    let _ = self.store.upsert_agent(&updated);
+                    if let Some(existing) = self.agents.iter_mut().find(|a| a.id == updated.id) {
+                        *existing = updated;
+                    }
+                }
+                AgentWindowAction::SwitchPermissionMode { agent_id, mode } => {
+                    if let Some(a) = self.agents.iter_mut().find(|a| a.id == agent_id) {
+                        a.permission_mode = mode;
+                        let _ = self.store.upsert_agent(a);
+                    }
+                    self.statuses.insert(agent_id, AgentStatus::Idle);
+                }
+                AgentWindowAction::DismissApproval(agent_id) => {
+                    self.statuses.insert(agent_id, AgentStatus::Idle);
+                }
+                AgentWindowAction::DeleteAgent(agent_id) => {
+                    self.runtime.send(RuntimeCommand::CancelAgent { agent_id });
+                    let _ = self.store.delete_agent(agent_id);
+                    self.agents.retain(|a| a.id != agent_id);
+                    self.open_agent_windows.retain(|id| *id != agent_id);
+                    self.agent_window_states.remove(&agent_id);
+                    self.messages.remove(&agent_id);
+                    self.statuses.remove(&agent_id);
+                }
+                AgentWindowAction::CloseWindow(agent_id) => {
+                    self.open_agent_windows.retain(|id| *id != agent_id);
+                }
+            }
+        }
+
+        // 7. Create/Edit Lab Dialog
+        if let Some(mut dialog) = self.lab_dialog.take() {
+            match show_lab_dialog(ctx, &mut dialog, &self.mcps) {
+                Some(LabDialogAction::SaveLab(lab)) => {
+                    let _ = self.store.upsert_lab(&lab);
+                    if let Some(existing) = self.labs.iter_mut().find(|l| l.id == lab.id) {
+                        *existing = lab;
+                    } else {
+                        self.labs.push(lab);
+                    }
+                }
+                Some(LabDialogAction::DeleteLab(lab_id)) => {
+                    let _ = self.store.delete_lab(lab_id);
+                    self.labs.retain(|l| l.id != lab_id);
+                    self.links
+                        .retain(|lk| lk.from_lab_id != lab_id && lk.to_lab_id != lab_id);
+                    let removed_agents: Vec<Uuid> = self
+                        .agents
+                        .iter()
+                        .filter(|a| a.lab_id == lab_id)
+                        .map(|a| a.id)
+                        .collect();
+                    self.agents.retain(|a| a.lab_id != lab_id);
+                    for aid in removed_agents {
+                        self.open_agent_windows.retain(|id| *id != aid);
+                    }
+                }
+                Some(LabDialogAction::Close) => {}
+                None => {
+                    self.lab_dialog = Some(dialog);
+                }
+            }
+        }
+
+        // 8. Add Agent Dialog
+        if let Some(mut dialog) = self.add_agent_dialog.take() {
+            match show_add_agent_dialog(ctx, &mut dialog, &self.labs, &self.agy_models) {
+                Some(AddAgentAction::Create(agent)) => {
+                    let aid = agent.id;
+                    let _ = self.store.upsert_agent(&agent);
+                    self.statuses.insert(aid, AgentStatus::Idle);
+                    self.messages.insert(aid, Vec::new());
+                    self.agents.push(agent);
+                    self.open_agent_window(aid);
+                }
+                Some(AddAgentAction::Close) => {}
+                None => {
+                    self.add_agent_dialog = Some(dialog);
+                }
+            }
+        }
+
+        // 9. Connect Labs Dialog
+        if let Some(mut dialog) = self.connect_labs_dialog.take() {
+            match show_connect_labs_dialog(
+                ctx,
+                &mut dialog,
+                &self.labs,
+                &self.agents,
+                &self.links,
+                &self.workflows,
+            ) {
+                Some(ConnectLabsAction::AddLink(link)) => {
+                    let _ = self.store.upsert_link(&link);
+                    self.links.push(link);
+                    self.connect_labs_dialog = Some(dialog);
+                }
+                Some(ConnectLabsAction::DeleteLink(id)) => {
+                    let _ = self.store.delete_link(id);
+                    self.links.retain(|l| l.id != id);
+                    self.connect_labs_dialog = Some(dialog);
+                }
+                Some(ConnectLabsAction::Close) => {}
+                None => {
+                    self.connect_labs_dialog = Some(dialog);
+                }
+            }
+        }
+
+        // 10. Workflows & Automation Window
+        if self.workflows_open {
+            let wf_actions = show_workflow_panel(
+                ctx,
+                &mut self.workflow_panel_state,
+                &self.workflows,
+                &self.runs,
+                &self.labs,
+                &self.agents,
+            );
+            for act in wf_actions {
+                match act {
+                    WorkflowPanelAction::SaveWorkflow(wf) => {
+                        let _ = self.store.upsert_workflow(&wf);
+                        if let Some(existing) = self.workflows.iter_mut().find(|w| w.id == wf.id) {
+                            *existing = wf;
+                        } else {
+                            self.workflows.push(wf);
+                        }
+                    }
+                    WorkflowPanelAction::DeleteWorkflow(wf_id) => {
+                        let _ = self.store.delete_workflow(wf_id);
+                        self.workflows.retain(|w| w.id != wf_id);
+                    }
+                    WorkflowPanelAction::RunWorkflow {
+                        workflow_id,
+                        initial_input,
+                    } => {
+                        self.runtime.send(RuntimeCommand::TriggerWorkflow {
+                            workflow_id,
+                            initial_input,
+                            trigger_source: "Manual".to_string(),
+                        });
+                    }
+                    WorkflowPanelAction::ToggleWorkflowEnabled {
+                        workflow_id,
+                        enabled,
+                    } => {
+                        if let Some(wf) = self.workflows.iter_mut().find(|w| w.id == workflow_id) {
+                            wf.enabled = enabled;
+                            wf.next_run_at = if enabled {
+                                compute_next_run(&wf.trigger, Utc::now()).ok().flatten()
+                            } else {
+                                None
+                            };
+                            let _ = self.store.upsert_workflow(wf);
+                        }
+                    }
+                    WorkflowPanelAction::OpenAgent(agent_id) => {
+                        self.open_agent_window(agent_id);
+                    }
+                    WorkflowPanelAction::Close => {
+                        self.workflows_open = false;
+                    }
+                }
+            }
+        }
+
+        // 11. Theme & Surface Settings Window
+        if self.theme_settings_open {
+            if let Some(act) = show_theme_dialog(ctx, &mut self.theme_config) {
+                match act {
+                    ThemeDialogAction::Update(cfg) => {
+                        theme::apply_theme(ctx, &cfg);
+                        if let Ok(raw) = serde_json::to_string(&cfg) {
+                            let _ = self.store.set_setting(theme::THEME_SETTINGS_KEY, &raw);
+                        }
+                    }
+                    ThemeDialogAction::Close => {
+                        self.theme_settings_open = false;
+                    }
+                }
+            }
+        }
+    }
+}

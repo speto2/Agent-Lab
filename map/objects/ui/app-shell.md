@@ -1,0 +1,51 @@
+---
+type: object
+cluster: ui
+universe: live
+status: verified
+verified_date: 2026-12-14
+verified_ref: working-tree
+description: Top-level eframe::App state container, frame loop, RuntimeEvent drain, and UI action dispatcher
+entity: src/app.rs
+---
+
+# App Shell
+
+The top-level `eframe::App` coordinator (`AgentLabApp` in `src/app.rs`) plus native startup bootstrap (`src/main.rs`), bridging SQLite, the async Tokio runtime, 2D simulation, and all `egui` views.
+
+## Why this shape
+
+`egui` uses immediate-mode rendering where every view returns typed action enums (`TopBarAction`, `SidebarAction`, `CanvasAction`, `AgentWindowAction`, dialog actions, `WorkflowPanelAction`). Funneling all mutations and `RuntimeEvent` drains through `AgentLabApp::update()` keeps a single source of truth on the UI thread without interior-mutability locks across widgets.
+
+## Shape
+
+- Entry (`src/main.rs:8-51`): initializes `tracing`, opens `Store` at `ProjectDirs::from("dev", "agent-lab", "AgentLab")/agent_lab.db`, calls `bootstrap_if_empty(cwd)`, loads `scheduler_enabled`, spawns Tokio runtime, launches `1440x900` (`min 960x640`) `eframe` window.
+- State (`src/app.rs:29-71`): holds `Store`, `RuntimeHandle`, domain collections (`labs`, `links`, `agents`, `statuses`, `messages`, `activities`, `usage_stats`, `workflows`, `runs`), discovery snapshots (`agy_quota`, `agy_models`, `mcps`, `claude_stats`, `claude_rate_limits`), `sim: WorldSim`, `camera: CanvasCamera`, `canvas_interaction`, `theme_config: ThemeConfig`, and open panel/dialog states (`theme_settings_open`, etc.).
+- Hydration (`src/app.rs:74-145`): loads all labs/links/agents/workflows/usage stats, 40 recent runs, 100 recent messages per agent, unexpired `claude_rate_limits_json`, and persisted `theme_config_json` from `app_settings`.
+- Frame order in `update()` (`src/app.rs:450-875`): (0) register theme (`theme::apply_theme`) & repaint `egui::Context` once -> (1) `drain_runtime_events()` -> (2) `sim.step()` + repaint scheduling (16ms active / 40ms idle) -> (3) Top bar -> (4) Sidebar -> (5) Central World Canvas (runs one-time `fit_labs`) -> (6) Floating Agent Windows -> (7–9) Modals (Lab, Add Agent, Connect Labs) -> (10) Workflows panel -> (11) Theme & Surface Settings dialog.
+- Event drain (`src/app.rs:138-360`): merges streaming deltas into active assistant `ChatMessage`, caps `activities` at 150/agent (`src/app.rs:390-392`), preserves existing `agy_models`/`mcps` when `spawn_usage_refresh` sends empty vecs (`src/app.rs:295-300`), and persists `claude_rate_limits_json` (`src/app.rs:316-318`).
+
+## Connected to
+
+- **owns:** All in-memory UI state, `WorldSim`, `CanvasCamera`, `RuntimeHandle`, `Store` handle
+- **owned-by:** `eframe::run_native` (`src/main.rs:46-50`)
+- **joins:** Every other cluster — dispatches actions from [world-canvas.md](world-canvas.md) and [panels-and-windows.md](panels-and-windows.md) into [sqlite-store.md](../runtime/sqlite-store.md) and [runtime-manager.md](../runtime/runtime-manager.md)
+- **looks-like-but-is-not:** `AgentLabApp` mirrors `usage_stats` in memory on `TurnCompleted` (`src/app.rs:255-259`) while `TurnRunner` writes them to SQLite (`src/runtime/manager.rs:156-164`); both call `AgentUsageStats::record_turn`.
+
+## If you change this
+
+- **Hits:** Any new `RuntimeEvent` or UI `*Action` enum variant must be handled here; changing startup hydration order affects first-frame `fit_labs` and restored `claude_rate_limits`.
+- **Does not hit:** [stream-protocol.md](../runtime/stream-protocol.md) parsers or [provider-adapters.md](../runtime/provider-adapters.md) CLI flags
+
+## Surfaces
+
+| Surface | Role |
+|---|---|
+| `src/main.rs` | constructs and hands off to `eframe` |
+| `src/ui/*` | renders panels/canvas and returns action vecs |
+| `RuntimeHandle` / `Store` | async command/event bus and write-through persistence |
+
+## See
+
+- Source: [src/app.rs](../../../src/app.rs), [src/main.rs](../../../src/main.rs), [src/lib.rs](../../../src/lib.rs)
+- Process: [persist-and-hydrate.md](../../processes/persist-and-hydrate.md)

@@ -1,0 +1,153 @@
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use uuid::Uuid;
+
+use crate::model::Provider;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Lab {
+    pub id: Uuid,
+    pub name: String,
+    pub root_path: PathBuf,
+    pub extra_dirs: Vec<PathBuf>,
+    pub canvas_pos: [f32; 2],
+    pub canvas_size: [f32; 2],
+    pub accent_color: [u8; 3],
+    /// Empty means show all enabled/discovered MCPs relevant to agents in this lab.
+    pub pinned_mcps: Vec<String>,
+    pub notes: String,
+    pub created_at: DateTime<Utc>,
+}
+
+impl Lab {
+    pub fn new(name: impl Into<String>, root_path: PathBuf, canvas_pos: [f32; 2]) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            name: name.into(),
+            root_path,
+            extra_dirs: Vec::new(),
+            canvas_pos,
+            canvas_size: [520.0, 360.0],
+            accent_color: [56, 189, 248],
+            pinned_mcps: Vec::new(),
+            notes: String::new(),
+            created_at: Utc::now(),
+        }
+    }
+
+    pub fn all_folders(&self) -> Vec<PathBuf> {
+        let mut folders = vec![self.root_path.clone()];
+        for dir in &self.extra_dirs {
+            if !folders.contains(dir) {
+                folders.push(dir.clone());
+            }
+        }
+        folders
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub enum LinkKind {
+    Manual,
+    SharedFolder,
+    WorkflowHandoff,
+}
+
+impl LinkKind {
+    pub fn label(&self) -> &'static str {
+        match self {
+            LinkKind::Manual => "Manual Link",
+            LinkKind::SharedFolder => "Shared Folder",
+            LinkKind::WorkflowHandoff => "Workflow Handoff",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct LabLink {
+    pub id: Uuid,
+    pub from_lab_id: Uuid,
+    pub to_lab_id: Uuid,
+    pub kind: LinkKind,
+    pub label: String,
+    /// When true, agents in `from_lab_id` automatically get `to_lab_id`'s root folder via `--add-dir`.
+    pub share_workspace_dir: bool,
+}
+
+impl LabLink {
+    pub fn new(
+        from_lab_id: Uuid,
+        to_lab_id: Uuid,
+        kind: LinkKind,
+        label: impl Into<String>,
+        share_workspace_dir: bool,
+    ) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            from_lab_id,
+            to_lab_id,
+            kind,
+            label: label.into(),
+            share_workspace_dir,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub enum McpStatus {
+    Connected,
+    NeedsAuth,
+    Disabled,
+    Unknown,
+}
+
+impl McpStatus {
+    pub fn label(&self) -> &'static str {
+        match self {
+            McpStatus::Connected => "Connected",
+            McpStatus::NeedsAuth => "Needs Auth",
+            McpStatus::Disabled => "Disabled",
+            McpStatus::Unknown => "Configured",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DiscoveredMcp {
+    pub name: String,
+    pub provider: Provider,
+    pub transport: String,
+    pub status: McpStatus,
+    pub endpoint: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub enum StationKind {
+    IdleLounge,
+    ThinkingDesk,
+    Folder(PathBuf),
+    Mcp(String),
+    ToolCode,
+    ToolTerminal,
+    ToolWeb,
+    ToolGit,
+}
+
+impl StationKind {
+    pub fn short_label(&self) -> String {
+        match self {
+            StationKind::IdleLounge => "Lounge".to_string(),
+            StationKind::ThinkingDesk => "Think Desk".to_string(),
+            StationKind::Folder(p) => p
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| p.display().to_string()),
+            StationKind::Mcp(name) => format!("MCP: {}", name),
+            StationKind::ToolCode => "Code Bench".to_string(),
+            StationKind::ToolTerminal => "Terminal".to_string(),
+            StationKind::ToolWeb => "Web/Net".to_string(),
+            StationKind::ToolGit => "Git Bay".to_string(),
+        }
+    }
+}

@@ -1,0 +1,303 @@
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use uuid::Uuid;
+
+use crate::model::StationKind;
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub enum Provider {
+    Agy,
+    Claude,
+}
+
+impl Provider {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Provider::Agy => "Antigravity (agy)",
+            Provider::Claude => "Claude Code (claude)",
+        }
+    }
+
+    pub fn short_badge(&self) -> &'static str {
+        match self {
+            Provider::Agy => "AGY",
+            Provider::Claude => "CLAUDE",
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Provider::Agy => "agy",
+            Provider::Claude => "claude",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s.to_lowercase().as_str() {
+            "claude" | "claude-code" => Provider::Claude,
+            _ => Provider::Agy,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub enum PermissionMode {
+    Plan,
+    AcceptEdits,
+    Auto,
+    Sandbox,
+    Bypass,
+}
+
+impl PermissionMode {
+    pub const ALL: [PermissionMode; 5] = [
+        PermissionMode::Plan,
+        PermissionMode::AcceptEdits,
+        PermissionMode::Auto,
+        PermissionMode::Sandbox,
+        PermissionMode::Bypass,
+    ];
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            PermissionMode::Plan => "Plan (Read-Only)",
+            PermissionMode::AcceptEdits => "Accept Edits",
+            PermissionMode::Auto => "Auto (Workflow)",
+            PermissionMode::Sandbox => "Sandbox",
+            PermissionMode::Bypass => "Bypass All",
+        }
+    }
+
+    pub fn short_label(&self) -> &'static str {
+        match self {
+            PermissionMode::Plan => "PLAN",
+            PermissionMode::AcceptEdits => "EDITS",
+            PermissionMode::Auto => "AUTO",
+            PermissionMode::Sandbox => "SANDBOX",
+            PermissionMode::Bypass => "BYPASS",
+        }
+    }
+
+    pub fn description(&self) -> &'static str {
+        match self {
+            PermissionMode::Plan => "Read-only planning & inspection; no file edits or commands.",
+            PermissionMode::AcceptEdits => "Default for interactive chat: auto-accepts workspace edits, prompts/blocks risky actions.",
+            PermissionMode::Auto => "Autonomous execution suitable for trusted unattended workflows.",
+            PermissionMode::Sandbox => "Runs tools with CLI terminal/workspace sandboxing enabled.",
+            PermissionMode::Bypass => "Skips all CLI permission checks (--dangerously-skip-permissions). Use with care.",
+        }
+    }
+
+    pub fn is_elevated(&self) -> bool {
+        matches!(self, PermissionMode::Bypass)
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            PermissionMode::Plan => "plan",
+            PermissionMode::AcceptEdits => "accept_edits",
+            PermissionMode::Auto => "auto",
+            PermissionMode::Sandbox => "sandbox",
+            PermissionMode::Bypass => "bypass",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s {
+            "plan" => PermissionMode::Plan,
+            "auto" => PermissionMode::Auto,
+            "sandbox" => PermissionMode::Sandbox,
+            "bypass" => PermissionMode::Bypass,
+            _ => PermissionMode::AcceptEdits,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub enum EffortLevel {
+    Low,
+    Medium,
+    High,
+    XHigh,
+    Max,
+}
+
+impl EffortLevel {
+    pub const ALL: [EffortLevel; 5] = [
+        EffortLevel::Low,
+        EffortLevel::Medium,
+        EffortLevel::High,
+        EffortLevel::XHigh,
+        EffortLevel::Max,
+    ];
+
+    pub fn as_cli_arg(&self) -> &'static str {
+        match self {
+            EffortLevel::Low => "low",
+            EffortLevel::Medium => "medium",
+            EffortLevel::High => "high",
+            EffortLevel::XHigh => "xhigh",
+            EffortLevel::Max => "max",
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            EffortLevel::Low => "Low",
+            EffortLevel::Medium => "Medium",
+            EffortLevel::High => "High",
+            EffortLevel::XHigh => "XHigh",
+            EffortLevel::Max => "Max",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub enum AvatarShape {
+    Circle,
+    Hexagon,
+    Diamond,
+    RoundedSquare,
+}
+
+impl AvatarShape {
+    pub const ALL: [AvatarShape; 4] = [
+        AvatarShape::Circle,
+        AvatarShape::Hexagon,
+        AvatarShape::Diamond,
+        AvatarShape::RoundedSquare,
+    ];
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            AvatarShape::Circle => "Orb",
+            AvatarShape::Hexagon => "Hex",
+            AvatarShape::Diamond => "Diamond",
+            AvatarShape::RoundedSquare => "Bot",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AgentConfig {
+    pub id: Uuid,
+    pub lab_id: Uuid,
+    pub name: String,
+    pub role: String,
+    pub provider: Provider,
+    pub model: Option<String>,
+    pub permission_mode: PermissionMode,
+    pub effort: Option<EffortLevel>,
+    pub system_prompt: String,
+    pub extra_dirs: Vec<PathBuf>,
+    pub avatar_color: [u8; 3],
+    pub avatar_shape: AvatarShape,
+    pub session_id: Option<String>,
+    pub created_at: DateTime<Utc>,
+}
+
+impl AgentConfig {
+    pub fn new(
+        lab_id: Uuid,
+        name: impl Into<String>,
+        role: impl Into<String>,
+        provider: Provider,
+    ) -> Self {
+        let (color, shape) = match provider {
+            Provider::Agy => ([96, 165, 250], AvatarShape::Hexagon),
+            Provider::Claude => ([251, 146, 60], AvatarShape::RoundedSquare),
+        };
+        Self {
+            id: Uuid::new_v4(),
+            lab_id,
+            name: name.into(),
+            role: role.into(),
+            provider,
+            model: None,
+            permission_mode: PermissionMode::AcceptEdits,
+            effort: None,
+            system_prompt: String::new(),
+            extra_dirs: Vec::new(),
+            avatar_color: color,
+            avatar_shape: shape,
+            session_id: None,
+            created_at: Utc::now(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub enum AgentStatus {
+    Idle,
+    Thinking,
+    RunningTool {
+        tool_name: String,
+        summary: String,
+        target_station: StationKind,
+    },
+    NeedsApproval {
+        reason: String,
+        pending_prompt: String,
+    },
+    Error(String),
+}
+
+impl AgentStatus {
+    pub fn is_busy(&self) -> bool {
+        matches!(self, AgentStatus::Thinking | AgentStatus::RunningTool { .. })
+    }
+
+    pub fn short_text(&self) -> String {
+        match self {
+            AgentStatus::Idle => "Idle".to_string(),
+            AgentStatus::Thinking => "Thinking...".to_string(),
+            AgentStatus::RunningTool {
+                tool_name, summary, ..
+            } => {
+                if summary.is_empty() {
+                    tool_name.clone()
+                } else {
+                    summary.clone()
+                }
+            }
+            AgentStatus::NeedsApproval { .. } => "Needs Approval".to_string(),
+            AgentStatus::Error(_) => "Error".to_string(),
+        }
+    }
+
+    pub fn target_station(&self) -> StationKind {
+        match self {
+            AgentStatus::Idle => StationKind::IdleLounge,
+            AgentStatus::Thinking => StationKind::ThinkingDesk,
+            AgentStatus::RunningTool { target_station, .. } => target_station.clone(),
+            AgentStatus::NeedsApproval { .. } => StationKind::ThinkingDesk,
+            AgentStatus::Error(_) => StationKind::ThinkingDesk,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AgentSimState {
+    pub local_pos: [f32; 2],
+    pub target_pos: [f32; 2],
+    pub bob_phase: f32,
+    pub roam_timer: f32,
+    pub pulse_phase: f32,
+    pub active_station: StationKind,
+    pub activity_label: String,
+}
+
+impl Default for AgentSimState {
+    fn default() -> Self {
+        Self {
+            local_pos: [240.0, 180.0],
+            target_pos: [240.0, 180.0],
+            bob_phase: 0.0,
+            roam_timer: 2.0,
+            pulse_phase: 0.0,
+            active_station: StationKind::IdleLounge,
+            activity_label: "Idle".to_string(),
+        }
+    }
+}

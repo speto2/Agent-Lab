@@ -1,0 +1,54 @@
+---
+type: object
+cluster: agents
+universe: live
+status: verified
+verified_date: 2026-12-14
+verified_ref: working-tree
+description: Agent identity/config, provider/permission enums, live AgentStatus, and 2D AgentSimState
+entity: src/model/agent.rs
+---
+
+# Agent
+
+An AI worker living inside a Lab, intentionally split across persisted configuration (`AgentConfig`), live execution state (`AgentStatus`), and 2D physics state (`AgentSimState`).
+
+## Why this shape
+
+Persisting only `AgentConfig` keeps SQLite clean across restarts while allowing transient execution status (`Thinking`, `RunningTool`, `NeedsApproval`, `Error`) and frame-rate avatar steering (`AgentSimState`) to mutate continuously without disk writes.
+
+## Shape
+
+- `Provider`: `Agy | Claude` (`src/model/agent.rs:9-42`), defaults to distinct avatar color/shape (`Hexagon` blue for `Agy`, `RoundedSquare` orange for `Claude`, `src/model/agent.rs:207-210`).
+- `PermissionMode`: `Plan | AcceptEdits | Auto | Sandbox | Bypass` (`src/model/agent.rs:45-115`); `is_elevated()` is true only for `Bypass`.
+- `EffortLevel`: `Low | Medium | High | XHigh | Max` (`src/model/agent.rs:118-154`).
+- `AvatarShape`: `Circle | Hexagon | Diamond | RoundedSquare` (`src/model/agent.rs:157-180`).
+- `AgentConfig` (`src/model/agent.rs:183-228`): `id`, `lab_id`, `name`, `role`, `provider`, `model: Option<String>`, `permission_mode`, `effort: Option<EffortLevel>`, `system_prompt`, `extra_dirs`, `avatar_color`, `avatar_shape`, `session_id: Option<String>` (CLI resume handle), `created_at`.
+- `AgentStatus` (`src/model/agent.rs:231-278`): `Idle`, `Thinking`, `RunningTool { tool_name, summary, target_station }`, `NeedsApproval { reason, pending_prompt }`, `Error(String)`. `target_station()` drives where the avatar walks.
+- `AgentSimState` (`src/model/agent.rs:281-303`): Lab-local `local_pos`, `target_pos`, `bob_phase`, `roam_timer`, `pulse_phase`, `active_station`, `activity_label`.
+
+## Connected to
+
+- **owns:** Chat transcript ([chat-and-activity.md](chat-and-activity.md)), token counters ([usage-and-quotas.md](usage-and-quotas.md)), CLI `session_id`
+- **owned-by:** [lab.md](../workspace/lab.md) (`AgentConfig.lab_id`), SQLite `agents` table
+- **joins:** [station-and-world-sim.md](../workspace/station-and-world-sim.md) (`WorldSim.agents`), [panels-and-windows.md](../ui/panels-and-windows.md) (`AgentWindowState`), [workflow.md](../runtime/workflow.md) (`WorkflowStep.agent_id`)
+- **looks-like-but-is-not:** `AgentWindowState` (`src/ui/agent_window.rs`) is only open-window UI state (draft text, active tab); closing the window never stops or deletes the agent.
+
+## If you change this
+
+- **Hits:** [sqlite-store.md](../runtime/sqlite-store.md) (`agents` table & `update_agent_session`), [provider-adapters.md](../runtime/provider-adapters.md) (maps `PermissionMode`, `EffortLevel`, `model`, `session_id` to CLI flags), [panels-and-windows.md](../ui/panels-and-windows.md) (`show_config_tab`, `AddAgentDialogState`), [app-shell.md](../ui/app-shell.md) (`statuses` map & event handling)
+- **Does not hit:** [world-canvas.md](../ui/world-canvas.md) camera math or [lab-link-and-conduit.md](../workspace/lab-link-and-conduit.md) (except changing `agent.lab_id` changes auto-detected cross-Lab workflow conduits)
+
+## Surfaces
+
+| Surface | Role |
+|---|---|
+| `Store` (`src/db/store.rs`) | persists `AgentConfig` and `session_id` |
+| `AgentLabApp` (`src/app.rs`) | owns `Vec<AgentConfig>` and `HashMap<Uuid, AgentStatus>` |
+| `WorldSim` (`src/sim/world.rs`) | owns `HashMap<Uuid, AgentSimState>` |
+| `agy.rs` / `claude.rs` | consumes `AgentConfig` inside `TurnRequest` |
+
+## See
+
+- Source: [src/model/agent.rs](../../../src/model/agent.rs)
+- Tests: [tests/db_store.rs](../../../tests/db_store.rs)

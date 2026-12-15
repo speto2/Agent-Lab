@@ -1,0 +1,793 @@
+use chrono::{DateTime, Utc};
+use rusqlite::{params, Connection, OptionalExtension};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use thiserror::Error;
+use uuid::Uuid;
+
+use crate::model::{
+    AgentConfig, AgentUsageStats, AvatarShape, ChatMessage, EffortLevel, Lab, LabLink, LinkKind,
+    MessageRole, PermissionMode, Provider, RunStatus, StepRun, ToolCallRecord, Workflow,
+    WorkflowRun, WorkflowStep, WorkflowTrigger,
+};
+
+#[derive(Debug, Error)]
+pub enum DbError {
+    #[error("SQLite error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("JSON serialization error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("Lock poisoned")]
+    LockPoisoned,
+}
+
+#[derive(Clone)]
+pub struct Store {
+    conn: Arc<Mutex<Connection>>,
+}
+
+impl Store {
+    pub fn open(path: &Path) -> Result<Self, DbError> {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let conn = Connection::open(path)?;
+        let store = Self {
+            conn: Arc::new(Mutex::new(conn)),
+        };
+        store.init_schema()?;
+        Ok(store)
+    }
+
+    pub fn open_in_memory() -> Result<Self, DbError> {
+        let conn = Connection::open_in_memory()?;
+        let store = Self {
+            conn: Arc::new(Mutex::new(conn)),
+        };
+        store.init_schema()?;
+        Ok(store)
+    }
+
+    fn init_schema(&self) -> Result<(), DbError> {
+        let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
+        conn.execute_batch(
+            "
+            PRAGMA journal_mode = WAL;
+            PRAGMA foreign_keys = ON;
+
+            CREATE TABLE IF NOT EXISTS labs (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                root_path TEXT NOT NULL,
+                extra_dirs_json TEXT NOT NULL,
+                canvas_x REAL NOT NULL,
+                canvas_y REAL NOT NULL,
+                canvas_w REAL NOT NULL,
+                canvas_h REAL NOT NULL,
+                accent_rgb_json TEXT NOT NULL,
+                pinned_mcps_json TEXT NOT NULL,
+                notes TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS lab_links (
+                id TEXT PRIMARY KEY,
+                from_lab_id TEXT NOT NULL,
+                to_lab_id TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                label TEXT NOT NULL,
+                share_workspace_dir INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS agents (
+                id TEXT PRIMARY KEY,
+                lab_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                role TEXT NOT NULL,
+                provider TEXT NOT NULL,
+                model TEXT,
+                permission_mode TEXT NOT NULL,
+                effort TEXT,
+                system_prompt TEXT NOT NULL,
+                extra_dirs_json TEXT NOT NULL,
+                avatar_rgb_json TEXT NOT NULL,
+                avatar_shape TEXT NOT NULL,
+                session_id TEXT,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS messages (
+                id TEXT PRIMARY KEY,
+                agent_id TEXT NOT NULL,
+                role TEXT NOT NULL,
+                content TEXT NOT NULL,
+                tool_calls_json TEXT NOT NULL,
+                timestamp TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_messages_agent_ts ON messages(agent_id, timestamp);
+
+            CREATE TABLE IF NOT EXISTS usage_stats (
+                agent_id TEXT PRIMARY KEY,
+                input_tokens INTEGER NOT NULL,
+                output_tokens INTEGER NOT NULL,
+                thinking_tokens INTEGER NOT NULL,
+                cache_read_tokens INTEGER NOT NULL,
+                total_turns INTEGER NOT NULL,
+                total_tool_calls INTEGER NOT NULL,
+                total_duration_secs REAL NOT NULL,
+                last_active TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS workflows (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                description TEXT NOT NULL,
+                enabled INTEGER NOT NULL,
+                trigger_json TEXT NOT NULL,
+                steps_json TEXT NOT NULL,
+                last_run_at TEXT,
+                next_run_at TEXT,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS workflow_runs (
+                id TEXT PRIMARY KEY,
+                workflow_id TEXT NOT NULL,
+                workflow_name TEXT NOT NULL,
+                trigger_source TEXT NOT NULL,
+                initial_input TEXT NOT NULL,
+                status TEXT NOT NULL,
+                step_runs_json TEXT NOT NULL,
+                started_at TEXT NOT NULL,
+                finished_at TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_wf_runs_started ON workflow_runs(started_at DESC);
+
+            CREATE TABLE IF NOT EXISTS app_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+            ",
+        )?;
+        Ok(())
+    }
+
+    pub fn bootstrap_if_empty(&self, default_root: PathBuf) -> Result<bool, DbError> {
+        let labs = self.load_all_labs()?;
+        if !labs.is_empty() {
+            return Ok(false);
+        }
+
+        let mut primary = Lab::new("Main Lab", default_root, [80.0, 90.0]);
+        primary.accent_color = [56, 189, 248];
+        primary.notes = "Primary workspace lab".to_string();
+        self.upsert_lab(&primary)?;
+
+        let mut nova = AgentConfig::new(primary.id, "Nova", "Architect & Researcher", Provider::Agy);
+        nova.permission_mode = PermissionMode::AcceptEdits;
+        self.upsert_agent(&nova)?;
+
+        let mut forge = AgentConfig::new(primary.id, "Forge", "Code Builder", Provider::Claude);
+        forge.permission_mode = PermissionMode::AcceptEdits;
+        self.upsert_agent(&forge)?;
+
+        Ok(true)
+    }
+
+    // --- Labs ---
+
+    pub fn load_all_labs(&self) -> Result<Vec<Lab>, DbError> {
+        let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
+        let mut stmt = conn.prepare(
+            "SELECT id, name, root_path, extra_dirs_json, canvas_x, canvas_y, canvas_w, canvas_h,
+                    accent_rgb_json, pinned_mcps_json, notes, created_at
+             FROM labs ORDER BY created_at ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let id_s: String = row.get(0)?;
+            let name: String = row.get(1)?;
+            let root_s: String = row.get(2)?;
+            let extra_s: String = row.get(3)?;
+            let cx: f32 = row.get(4)?;
+            let cy: f32 = row.get(5)?;
+            let cw: f32 = row.get(6)?;
+            let ch: f32 = row.get(7)?;
+            let rgb_s: String = row.get(8)?;
+            let mcp_s: String = row.get(9)?;
+            let notes: String = row.get(10)?;
+            let created_s: String = row.get(11)?;
+
+            Ok(Lab {
+                id: Uuid::parse_str(&id_s).unwrap_or_else(|_| Uuid::new_v4()),
+                name,
+                root_path: PathBuf::from(root_s),
+                extra_dirs: serde_json::from_str(&extra_s).unwrap_or_default(),
+                canvas_pos: [cx, cy],
+                canvas_size: [cw.max(360.0), ch.max(260.0)],
+                accent_color: serde_json::from_str(&rgb_s).unwrap_or([56, 189, 248]),
+                pinned_mcps: serde_json::from_str(&mcp_s).unwrap_or_default(),
+                notes,
+                created_at: DateTime::parse_from_rfc3339(&created_s)
+                    .map(|dt| dt.with_timezone(&Utc))
+                    .unwrap_or_else(|_| Utc::now()),
+            })
+        })?;
+
+        let mut labs = Vec::new();
+        for row in rows {
+            labs.push(row?);
+        }
+        Ok(labs)
+    }
+
+    pub fn upsert_lab(&self, lab: &Lab) -> Result<(), DbError> {
+        let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
+        conn.execute(
+            "INSERT INTO labs (
+                id, name, root_path, extra_dirs_json, canvas_x, canvas_y, canvas_w, canvas_h,
+                accent_rgb_json, pinned_mcps_json, notes, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+             ON CONFLICT(id) DO UPDATE SET
+                name=excluded.name,
+                root_path=excluded.root_path,
+                extra_dirs_json=excluded.extra_dirs_json,
+                canvas_x=excluded.canvas_x,
+                canvas_y=excluded.canvas_y,
+                canvas_w=excluded.canvas_w,
+                canvas_h=excluded.canvas_h,
+                accent_rgb_json=excluded.accent_rgb_json,
+                pinned_mcps_json=excluded.pinned_mcps_json,
+                notes=excluded.notes",
+            params![
+                lab.id.to_string(),
+                lab.name,
+                lab.root_path.to_string_lossy().to_string(),
+                serde_json::to_string(&lab.extra_dirs)?,
+                lab.canvas_pos[0],
+                lab.canvas_pos[1],
+                lab.canvas_size[0],
+                lab.canvas_size[1],
+                serde_json::to_string(&lab.accent_color)?,
+                serde_json::to_string(&lab.pinned_mcps)?,
+                lab.notes,
+                lab.created_at.to_rfc3339(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_lab(&self, lab_id: Uuid) -> Result<(), DbError> {
+        let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
+        let id = lab_id.to_string();
+        conn.execute(
+            "DELETE FROM lab_links WHERE from_lab_id = ?1 OR to_lab_id = ?1",
+            params![&id],
+        )?;
+        conn.execute("DELETE FROM agents WHERE lab_id = ?1", params![&id])?;
+        conn.execute("DELETE FROM labs WHERE id = ?1", params![&id])?;
+        Ok(())
+    }
+
+    // --- Lab Links ---
+
+    pub fn load_all_links(&self) -> Result<Vec<LabLink>, DbError> {
+        let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
+        let mut stmt = conn.prepare(
+            "SELECT id, from_lab_id, to_lab_id, kind, label, share_workspace_dir FROM lab_links",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let id_s: String = row.get(0)?;
+            let from_s: String = row.get(1)?;
+            let to_s: String = row.get(2)?;
+            let kind_s: String = row.get(3)?;
+            let label: String = row.get(4)?;
+            let share: i64 = row.get(5)?;
+            let kind = serde_json::from_str(&kind_s).unwrap_or(LinkKind::Manual);
+            Ok(LabLink {
+                id: Uuid::parse_str(&id_s).unwrap_or_else(|_| Uuid::new_v4()),
+                from_lab_id: Uuid::parse_str(&from_s).unwrap_or_else(|_| Uuid::new_v4()),
+                to_lab_id: Uuid::parse_str(&to_s).unwrap_or_else(|_| Uuid::new_v4()),
+                kind,
+                label,
+                share_workspace_dir: share != 0,
+            })
+        })?;
+
+        let mut links = Vec::new();
+        for row in rows {
+            links.push(row?);
+        }
+        Ok(links)
+    }
+
+    pub fn upsert_link(&self, link: &LabLink) -> Result<(), DbError> {
+        let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
+        conn.execute(
+            "INSERT INTO lab_links (id, from_lab_id, to_lab_id, kind, label, share_workspace_dir)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(id) DO UPDATE SET
+                from_lab_id=excluded.from_lab_id,
+                to_lab_id=excluded.to_lab_id,
+                kind=excluded.kind,
+                label=excluded.label,
+                share_workspace_dir=excluded.share_workspace_dir",
+            params![
+                link.id.to_string(),
+                link.from_lab_id.to_string(),
+                link.to_lab_id.to_string(),
+                serde_json::to_string(&link.kind)?,
+                link.label,
+                if link.share_workspace_dir { 1i64 } else { 0i64 },
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_link(&self, link_id: Uuid) -> Result<(), DbError> {
+        let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
+        conn.execute(
+            "DELETE FROM lab_links WHERE id = ?1",
+            params![link_id.to_string()],
+        )?;
+        Ok(())
+    }
+
+    // --- Agents ---
+
+    pub fn load_all_agents(&self) -> Result<Vec<AgentConfig>, DbError> {
+        let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
+        let mut stmt = conn.prepare(
+            "SELECT id, lab_id, name, role, provider, model, permission_mode, effort,
+                    system_prompt, extra_dirs_json, avatar_rgb_json, avatar_shape, session_id, created_at
+             FROM agents ORDER BY created_at ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let id_s: String = row.get(0)?;
+            let lab_s: String = row.get(1)?;
+            let name: String = row.get(2)?;
+            let role: String = row.get(3)?;
+            let prov_s: String = row.get(4)?;
+            let model: Option<String> = row.get(5)?;
+            let perm_s: String = row.get(6)?;
+            let effort_s: Option<String> = row.get(7)?;
+            let system_prompt: String = row.get(8)?;
+            let extra_s: String = row.get(9)?;
+            let rgb_s: String = row.get(10)?;
+            let shape_s: String = row.get(11)?;
+            let session_id: Option<String> = row.get(12)?;
+            let created_s: String = row.get(13)?;
+
+            let effort = effort_s
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<EffortLevel>(s).ok());
+            let avatar_shape = serde_json::from_str(&shape_s).unwrap_or(AvatarShape::Circle);
+
+            Ok(AgentConfig {
+                id: Uuid::parse_str(&id_s).unwrap_or_else(|_| Uuid::new_v4()),
+                lab_id: Uuid::parse_str(&lab_s).unwrap_or_else(|_| Uuid::new_v4()),
+                name,
+                role,
+                provider: Provider::from_str_lossy(&prov_s),
+                model,
+                permission_mode: PermissionMode::from_str_lossy(&perm_s),
+                effort,
+                system_prompt,
+                extra_dirs: serde_json::from_str(&extra_s).unwrap_or_default(),
+                avatar_color: serde_json::from_str(&rgb_s).unwrap_or([96, 165, 250]),
+                avatar_shape,
+                session_id,
+                created_at: DateTime::parse_from_rfc3339(&created_s)
+                    .map(|dt| dt.with_timezone(&Utc))
+                    .unwrap_or_else(|_| Utc::now()),
+            })
+        })?;
+
+        let mut agents = Vec::new();
+        for row in rows {
+            agents.push(row?);
+        }
+        Ok(agents)
+    }
+
+    pub fn upsert_agent(&self, agent: &AgentConfig) -> Result<(), DbError> {
+        let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
+        let effort_json = agent
+            .effort
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
+        conn.execute(
+            "INSERT INTO agents (
+                id, lab_id, name, role, provider, model, permission_mode, effort,
+                system_prompt, extra_dirs_json, avatar_rgb_json, avatar_shape, session_id, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+             ON CONFLICT(id) DO UPDATE SET
+                lab_id=excluded.lab_id,
+                name=excluded.name,
+                role=excluded.role,
+                provider=excluded.provider,
+                model=excluded.model,
+                permission_mode=excluded.permission_mode,
+                effort=excluded.effort,
+                system_prompt=excluded.system_prompt,
+                extra_dirs_json=excluded.extra_dirs_json,
+                avatar_rgb_json=excluded.avatar_rgb_json,
+                avatar_shape=excluded.avatar_shape,
+                session_id=excluded.session_id",
+            params![
+                agent.id.to_string(),
+                agent.lab_id.to_string(),
+                agent.name,
+                agent.role,
+                agent.provider.as_str(),
+                agent.model,
+                agent.permission_mode.as_str(),
+                effort_json,
+                agent.system_prompt,
+                serde_json::to_string(&agent.extra_dirs)?,
+                serde_json::to_string(&agent.avatar_color)?,
+                serde_json::to_string(&agent.avatar_shape)?,
+                agent.session_id,
+                agent.created_at.to_rfc3339(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_agent_session(
+        &self,
+        agent_id: Uuid,
+        session_id: Option<&str>,
+    ) -> Result<(), DbError> {
+        let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
+        conn.execute(
+            "UPDATE agents SET session_id = ?1 WHERE id = ?2",
+            params![session_id, agent_id.to_string()],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_agent(&self, agent_id: Uuid) -> Result<(), DbError> {
+        let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
+        let id = agent_id.to_string();
+        conn.execute("DELETE FROM messages WHERE agent_id = ?1", params![&id])?;
+        conn.execute("DELETE FROM usage_stats WHERE agent_id = ?1", params![&id])?;
+        conn.execute("DELETE FROM agents WHERE id = ?1", params![&id])?;
+        Ok(())
+    }
+
+    // --- Messages ---
+
+    pub fn load_messages(&self, agent_id: Uuid, limit: usize) -> Result<Vec<ChatMessage>, DbError> {
+        let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
+        let mut stmt = conn.prepare(
+            "SELECT id, agent_id, role, content, tool_calls_json, timestamp
+             FROM (
+                 SELECT id, agent_id, role, content, tool_calls_json, timestamp
+                 FROM messages
+                 WHERE agent_id = ?1
+                 ORDER BY timestamp DESC
+                 LIMIT ?2
+             )
+             ORDER BY timestamp ASC",
+        )?;
+        let rows = stmt.query_map(params![agent_id.to_string(), limit as i64], |row| {
+            let id_s: String = row.get(0)?;
+            let agent_s: String = row.get(1)?;
+            let role_s: String = row.get(2)?;
+            let content: String = row.get(3)?;
+            let tools_s: String = row.get(4)?;
+            let ts_s: String = row.get(5)?;
+
+            let role: MessageRole = serde_json::from_str(&role_s).unwrap_or(MessageRole::Assistant);
+            let tool_calls: Vec<ToolCallRecord> =
+                serde_json::from_str(&tools_s).unwrap_or_default();
+
+            Ok(ChatMessage {
+                id: Uuid::parse_str(&id_s).unwrap_or_else(|_| Uuid::new_v4()),
+                agent_id: Uuid::parse_str(&agent_s).unwrap_or(agent_id),
+                role,
+                content,
+                tool_calls,
+                timestamp: DateTime::parse_from_rfc3339(&ts_s)
+                    .map(|dt| dt.with_timezone(&Utc))
+                    .unwrap_or_else(|_| Utc::now()),
+                streaming: false,
+            })
+        })?;
+
+        let mut msgs = Vec::new();
+        for row in rows {
+            msgs.push(row?);
+        }
+        Ok(msgs)
+    }
+
+    pub fn upsert_message(&self, msg: &ChatMessage) -> Result<(), DbError> {
+        let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
+        conn.execute(
+            "INSERT INTO messages (id, agent_id, role, content, tool_calls_json, timestamp)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(id) DO UPDATE SET
+                content=excluded.content,
+                tool_calls_json=excluded.tool_calls_json",
+            params![
+                msg.id.to_string(),
+                msg.agent_id.to_string(),
+                serde_json::to_string(&msg.role)?,
+                msg.content,
+                serde_json::to_string(&msg.tool_calls)?,
+                msg.timestamp.to_rfc3339(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_messages(&self, agent_id: Uuid) -> Result<(), DbError> {
+        let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
+        conn.execute(
+            "DELETE FROM messages WHERE agent_id = ?1",
+            params![agent_id.to_string()],
+        )?;
+        Ok(())
+    }
+
+    // --- Usage Stats ---
+
+    pub fn load_all_usage_stats(&self) -> Result<Vec<AgentUsageStats>, DbError> {
+        let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
+        let mut stmt = conn.prepare(
+            "SELECT agent_id, input_tokens, output_tokens, thinking_tokens, cache_read_tokens,
+                    total_turns, total_tool_calls, total_duration_secs, last_active
+             FROM usage_stats",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let agent_s: String = row.get(0)?;
+            let last_s: Option<String> = row.get(8)?;
+            Ok(AgentUsageStats {
+                agent_id: Uuid::parse_str(&agent_s).unwrap_or_else(|_| Uuid::new_v4()),
+                input_tokens: row.get::<_, i64>(1)?.max(0) as u64,
+                output_tokens: row.get::<_, i64>(2)?.max(0) as u64,
+                thinking_tokens: row.get::<_, i64>(3)?.max(0) as u64,
+                cache_read_tokens: row.get::<_, i64>(4)?.max(0) as u64,
+                total_turns: row.get::<_, i64>(5)?.max(0) as u64,
+                total_tool_calls: row.get::<_, i64>(6)?.max(0) as u64,
+                total_duration_secs: row.get(7)?,
+                last_active: last_s.and_then(|s| {
+                    DateTime::parse_from_rfc3339(&s)
+                        .ok()
+                        .map(|dt| dt.with_timezone(&Utc))
+                }),
+            })
+        })?;
+
+        let mut list = Vec::new();
+        for row in rows {
+            list.push(row?);
+        }
+        Ok(list)
+    }
+
+    pub fn upsert_usage_stats(&self, stats: &AgentUsageStats) -> Result<(), DbError> {
+        let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
+        conn.execute(
+            "INSERT INTO usage_stats (
+                agent_id, input_tokens, output_tokens, thinking_tokens, cache_read_tokens,
+                total_turns, total_tool_calls, total_duration_secs, last_active
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(agent_id) DO UPDATE SET
+                input_tokens=excluded.input_tokens,
+                output_tokens=excluded.output_tokens,
+                thinking_tokens=excluded.thinking_tokens,
+                cache_read_tokens=excluded.cache_read_tokens,
+                total_turns=excluded.total_turns,
+                total_tool_calls=excluded.total_tool_calls,
+                total_duration_secs=excluded.total_duration_secs,
+                last_active=excluded.last_active",
+            params![
+                stats.agent_id.to_string(),
+                stats.input_tokens as i64,
+                stats.output_tokens as i64,
+                stats.thinking_tokens as i64,
+                stats.cache_read_tokens as i64,
+                stats.total_turns as i64,
+                stats.total_tool_calls as i64,
+                stats.total_duration_secs,
+                stats.last_active.map(|dt| dt.to_rfc3339()),
+            ],
+        )?;
+        Ok(())
+    }
+
+    // --- Workflows ---
+
+    pub fn load_all_workflows(&self) -> Result<Vec<Workflow>, DbError> {
+        let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
+        let mut stmt = conn.prepare(
+            "SELECT id, name, description, enabled, trigger_json, steps_json,
+                    last_run_at, next_run_at, created_at
+             FROM workflows ORDER BY created_at ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let id_s: String = row.get(0)?;
+            let name: String = row.get(1)?;
+            let description: String = row.get(2)?;
+            let enabled: i64 = row.get(3)?;
+            let trigger_s: String = row.get(4)?;
+            let steps_s: String = row.get(5)?;
+            let last_s: Option<String> = row.get(6)?;
+            let next_s: Option<String> = row.get(7)?;
+            let created_s: String = row.get(8)?;
+
+            let trigger: WorkflowTrigger =
+                serde_json::from_str(&trigger_s).unwrap_or(WorkflowTrigger::Manual);
+            let steps: Vec<WorkflowStep> = serde_json::from_str(&steps_s).unwrap_or_default();
+
+            Ok(Workflow {
+                id: Uuid::parse_str(&id_s).unwrap_or_else(|_| Uuid::new_v4()),
+                name,
+                description,
+                enabled: enabled != 0,
+                trigger,
+                steps,
+                last_run_at: last_s.and_then(|s| {
+                    DateTime::parse_from_rfc3339(&s)
+                        .ok()
+                        .map(|dt| dt.with_timezone(&Utc))
+                }),
+                next_run_at: next_s.and_then(|s| {
+                    DateTime::parse_from_rfc3339(&s)
+                        .ok()
+                        .map(|dt| dt.with_timezone(&Utc))
+                }),
+                created_at: DateTime::parse_from_rfc3339(&created_s)
+                    .map(|dt| dt.with_timezone(&Utc))
+                    .unwrap_or_else(|_| Utc::now()),
+            })
+        })?;
+
+        let mut list = Vec::new();
+        for row in rows {
+            list.push(row?);
+        }
+        Ok(list)
+    }
+
+    pub fn upsert_workflow(&self, wf: &Workflow) -> Result<(), DbError> {
+        let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
+        conn.execute(
+            "INSERT INTO workflows (
+                id, name, description, enabled, trigger_json, steps_json,
+                last_run_at, next_run_at, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(id) DO UPDATE SET
+                name=excluded.name,
+                description=excluded.description,
+                enabled=excluded.enabled,
+                trigger_json=excluded.trigger_json,
+                steps_json=excluded.steps_json,
+                last_run_at=excluded.last_run_at,
+                next_run_at=excluded.next_run_at",
+            params![
+                wf.id.to_string(),
+                wf.name,
+                wf.description,
+                if wf.enabled { 1i64 } else { 0i64 },
+                serde_json::to_string(&wf.trigger)?,
+                serde_json::to_string(&wf.steps)?,
+                wf.last_run_at.map(|dt| dt.to_rfc3339()),
+                wf.next_run_at.map(|dt| dt.to_rfc3339()),
+                wf.created_at.to_rfc3339(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_workflow(&self, wf_id: Uuid) -> Result<(), DbError> {
+        let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
+        conn.execute(
+            "DELETE FROM workflows WHERE id = ?1",
+            params![wf_id.to_string()],
+        )?;
+        Ok(())
+    }
+
+    // --- Workflow Runs ---
+
+    pub fn load_recent_workflow_runs(&self, limit: usize) -> Result<Vec<WorkflowRun>, DbError> {
+        let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
+        let mut stmt = conn.prepare(
+            "SELECT id, workflow_id, workflow_name, trigger_source, initial_input,
+                    status, step_runs_json, started_at, finished_at
+             FROM workflow_runs ORDER BY started_at DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |row| {
+            let id_s: String = row.get(0)?;
+            let wf_s: String = row.get(1)?;
+            let workflow_name: String = row.get(2)?;
+            let trigger_source: String = row.get(3)?;
+            let initial_input: String = row.get(4)?;
+            let status_s: String = row.get(5)?;
+            let steps_s: String = row.get(6)?;
+            let started_s: String = row.get(7)?;
+            let finished_s: Option<String> = row.get(8)?;
+
+            let status: RunStatus = serde_json::from_str(&status_s).unwrap_or(RunStatus::Failed);
+            let step_runs: Vec<StepRun> = serde_json::from_str(&steps_s).unwrap_or_default();
+
+            Ok(WorkflowRun {
+                id: Uuid::parse_str(&id_s).unwrap_or_else(|_| Uuid::new_v4()),
+                workflow_id: Uuid::parse_str(&wf_s).unwrap_or_else(|_| Uuid::new_v4()),
+                workflow_name,
+                trigger_source,
+                initial_input,
+                status,
+                step_runs,
+                started_at: DateTime::parse_from_rfc3339(&started_s)
+                    .map(|dt| dt.with_timezone(&Utc))
+                    .unwrap_or_else(|_| Utc::now()),
+                finished_at: finished_s.and_then(|s| {
+                    DateTime::parse_from_rfc3339(&s)
+                        .ok()
+                        .map(|dt| dt.with_timezone(&Utc))
+                }),
+            })
+        })?;
+
+        let mut runs = Vec::new();
+        for row in rows {
+            runs.push(row?);
+        }
+        Ok(runs)
+    }
+
+    pub fn upsert_workflow_run(&self, run: &WorkflowRun) -> Result<(), DbError> {
+        let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
+        conn.execute(
+            "INSERT INTO workflow_runs (
+                id, workflow_id, workflow_name, trigger_source, initial_input,
+                status, step_runs_json, started_at, finished_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(id) DO UPDATE SET
+                status=excluded.status,
+                step_runs_json=excluded.step_runs_json,
+                finished_at=excluded.finished_at",
+            params![
+                run.id.to_string(),
+                run.workflow_id.to_string(),
+                run.workflow_name,
+                run.trigger_source,
+                run.initial_input,
+                serde_json::to_string(&run.status)?,
+                serde_json::to_string(&run.step_runs)?,
+                run.started_at.to_rfc3339(),
+                run.finished_at.map(|dt| dt.to_rfc3339()),
+            ],
+        )?;
+        Ok(())
+    }
+
+    // --- Settings ---
+
+    pub fn get_setting(&self, key: &str) -> Result<Option<String>, DbError> {
+        let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
+        let val = conn
+            .query_row(
+                "SELECT value FROM app_settings WHERE key = ?1",
+                params![key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(val)
+    }
+
+    pub fn set_setting(&self, key: &str, value: &str) -> Result<(), DbError> {
+        let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
+        conn.execute(
+            "INSERT INTO app_settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+}

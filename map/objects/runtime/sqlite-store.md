@@ -1,0 +1,59 @@
+---
+type: object
+cluster: runtime
+universe: live
+status: verified
+verified_date: 2026-12-14
+verified_ref: working-tree
+description: Thread-safe SQLite Store (WAL mode), 8 tables, first-run bootstrap, and write-through CRUD
+entity: src/db/store.rs
+---
+
+# SQLite Store
+
+Thread-safe persistence layer (`Store`) wrapping a `rusqlite::Connection` in `Arc<Mutex<Connection>>` against the XDG local data DB (`ProjectDirs::from("dev", "agent-lab", "AgentLab")` -> `~/.local/share/agentlab/agent_lab.db` on Linux, fallback `.agent_lab.db`; note `README.md` writes `agent-lab`, code wins at `src/main.rs:16-18`) or in-memory for tests.
+
+## Why this shape
+
+Both the UI thread (`AgentLabApp`) and the background Tokio runtime (`TurnRunner` and `execute_workflow`) need synchronous write-through access to the same local SQLite database. Wrapping a single WAL-mode connection in `Arc<Mutex<Connection>>` makes `Store` cheaply `Clone`-able with zero async DB driver overhead.
+
+## Shape
+
+- Constructors (`src/db/store.rs:30-49`): `Store::open(path)` (creates parent dirs, runs `init_schema`) and `Store::open_in_memory()`.
+- Schema (`src/db/store.rs:51-153`): `PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;` and 8 tables:
+  1. `labs` (room geometry + JSON `extra_dirs`, `accent_rgb`, `pinned_mcps`)
+  2. `lab_links` (explicit `LabLink`s)
+  3. `agents` (`AgentConfig` + `session_id`)
+  4. `messages` (indexed on `(agent_id, timestamp)`; `tool_calls_json`)
+  5. `usage_stats` (keyed by `agent_id`)
+  6. `workflows` (`trigger_json`, `steps_json`, `last_run_at`, `next_run_at`)
+  7. `workflow_runs` (indexed on `started_at DESC`; `step_runs_json`)
+  8. `app_settings` (key/value: `scheduler_enabled`, `claude_rate_limits_json`, `theme_config_json`)
+- `bootstrap_if_empty(default_root)` (`src/db/store.rs:155-175`): seeds `"Main Lab"` with two starter agents (`Nova` on `Agy`, `Forge` on `Claude`) when `labs` is empty.
+- Note on deletion: `delete_agent()` (`src/db/store.rs:450-457`) deletes `messages`, `usage_stats`, and `agents`; `delete_lab()` (`src/db/store.rs:259-269`) deletes `lab_links`, `agents`, and `labs` (tables do not declare SQL `FOREIGN KEY ... ON DELETE CASCADE`).
+
+## Connected to
+
+- **owns:** All 8 SQLite tables in `~/.local/share/agent-lab/agent_lab.db`
+- **owned-by:** Created in `main()` (`src/main.rs:20`), passed into `AgentLabApp::new` and cloned into `spawn_runtime`
+- **joins:** Persists [lab.md](../workspace/lab.md), [lab-link-and-conduit.md](../workspace/lab-link-and-conduit.md), [agent.md](../agents/agent.md), [chat-and-activity.md](../agents/chat-and-activity.md), [usage-and-quotas.md](../agents/usage-and-quotas.md), [workflow.md](workflow.md)
+- **looks-like-but-is-not:** `AgyQuotaSnapshot`, `DiscoveredMcp`s, `ActivityEntry` logs, and `AgentSimState` are never stored here (note: `ClaudeRateLimitWindow`s *are* cached in `app_settings` under `claude_rate_limits_json`, `src/app.rs:93-101`, `316-318`).
+
+## If you change this
+
+- **Hits:** Existing user DBs at `~/.local/share/agent-lab/agent_lab.db` (schema uses `CREATE TABLE IF NOT EXISTS` with no migration runner yet—adding columns requires `ALTER TABLE` migration logic), [app-shell.md](../ui/app-shell.md), [runtime-manager.md](runtime-manager.md), [tests/db_store.rs](../../../tests/db_store.rs)
+- **Does not hit:** [provider-adapters.md](provider-adapters.md), [world-canvas.md](../ui/world-canvas.md)
+
+## Surfaces
+
+| Surface | Role |
+|---|---|
+| `ProjectDirs` DB (`~/.local/share/agentlab/agent_lab.db` on Linux) | on-disk SQLite WAL database (`src/main.rs:16-20`) |
+| `AgentLabApp` (`src/app.rs`) | loads initial state & writes UI mutations |
+| `TurnRunner` & `execute_workflow` | updates `session_id`, `usage_stats`, `workflows`, `workflow_runs` |
+
+## See
+
+- Source: [src/db/store.rs](../../../src/db/store.rs), [src/main.rs](../../../src/main.rs)
+- Process: [persist-and-hydrate.md](../../processes/persist-and-hydrate.md)
+- Tests: [tests/db_store.rs](../../../tests/db_store.rs)

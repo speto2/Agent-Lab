@@ -1,0 +1,778 @@
+use eframe::egui::{self, RichText, Stroke};
+use std::path::PathBuf;
+use uuid::Uuid;
+
+use crate::model::{
+    AgentConfig, AvatarShape, DiscoveredMcp, Lab, LabLink, LinkKind, ModelOption, PermissionMode,
+    Provider, Workflow,
+};
+use crate::sim::derive_effective_conduits;
+use crate::ui::theme;
+
+#[derive(Debug, Clone)]
+pub struct FolderPickerState {
+    pub current_dir: PathBuf,
+    pub target: FolderPickerTarget,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FolderPickerTarget {
+    LabRoot,
+    LabExtraDir,
+}
+
+#[derive(Debug, Clone)]
+pub struct LabDialogState {
+    pub is_new: bool,
+    pub lab: Lab,
+    pub root_path_input: String,
+    pub extra_dir_input: String,
+    pub error_msg: Option<String>,
+    pub folder_picker: Option<FolderPickerState>,
+}
+
+impl LabDialogState {
+    pub fn new_lab(suggested_pos: [f32; 2], default_dir: PathBuf) -> Self {
+        let lab = Lab::new("New Lab", default_dir.clone(), suggested_pos);
+        Self {
+            is_new: true,
+            lab,
+            root_path_input: default_dir.display().to_string(),
+            extra_dir_input: String::new(),
+            error_msg: None,
+            folder_picker: None,
+        }
+    }
+
+    pub fn edit_lab(lab: Lab) -> Self {
+        let root_path_input = lab.root_path.display().to_string();
+        Self {
+            is_new: false,
+            lab,
+            root_path_input,
+            extra_dir_input: String::new(),
+            error_msg: None,
+            folder_picker: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum LabDialogAction {
+    SaveLab(Lab),
+    DeleteLab(Uuid),
+    Close,
+}
+
+pub fn show_lab_dialog(
+    ctx: &egui::Context,
+    state: &mut LabDialogState,
+    all_mcps: &[DiscoveredMcp],
+) -> Option<LabDialogAction> {
+    let mut action = None;
+    let mut open = true;
+    let pal = theme::palette();
+    let title = if state.is_new {
+        "Create New Lab"
+    } else {
+        "Edit Lab"
+    };
+
+    egui::Window::new(title)
+        .id(egui::Id::new("lab_dialog_win"))
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(true)
+        .default_size([500.0, 480.0])
+        .show(ctx, |ui| {
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                egui::Grid::new("lab_form_grid")
+                    .num_columns(2)
+                    .spacing([12.0, 8.0])
+                    .show(ui, |ui| {
+                        ui.label("Lab Name:");
+                        ui.text_edit_singleline(&mut state.lab.name);
+                        ui.end_row();
+
+                        ui.label("Workspace Folder:");
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut state.root_path_input)
+                                    .desired_width(240.0),
+                            );
+                            if ui.button("Browse").clicked() {
+                                let start = PathBuf::from(state.root_path_input.trim());
+                                let dir = if start.is_dir() {
+                                    start
+                                } else {
+                                    home_dir()
+                                };
+                                state.folder_picker = Some(FolderPickerState {
+                                    current_dir: dir,
+                                    target: FolderPickerTarget::LabRoot,
+                                });
+                            }
+                        });
+                        ui.end_row();
+
+                        ui.label("Accent Color:");
+                        ui.horizontal(|ui| {
+                            for c in theme::LAB_ACCENT_PALETTE {
+                                let col = theme::rgb(c);
+                                let selected = state.lab.accent_color == c;
+                                let (r, resp) = ui.allocate_exact_size(
+                                    egui::vec2(20.0, 20.0),
+                                    egui::Sense::click(),
+                                );
+                                ui.painter().circle_filled(r.center(), 8.0, col);
+                                if selected {
+                                    ui.painter().circle_stroke(
+                                        r.center(),
+                                        9.2,
+                                        Stroke::new(1.6_f32, pal.text_primary),
+                                    );
+                                }
+                                if resp.clicked() {
+                                    state.lab.accent_color = c;
+                                }
+                            }
+                        });
+                        ui.end_row();
+                    });
+
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new("Connected Folders (--add-dir)")
+                        .strong()
+                        .size(12.0),
+                );
+                ui.label(
+                    RichText::new("Additional directories mounted visually in this Lab and granted to its agents.")
+                        .size(11.0)
+                        .color(pal.text_muted),
+                );
+
+                let mut rm_idx = None;
+                for (i, d) in state.lab.extra_dirs.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(d.display().to_string()).monospace().size(11.0));
+                        if ui.small_button("Remove").clicked() {
+                            rm_idx = Some(i);
+                        }
+                    });
+                }
+                if let Some(i) = rm_idx {
+                    state.lab.extra_dirs.remove(i);
+                }
+
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.extra_dir_input)
+                            .desired_width(250.0)
+                            .hint_text("/path/to/extra/folder"),
+                    );
+                    if ui.button("Add").clicked() {
+                        let p = PathBuf::from(state.extra_dir_input.trim());
+                        if !state.extra_dir_input.trim().is_empty()
+                            && !state.lab.extra_dirs.contains(&p)
+                        {
+                            state.lab.extra_dirs.push(p);
+                            state.extra_dir_input.clear();
+                        }
+                    }
+                    if ui.button("Browse").clicked() {
+                        state.folder_picker = Some(FolderPickerState {
+                            current_dir: home_dir(),
+                            target: FolderPickerTarget::LabExtraDir,
+                        });
+                    }
+                });
+
+                ui.add_space(10.0);
+                ui.label(
+                    RichText::new("Pinned Services / MCPs (optional filter)")
+                        .strong()
+                        .size(12.0),
+                );
+                ui.label(
+                    RichText::new("Leave all unchecked to automatically show enabled MCPs for this Lab's agents.")
+                        .size(11.0)
+                        .color(pal.text_muted),
+                );
+                ui.add_space(4.0);
+
+                // Deduplicate discovered MCP names
+                let mut unique_names: Vec<String> = Vec::new();
+                for m in all_mcps {
+                    if !unique_names
+                        .iter()
+                        .any(|n| n.eq_ignore_ascii_case(&m.name))
+                    {
+                        unique_names.push(m.name.clone());
+                    }
+                }
+                if unique_names.is_empty() {
+                    ui.label(RichText::new("No MCPs discovered yet.").color(pal.text_muted));
+                } else {
+                    ui.horizontal_wrapped(|ui| {
+                        for name in &unique_names {
+                            let mut pinned = state
+                                .lab
+                                .pinned_mcps
+                                .iter()
+                                .any(|p| p.eq_ignore_ascii_case(name));
+                            if ui.checkbox(&mut pinned, name).changed() {
+                                if pinned {
+                                    state.lab.pinned_mcps.push(name.clone());
+                                } else {
+                                    state
+                                        .lab
+                                        .pinned_mcps
+                                        .retain(|p| !p.eq_ignore_ascii_case(name));
+                                }
+                            }
+                        }
+                    });
+                }
+
+                ui.add_space(8.0);
+                ui.label("Lab Notes:");
+                ui.add(
+                    egui::TextEdit::multiline(&mut state.lab.notes)
+                        .desired_rows(2)
+                        .desired_width(f32::INFINITY),
+                );
+
+                if let Some(ref err) = state.error_msg {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(err).color(pal.color_error));
+                }
+
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.button(RichText::new("Save Lab").strong()).clicked() {
+                        let root = PathBuf::from(state.root_path_input.trim());
+                        if state.lab.name.trim().is_empty() {
+                            state.error_msg = Some("Lab name cannot be empty.".to_string());
+                        } else if !root.is_dir() {
+                            state.error_msg = Some(format!(
+                                "Workspace directory does not exist: {}",
+                                root.display()
+                            ));
+                        } else {
+                            state.lab.root_path = root;
+                            action = Some(LabDialogAction::SaveLab(state.lab.clone()));
+                        }
+                    }
+                    if ui.button("Cancel").clicked() {
+                        action = Some(LabDialogAction::Close);
+                    }
+                    if !state.is_new {
+                        ui.with_layout(
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                if ui
+                                    .button(RichText::new("Delete Lab").color(pal.color_error))
+                                    .clicked()
+                                {
+                                    action = Some(LabDialogAction::DeleteLab(state.lab.id));
+                                }
+                            },
+                        );
+                    }
+                });
+            });
+        });
+
+    // Built-in directory browser modal
+    if let Some(mut picker) = state.folder_picker.take() {
+        let mut picker_open = true;
+        let mut picker_cancelled = false;
+        let mut selected_dir: Option<PathBuf> = None;
+
+        egui::Window::new("Select Directory")
+            .id(egui::Id::new("folder_picker_modal"))
+            .open(&mut picker_open)
+            .collapsible(false)
+            .default_size([440.0, 380.0])
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    if ui.button("Home").clicked() {
+                        picker.current_dir = home_dir();
+                    }
+                    if ui.button("Up ..").clicked() {
+                        if let Some(parent) = picker.current_dir.parent() {
+                            picker.current_dir = parent.to_path_buf();
+                        }
+                    }
+                    ui.label(
+                        RichText::new(picker.current_dir.display().to_string())
+                            .monospace()
+                            .size(11.0),
+                    );
+                });
+                ui.separator();
+
+                let mut subdirs: Vec<PathBuf> = std::fs::read_dir(&picker.current_dir)
+                    .ok()
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| {
+                        p.is_dir()
+                            && !p
+                                .file_name()
+                                .map(|n| n.to_string_lossy().starts_with('.'))
+                                .unwrap_or(false)
+                    })
+                    .collect();
+                subdirs.sort();
+
+                egui::ScrollArea::vertical()
+                    .max_height(260.0)
+                    .show(ui, |ui| {
+                        if subdirs.is_empty() {
+                            ui.label(
+                                RichText::new("(No subdirectories)").color(pal.text_muted),
+                            );
+                        }
+                        for dir in subdirs {
+                            let name = dir
+                                .file_name()
+                                .map(|n| n.to_string_lossy().to_string())
+                                .unwrap_or_else(|| dir.display().to_string());
+                            if ui.selectable_label(false, format!("[DIR] {}", name)).clicked() {
+                                picker.current_dir = dir;
+                            }
+                        }
+                    });
+
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui
+                        .button(RichText::new("Use This Folder").strong())
+                        .clicked()
+                    {
+                        selected_dir = Some(picker.current_dir.clone());
+                    }
+                    if ui.button("Cancel").clicked() {
+                        picker_cancelled = true;
+                    }
+                });
+            });
+
+        if let Some(chosen) = selected_dir {
+            match picker.target {
+                FolderPickerTarget::LabRoot => {
+                    state.root_path_input = chosen.display().to_string();
+                }
+                FolderPickerTarget::LabExtraDir => {
+                    if !state.lab.extra_dirs.contains(&chosen) {
+                        state.lab.extra_dirs.push(chosen);
+                    }
+                }
+            }
+        } else if picker_open && !picker_cancelled {
+            state.folder_picker = Some(picker);
+        }
+    }
+
+    if !open && action.is_none() {
+        action = Some(LabDialogAction::Close);
+    }
+    action
+}
+
+// --- Add Agent Dialog ---
+
+#[derive(Debug, Clone)]
+pub struct AddAgentDialogState {
+    pub agent: AgentConfig,
+}
+
+impl AddAgentDialogState {
+    pub fn new(lab_id: Uuid) -> Self {
+        Self {
+            agent: AgentConfig::new(lab_id, "Agent", "Assistant", Provider::Agy),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum AddAgentAction {
+    Create(AgentConfig),
+    Close,
+}
+
+pub fn show_add_agent_dialog(
+    ctx: &egui::Context,
+    state: &mut AddAgentDialogState,
+    labs: &[Lab],
+    agy_models: &[ModelOption],
+) -> Option<AddAgentAction> {
+    let mut action = None;
+    let mut open = true;
+    let pal = theme::palette();
+
+    egui::Window::new("Add Agent to Lab")
+        .id(egui::Id::new("add_agent_dialog"))
+        .open(&mut open)
+        .collapsible(false)
+        .default_size([430.0, 390.0])
+        .show(ctx, |ui| {
+            egui::Grid::new("add_agent_grid")
+                .num_columns(2)
+                .spacing([12.0, 8.0])
+                .show(ui, |ui| {
+                    ui.label("Lab:");
+                    let lab_name = labs
+                        .iter()
+                        .find(|l| l.id == state.agent.lab_id)
+                        .map(|l| l.name.clone())
+                        .unwrap_or_else(|| "Select Lab".to_string());
+                    egui::ComboBox::from_id_salt("add_agent_lab")
+                        .selected_text(lab_name)
+                        .show_ui(ui, |ui| {
+                            for l in labs {
+                                ui.selectable_value(&mut state.agent.lab_id, l.id, &l.name);
+                            }
+                        });
+                    ui.end_row();
+
+                    ui.label("Name:");
+                    ui.text_edit_singleline(&mut state.agent.name);
+                    ui.end_row();
+
+                    ui.label("Role:");
+                    ui.text_edit_singleline(&mut state.agent.role);
+                    ui.end_row();
+
+                    ui.label("CLI Backend:");
+                    ui.horizontal(|ui| {
+                        if ui
+                            .selectable_value(
+                                &mut state.agent.provider,
+                                Provider::Agy,
+                                "Antigravity (agy)",
+                            )
+                            .clicked()
+                        {
+                            state.agent.model = None;
+                            state.agent.avatar_color = [96, 165, 250];
+                            state.agent.avatar_shape = AvatarShape::Hexagon;
+                        }
+                        if ui
+                            .selectable_value(
+                                &mut state.agent.provider,
+                                Provider::Claude,
+                                "Claude Code",
+                            )
+                            .clicked()
+                        {
+                            state.agent.model = None;
+                            state.agent.avatar_color = [251, 146, 60];
+                            state.agent.avatar_shape = AvatarShape::RoundedSquare;
+                        }
+                    });
+                    ui.end_row();
+
+                    ui.label("Model:");
+                    let sel = state
+                        .agent
+                        .model
+                        .as_deref()
+                        .unwrap_or("CLI Default")
+                        .to_string();
+                    egui::ComboBox::from_id_salt("add_agent_model")
+                        .selected_text(sel)
+                        .show_ui(ui, |ui| {
+                            if ui
+                                .selectable_label(state.agent.model.is_none(), "CLI Default")
+                                .clicked()
+                            {
+                                state.agent.model = None;
+                            }
+                            match state.agent.provider {
+                                Provider::Agy => {
+                                    for m in agy_models {
+                                        let is_s =
+                                            state.agent.model.as_deref() == Some(m.id.as_str());
+                                        if ui.selectable_label(is_s, &m.label).clicked() {
+                                            state.agent.model = Some(m.id.clone());
+                                        }
+                                    }
+                                }
+                                Provider::Claude => {
+                                    for (id, label) in [
+                                        ("sonnet", "Claude Sonnet"),
+                                        ("opus", "Claude Opus"),
+                                        ("haiku", "Claude Haiku"),
+                                    ] {
+                                        let is_s = state.agent.model.as_deref() == Some(id);
+                                        if ui.selectable_label(is_s, label).clicked() {
+                                            state.agent.model = Some(id.to_string());
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                    ui.end_row();
+
+                    ui.label("Permissions:");
+                    egui::ComboBox::from_id_salt("add_agent_perm")
+                        .selected_text(state.agent.permission_mode.label())
+                        .show_ui(ui, |ui| {
+                            for m in PermissionMode::ALL {
+                                ui.selectable_value(&mut state.agent.permission_mode, m, m.label())
+                                    .on_hover_text(m.description());
+                            }
+                        });
+                    ui.end_row();
+
+                    ui.label("Avatar Shape:");
+                    ui.horizontal(|ui| {
+                        for s in AvatarShape::ALL {
+                            ui.selectable_value(&mut state.agent.avatar_shape, s, s.label());
+                        }
+                    });
+                    ui.end_row();
+
+                    ui.label("Color:");
+                    ui.horizontal(|ui| {
+                        for c in theme::AVATAR_COLOR_PALETTE {
+                            let col = theme::rgb(c);
+                            let selected = state.agent.avatar_color == c;
+                            let (r, resp) = ui.allocate_exact_size(
+                                egui::vec2(18.0, 18.0),
+                                egui::Sense::click(),
+                            );
+                            ui.painter().circle_filled(r.center(), 7.5, col);
+                            if selected {
+                                ui.painter().circle_stroke(
+                                    r.center(),
+                                    8.5,
+                                    Stroke::new(1.5_f32, pal.text_primary),
+                                );
+                            }
+                            if resp.clicked() {
+                                state.agent.avatar_color = c;
+                            }
+                        }
+                    });
+                    ui.end_row();
+                });
+
+            ui.add_space(6.0);
+            ui.label("System Instructions (optional):");
+            ui.add(
+                egui::TextEdit::multiline(&mut state.agent.system_prompt)
+                    .desired_rows(2)
+                    .desired_width(f32::INFINITY),
+            );
+
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                let valid = !state.agent.name.trim().is_empty();
+                if ui
+                    .add_enabled(valid, egui::Button::new(RichText::new("Create Agent").strong()))
+                    .clicked()
+                {
+                    action = Some(AddAgentAction::Create(state.agent.clone()));
+                }
+                if ui.button("Cancel").clicked() {
+                    action = Some(AddAgentAction::Close);
+                }
+            });
+        });
+
+    if !open && action.is_none() {
+        action = Some(AddAgentAction::Close);
+    }
+    action
+}
+
+// --- Connect Labs Dialog ---
+
+#[derive(Debug, Clone)]
+pub struct ConnectLabsDialogState {
+    pub from_lab_id: Option<Uuid>,
+    pub to_lab_id: Option<Uuid>,
+    pub label: String,
+    pub share_workspace_dir: bool,
+}
+
+impl ConnectLabsDialogState {
+    pub fn new(labs: &[Lab]) -> Self {
+        Self {
+            from_lab_id: labs.first().map(|l| l.id),
+            to_lab_id: labs.get(1).map(|l| l.id),
+            label: String::new(),
+            share_workspace_dir: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum ConnectLabsAction {
+    AddLink(LabLink),
+    DeleteLink(Uuid),
+    Close,
+}
+
+pub fn show_connect_labs_dialog(
+    ctx: &egui::Context,
+    state: &mut ConnectLabsDialogState,
+    labs: &[Lab],
+    agents: &[AgentConfig],
+    links: &[LabLink],
+    workflows: &[Workflow],
+) -> Option<ConnectLabsAction> {
+    let mut action = None;
+    let mut open = true;
+    let pal = theme::palette();
+
+    egui::Window::new("Connected Labs & Conduits")
+        .id(egui::Id::new("connect_labs_dialog"))
+        .open(&mut open)
+        .collapsible(false)
+        .default_size([480.0, 380.0])
+        .show(ctx, |ui| {
+            if labs.len() < 2 {
+                ui.label(
+                    RichText::new("Create at least 2 Labs to connect workspaces together.")
+                        .color(pal.text_muted),
+                );
+            } else {
+                ui.label(RichText::new("CREATE NEW CONNECTION").size(11.0).strong().color(pal.text_muted));
+                ui.add_space(4.0);
+                egui::Grid::new("connect_labs_grid")
+                    .num_columns(2)
+                    .spacing([12.0, 6.0])
+                    .show(ui, |ui| {
+                        ui.label("From Lab:");
+                        let from_name = state
+                            .from_lab_id
+                            .and_then(|id| labs.iter().find(|l| l.id == id))
+                            .map(|l| l.name.clone())
+                            .unwrap_or_else(|| "Select Lab".to_string());
+                        egui::ComboBox::from_id_salt("link_from_lab")
+                            .selected_text(from_name)
+                            .show_ui(ui, |ui| {
+                                for l in labs {
+                                    ui.selectable_value(&mut state.from_lab_id, Some(l.id), &l.name);
+                                }
+                            });
+                        ui.end_row();
+
+                        ui.label("To Lab:");
+                        let to_name = state
+                            .to_lab_id
+                            .and_then(|id| labs.iter().find(|l| l.id == id))
+                            .map(|l| l.name.clone())
+                            .unwrap_or_else(|| "Select Lab".to_string());
+                        egui::ComboBox::from_id_salt("link_to_lab")
+                            .selected_text(to_name)
+                            .show_ui(ui, |ui| {
+                                for l in labs {
+                                    ui.selectable_value(&mut state.to_lab_id, Some(l.id), &l.name);
+                                }
+                            });
+                        ui.end_row();
+
+                        ui.label("Connection Label:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut state.label)
+                                .hint_text("e.g. API Contract / Shared Types"),
+                        );
+                        ui.end_row();
+                    });
+
+                ui.checkbox(
+                    &mut state.share_workspace_dir,
+                    "Mount target Lab's workspace directory into source Lab (--add-dir)",
+                );
+
+                let can_create = matches!(
+                    (state.from_lab_id, state.to_lab_id),
+                    (Some(a), Some(b)) if a != b
+                );
+                if ui
+                    .add_enabled(can_create, egui::Button::new("Connect Labs"))
+                    .clicked()
+                {
+                    if let (Some(a), Some(b)) = (state.from_lab_id, state.to_lab_id) {
+                        let kind = if state.share_workspace_dir {
+                            LinkKind::SharedFolder
+                        } else {
+                            LinkKind::Manual
+                        };
+                        let link = LabLink::new(
+                            a,
+                            b,
+                            kind,
+                            state.label.trim().to_string(),
+                            state.share_workspace_dir,
+                        );
+                        state.label.clear();
+                        action = Some(ConnectLabsAction::AddLink(link));
+                    }
+                }
+            }
+
+            ui.add_space(10.0);
+            ui.separator();
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new("ACTIVE CONNECTIONS (MANUAL + AUTO-DETECTED)")
+                    .size(11.0)
+                    .strong()
+                    .color(pal.text_muted),
+            );
+            ui.add_space(4.0);
+
+            let conduits = derive_effective_conduits(labs, agents, links, workflows);
+            egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
+                if conduits.is_empty() {
+                    ui.label(
+                        RichText::new("No cross-Lab connections yet.").color(pal.text_muted),
+                    );
+                }
+                for c in conduits {
+                    let from_name = labs
+                        .iter()
+                        .find(|l| l.id == c.from_lab_id)
+                        .map(|l| l.name.as_str())
+                        .unwrap_or("?");
+                    let to_name = labs
+                        .iter()
+                        .find(|l| l.id == c.to_lab_id)
+                        .map(|l| l.name.as_str())
+                        .unwrap_or("?");
+
+                    ui.horizontal(|ui| {
+                        theme::pill(ui, c.kind.label(), theme::link_color(c.kind));
+                        ui.label(format!("{} -> {} ({})", from_name, to_name, c.label));
+                        if let Some(id) = c.id {
+                            if ui.small_button("Remove").clicked() {
+                                action = Some(ConnectLabsAction::DeleteLink(id));
+                            }
+                        } else {
+                            ui.label(RichText::new("auto").size(10.0).color(pal.text_muted));
+                        }
+                    });
+                }
+            });
+        });
+
+    if !open && action.is_none() {
+        action = Some(ConnectLabsAction::Close);
+    }
+    action
+}
+
+fn home_dir() -> PathBuf {
+    directories::UserDirs::new()
+        .map(|u| u.home_dir().to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("/"))
+}

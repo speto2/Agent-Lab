@@ -1,0 +1,51 @@
+---
+type: process
+status: verified
+verified_date: 2026-12-14
+verified_ref: working-tree
+description: Manual or Night Shift trigger -> sequential template handoffs across agents/labs -> animated conduit packets and run history
+consumes: [../objects/runtime/workflow.md, ../objects/agents/agent.md, ../objects/workspace/lab.md, ../objects/workspace/lab-link-and-conduit.md]
+produces: [../objects/runtime/sqlite-store.md, ../objects/agents/chat-and-activity.md]
+---
+
+# execute-workflow
+
+Runs a multi-step `Workflow` either on demand or via the Night Shift background scheduler, chaining agent outputs through prompt templates and firing visual handoff packets between Labs.
+
+## Input -> Movement -> Output
+
+Input is a persisted `Workflow`, an `initial_input` string, and a `trigger_source` (`"Manual"` or `"Schedule"`). Movement loads fresh Labs/Agents/Links from SQLite, iterates steps sequentially through `StepExecutor`, renders `{{input}}`/`{{prev.output}}`/`{{step.N.output}}` templates, fires `HandoffPacketFired` between consecutive steps, and persists progress after each step. Output is a terminal `WorkflowRun` row, updated `Workflow.last_run_at`/`next_run_at`, and `WorkflowHandoff` chat messages in each participating agent's transcript.
+
+## Why this shape
+
+Advancing `next_run_at` in SQLite *before* spawning `execute_workflow` prevents the 5-second scheduler tick from double-firing long-running workflows, and reloading Labs/Agents/Links from `Store` at run start guarantees scheduled Night Shift runs pick up edits made since startup.
+
+## Steps
+
+1. Trigger arrives via `RuntimeCommand::TriggerWorkflow` (`src/runtime/manager.rs:323-345`) or the 5-second scheduler loop when `scheduler_enabled && wf.enabled && next_run_at <= now` (`src/runtime/manager.rs:261-306`), which immediately advances and persists `next_run_at`.
+2. `execute_workflow` creates a `WorkflowRun` with all `StepRun`s `Queued`, persists it, and emits `WorkflowRunUpdated` (`src/runtime/scheduler.rs:108-145`).
+3. Loads current `labs`, `agents`, and `lab_links` snapshots from `Store` (`src/runtime/scheduler.rs:147-159`).
+4. For each step: renders prompt with `render_prompt_template` (`src/runtime/scheduler.rs:20-41`, `166-167`), marks step `Running`, persists, and emits `WorkflowRunUpdated`.
+5. On step 2+, emits `HandoffPacketFired` (`src/runtime/scheduler.rs:202-210`) so `AgentLabApp` calls `WorldSim::fire_packet` (`src/app.rs:335-344`); emits `WorkflowTriggeredMessage` (`src/runtime/scheduler.rs:212-216`) so the prompt is logged in the agent's chat.
+6. Builds `TurnRequest` (with `resolve_linked_dirs`, `permission_override`, `timeout_secs.max(15)`, `is_workflow: true`) and awaits `executor.execute_step(req)` (`src/runtime/scheduler.rs:218-229`) — delegating to [run-agent-turn.md](run-agent-turn.md) via `TurnRunner`.
+7. Records step `Succeeded`/`Failed` (aborting unless `continue_on_error`), persists `WorkflowRun`, then marks final run status and updates `workflow.last_run_at`/`next_run_at` in SQLite (`src/runtime/scheduler.rs:230-275`).
+8. When `AgentLabApp` receives a terminal `WorkflowRunUpdated`, it reloads `self.workflows` from `Store` so `last_run_at`/`next_run_at` reflect in the UI (`src/app.rs:323-334`).
+
+## If you change this
+
+- **Hits:** [workflow.md](../objects/runtime/workflow.md), [runtime-manager.md](../objects/runtime/runtime-manager.md), [lab-link-and-conduit.md](../objects/workspace/lab-link-and-conduit.md), [app-shell.md](../objects/ui/app-shell.md), [tests/workflow_engine.rs](../../tests/workflow_engine.rs)
+- **Does not hit:** [stream-protocol.md](../objects/runtime/stream-protocol.md) stream parsers (step execution reuses `TurnRunner` unchanged)
+
+## Surfaces
+
+| Surface | Role |
+|---|---|
+| `scheduler.rs` (`src/runtime/scheduler.rs`) | orchestrates steps, templates, and run persistence |
+| `manager.rs` (`src/runtime/manager.rs`) | 5s Night Shift ticker & `StepExecutor` implementation |
+| `workflow_panel.rs` / `sidebar.rs` / `top_bar.rs` | edits, triggers, toggles Night Shift, displays run history |
+
+## See
+
+- Objects: [workflow.md](../objects/runtime/workflow.md), [runtime-manager.md](../objects/runtime/runtime-manager.md), [lab-link-and-conduit.md](../objects/workspace/lab-link-and-conduit.md)
+- Source: [src/runtime/scheduler.rs](../../src/runtime/scheduler.rs), [src/runtime/manager.rs](../../src/runtime/manager.rs)
+- Tests: [tests/workflow_engine.rs](../../tests/workflow_engine.rs)

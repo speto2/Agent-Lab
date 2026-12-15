@@ -1,0 +1,50 @@
+---
+type: object
+cluster: workspace
+universe: live
+status: verified
+verified_date: 2026-12-14
+verified_ref: working-tree
+description: Lab room on the 2D canvas, its workspace folders, and discovered MCP services
+entity: src/model/lab.rs
+---
+
+# Lab
+
+A project workspace room on the 2D blueprint canvas (`Lab`), together with its attached folders and MCP service discovery records (`DiscoveredMcp`).
+
+## Why this shape
+
+`Lab` bundles filesystem scope (`root_path`, `extra_dirs`), MCP filtering (`pinned_mcps`), and canvas room geometry (`canvas_pos`, `canvas_size`, `accent_color`) in one persisted row so moving/resizing a room or mounting folders immediately updates both rendering and agent `--add-dir` CLI arguments.
+
+## Shape
+
+- `Lab`: `id: Uuid`, `name`, `root_path: PathBuf`, `extra_dirs: Vec<PathBuf>`, `canvas_pos: [f32; 2]`, `canvas_size: [f32; 2]` (default `[520.0, 360.0]`), `accent_color: [u8; 3]`, `pinned_mcps: Vec<String>`, `notes`, `created_at` (`src/model/lab.rs:9-37`).
+- `Lab::all_folders()` returns `[root_path]` plus deduplicated `extra_dirs` (`src/model/lab.rs:39-47`).
+- `DiscoveredMcp`: `name`, `provider`, `transport`, `status: McpStatus` (`Connected | NeedsAuth | Disabled | Unknown`), `endpoint` (`src/model/lab.rs:98-123`). Empty `pinned_mcps` shows all non-disabled MCPs matching providers of agents in the lab.
+
+## Connected to
+
+- **owns:** Agents (`AgentConfig.lab_id`), computed `StationLayout`s inside the room
+- **owned-by:** SQLite `labs` table (`Store`), in-memory `AgentLabApp.labs`
+- **joins:** [lab-link-and-conduit.md](lab-link-and-conduit.md) (`LabLink` endpoints & linked folders), [station-and-world-sim.md](station-and-world-sim.md) (`compute_lab_stations`)
+- **looks-like-but-is-not:** `StationKind::Folder` is a visual station anchor inside a Lab, not a Lab itself; `AgentConfig.extra_dirs` is per-agent rather than per-lab.
+
+## If you change this
+
+- **Hits:** [sqlite-store.md](../runtime/sqlite-store.md) (`labs` schema & upsert/load), [station-and-world-sim.md](station-and-world-sim.md) (`compute_lab_stations`, `collect_linked_dirs_for_lab`), [stream-protocol.md](../runtime/stream-protocol.md) (`TurnRequest::all_lab_folders` / `extra_dirs_dedup`), [world-canvas.md](../ui/world-canvas.md) (room drag/resize & rendering), [panels-and-windows.md](../ui/panels-and-windows.md) (`LabDialogState`)
+- **Does not hit:** [chat-and-activity.md](../agents/chat-and-activity.md) (messages key off `agent_id`, not `lab_id`), [usage-and-quotas.md](../agents/usage-and-quotas.md) (usage is per-agent or provider-global)
+
+## Surfaces
+
+| Surface | Role |
+|---|---|
+| `Store` (`src/db/store.rs`) | reads / writes `labs` table; deletes cascade agents & links |
+| `AgentLabApp` (`src/app.rs`) | holds live `Vec<Lab>` and persists drag/edit mutations |
+| `WorldSim` (`src/sim/world.rs`) | computes station layouts and shared-folder conduits |
+| `canvas.rs` / `lab_dialog.rs` / `sidebar.rs` | renders rooms, creates/edits labs |
+
+## See
+
+- Source: [src/model/lab.rs](../../../src/model/lab.rs)
+- Tests: [tests/db_store.rs](../../../tests/db_store.rs)

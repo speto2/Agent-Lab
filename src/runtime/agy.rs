@@ -1,0 +1,354 @@
+use std::process::Stdio;
+use std::time::Instant;
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::Command;
+use tokio::sync::mpsc;
+use tokio::sync::oneshot;
+
+use crate::model::{
+    AgentStatus, AgyQuotaSnapshot, DiscoveredMcp, McpStatus, ModelOption, PermissionMode, Provider,
+    TurnUsage,
+};
+use crate::runtime::protocol::{
+    classify_tool_station, looks_like_permission_block, parse_agy_mcp_list,
+    parse_agy_models_output, parse_agy_usage_json, parse_stream_json_line, summarize_tool_call,
+    ParsedStreamItem, RuntimeEvent, TurnOutcome, TurnRequest,
+};
+
+pub async fn run_agy_turn(
+    req: TurnRequest,
+    event_tx: mpsc::UnboundedSender<RuntimeEvent>,
+    mut cancel_rx: oneshot::Receiver<()>,
+) -> Result<TurnOutcome, String> {
+    let started = Instant::now();
+    let agent_id = req.agent.id;
+    let lab_folders = req.all_lab_folders();
+
+    let mut cmd = Command::new("agy");
+    cmd.current_dir(&req.lab.root_path);
+    cmd.arg("-p").arg("--output-format").arg("stream-json");
+
+    if let Some(ref sid) = req.agent.session_id {
+        if !sid.is_empty() {
+            cmd.arg("--conversation").arg(sid);
+        }
+    }
+
+    if let Some(ref model) = req.agent.model {
+        if !model.is_empty() {
+            cmd.arg("--model").arg(model);
+        }
+    }
+
+    if let Some(effort) = req.agent.effort {
+        cmd.arg("--effort").arg(effort.as_cli_arg());
+    }
+
+    match req.effective_permission_mode() {
+        PermissionMode::Plan => {
+            cmd.arg("--mode").arg("plan");
+        }
+        PermissionMode::AcceptEdits => {
+            cmd.arg("--mode").arg("accept-edits");
+        }
+        PermissionMode::Auto => {
+            cmd.arg("--mode").arg("auto");
+        }
+        PermissionMode::Sandbox => {
+            cmd.arg("--sandbox").arg("--mode").arg("auto");
+        }
+        PermissionMode::Bypass => {
+            cmd.arg("--dangerously-skip-permissions");
+        }
+    }
+
+    for dir in req.extra_dirs_dedup() {
+        cmd.arg("--add-dir").arg(dir);
+    }
+
+    let prompt_text = if req.agent.session_id.is_none() && !req.agent.system_prompt.trim().is_empty()
+    {
+        format!(
+            "[System Persona & Instructions]\n{}\n\n[User Request]\n{}",
+            req.agent.system_prompt.trim(),
+            req.prompt
+        )
+    } else {
+        req.prompt.clone()
+    };
+
+    cmd.arg(&prompt_text);
+    cmd.stdin(Stdio::null());
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to spawn `agy`: {}", e))?;
+
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "Failed to capture agy stdout".to_string())?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| "Failed to capture agy stderr".to_string())?;
+
+    let stderr_task = tokio::spawn(async move {
+        let mut reader = BufReader::new(stderr).lines();
+        let mut buf = String::new();
+        while let Ok(Some(line)) = reader.next_line().await {
+            if !buf.is_empty() {
+                buf.push('\n');
+            }
+            buf.push_str(&line);
+        }
+        buf
+    });
+
+    let mut reader = BufReader::new(stdout).lines();
+    let mut accumulated_text = String::new();
+    let mut final_text_override: Option<String> = None;
+    let mut bound_session: Option<String> = req.agent.session_id.clone();
+    let mut usage = TurnUsage::default();
+    let mut tool_calls_count = 0u64;
+    let mut reported_duration = 0.0f64;
+    let mut permission_blocked: Option<String> = None;
+    let mut final_error: Option<String> = None;
+
+    loop {
+        tokio::select! {
+            _ = &mut cancel_rx => {
+                let _ = child.kill().await;
+                return Err("Turn cancelled by user".to_string());
+            }
+            line_res = reader.next_line() => {
+                match line_res {
+                    Ok(Some(line)) => {
+                        let parsed = parse_stream_json_line(&line);
+                        if parsed.is_empty() {
+                            // Ignore noisy non-JSON startup banners, keep plain text if needed
+                            continue;
+                        }
+                        for item in parsed {
+                            match item {
+                                ParsedStreamItem::SessionId(sid) => {
+                                    if bound_session.as_deref() != Some(sid.as_str()) {
+                                        bound_session = Some(sid.clone());
+                                        let _ = event_tx.send(RuntimeEvent::SessionBound {
+                                            agent_id,
+                                            session_id: sid,
+                                        });
+                                    }
+                                }
+                                ParsedStreamItem::TextDelta(delta) => {
+                                    accumulated_text.push_str(&delta);
+                                    let _ = event_tx.send(RuntimeEvent::TextDelta { agent_id, delta });
+                                }
+                                ParsedStreamItem::FullAssistantText(full) => {
+                                    if accumulated_text.is_empty() {
+                                        accumulated_text = full.clone();
+                                        let _ = event_tx.send(RuntimeEvent::TextDelta {
+                                            agent_id,
+                                            delta: full,
+                                        });
+                                    } else if full.len() > accumulated_text.len() && full.starts_with(&accumulated_text) {
+                                        let diff = full[accumulated_text.len()..].to_string();
+                                        accumulated_text = full;
+                                        let _ = event_tx.send(RuntimeEvent::TextDelta {
+                                            agent_id,
+                                            delta: diff,
+                                        });
+                                    }
+                                }
+                                ParsedStreamItem::ToolUse { id, name, args } => {
+                                    tool_calls_count += 1;
+                                    let station = classify_tool_station(&name, args.as_ref(), &lab_folders);
+                                    let summary = summarize_tool_call(&name, args.as_ref());
+                                    let _ = event_tx.send(RuntimeEvent::StatusChanged {
+                                        agent_id,
+                                        status: AgentStatus::RunningTool {
+                                            tool_name: name.clone(),
+                                            summary: summary.clone(),
+                                            target_station: station.clone(),
+                                        },
+                                    });
+                                    let _ = event_tx.send(RuntimeEvent::ToolStarted {
+                                        agent_id,
+                                        call_id: id,
+                                        tool_name: name,
+                                        summary,
+                                        station,
+                                    });
+                                }
+                                ParsedStreamItem::ToolResult { id, ok, summary } => {
+                                    let _ = event_tx.send(RuntimeEvent::ToolFinished {
+                                        agent_id,
+                                        call_id: id,
+                                        ok,
+                                        summary,
+                                    });
+                                    let _ = event_tx.send(RuntimeEvent::StatusChanged {
+                                        agent_id,
+                                        status: AgentStatus::Thinking,
+                                    });
+                                }
+                                ParsedStreamItem::PermissionBlocked(reason) => {
+                                    permission_blocked = Some(reason.clone());
+                                    let _ = event_tx.send(RuntimeEvent::PermissionBlocked {
+                                        agent_id,
+                                        reason,
+                                        pending_prompt: req.prompt.clone(),
+                                    });
+                                }
+                                ParsedStreamItem::RateLimit(rl) => {
+                                    let _ = event_tx.send(RuntimeEvent::ClaudeRateLimitUpdated(rl));
+                                }
+                                ParsedStreamItem::FinalResult {
+                                    text,
+                                    session_id,
+                                    usage: u,
+                                    duration_secs,
+                                    is_error,
+                                    error_msg,
+                                } => {
+                                    if let Some(sid) = session_id {
+                                        bound_session = Some(sid.clone());
+                                        let _ = event_tx.send(RuntimeEvent::SessionBound {
+                                            agent_id,
+                                            session_id: sid,
+                                        });
+                                    }
+                                    if u.effective_total() > 0 || u.cache_read_tokens > 0 {
+                                        usage = u;
+                                    }
+                                    if duration_secs > 0.0 {
+                                        reported_duration = duration_secs;
+                                    }
+                                    if let Some(t) = text {
+                                        if !t.is_empty() {
+                                            final_text_override = Some(t);
+                                        }
+                                    }
+                                    if is_error {
+                                        final_error = error_msg;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(e) => {
+                        final_error = Some(format!("Error reading agy stdout: {}", e));
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    let exit_status = child
+        .wait()
+        .await
+        .map_err(|e| format!("Failed awaiting agy exit: {}", e))?;
+    let stderr_text = stderr_task.await.unwrap_or_default();
+
+    if let Some(err) = final_error {
+        if looks_like_permission_block(&err) && permission_blocked.is_none() {
+            let _ = event_tx.send(RuntimeEvent::PermissionBlocked {
+                agent_id,
+                reason: err.clone(),
+                pending_prompt: req.prompt.clone(),
+            });
+        }
+        return Err(err);
+    }
+
+    let final_text = if !accumulated_text.is_empty() {
+        accumulated_text
+    } else if let Some(ov) = final_text_override {
+        ov
+    } else if !exit_status.success() {
+        let msg = if stderr_text.trim().is_empty() {
+            format!("agy exited with status {}", exit_status)
+        } else {
+            stderr_text.trim().to_string()
+        };
+        return Err(msg);
+    } else {
+        "(Completed with no text output)".to_string()
+    };
+
+    if !exit_status.success() && final_text.is_empty() {
+        return Err(format!("agy exited with {}: {}", exit_status, stderr_text));
+    }
+
+    usage.tool_calls = tool_calls_count;
+    let elapsed = if reported_duration > 0.0 {
+        reported_duration
+    } else {
+        started.elapsed().as_secs_f64()
+    };
+
+    Ok(TurnOutcome {
+        final_text,
+        session_id: bound_session,
+        usage,
+        duration_secs: elapsed,
+        permission_blocked,
+    })
+}
+
+pub async fn fetch_agy_usage() -> Option<AgyQuotaSnapshot> {
+    let out = Command::new("agy")
+        .arg("usage")
+        .arg("--json")
+        .output()
+        .await
+        .ok()?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    parse_agy_usage_json(&stdout).ok()
+}
+
+pub async fn fetch_agy_models() -> Vec<ModelOption> {
+    let Ok(out) = Command::new("agy").arg("models").output().await else {
+        return Vec::new();
+    };
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    parse_agy_models_output(&stdout)
+}
+
+pub async fn fetch_agy_mcps() -> Vec<DiscoveredMcp> {
+    let mut mcps = Vec::new();
+    if let Ok(out) = Command::new("agy").arg("mcp").arg("list").output().await {
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        mcps.extend(parse_agy_mcp_list(&stdout));
+    }
+
+    // Also include plugin-provided MCP directories in ~/.gemini/antigravity-cli/mcp/
+    if let Some(home) = directories::UserDirs::new().map(|u| u.home_dir().to_path_buf()) {
+        let mcp_dir = home.join(".gemini/antigravity-cli/mcp");
+        if let Ok(entries) = std::fs::read_dir(mcp_dir) {
+            for entry in entries.flatten() {
+                if entry.path().is_dir() {
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    if !mcps
+                        .iter()
+                        .any(|m| m.name.eq_ignore_ascii_case(&name))
+                    {
+                        mcps.push(DiscoveredMcp {
+                            name,
+                            provider: Provider::Agy,
+                            transport: "plugin".to_string(),
+                            status: McpStatus::Connected,
+                            endpoint: "antigravity plugin MCP".to_string(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    mcps
+}
