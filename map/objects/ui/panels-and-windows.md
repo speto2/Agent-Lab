@@ -22,17 +22,17 @@ Every UI module stays stateless with respect to persistence and async I/O: widge
 - `src/ui/theme.rs`: `ThemeConfig` (presets: `Observatory Void` default, `Phosphor CRT`, `Classic Blueprint`; persisted via `app_settings` key `theme_config_json`), `ThemePalette` (`theme::palette()`), `apply_theme(ctx, &config)`, calibrated `LAB_ACCENT_PALETTE` (6), `AVATAR_COLOR_PALETTE` (8), semantic color mappers, and `pill()` badge helper.
 - `src/ui/theme_dialog.rs`: `show_theme_dialog` modal (`ThemeDialogAction::Update` / `Close`) with presets, sRGB pickers for canvas/pane/grid, Grid Intensity & Text Brightness sliders, Grid Reticles toggle, and Reset to Default.
 - `src/ui/top_bar.rs`: `TopBarAction` (`NewLab`, `ConnectLabs`, `ToggleWorkflows`, `FitView`, `RefreshDiscovery`, `ToggleSidebar`, `ToggleThemeSettings`, `SetSchedulerEnabled`), Night Shift toggle, active/attention pills, Claude usage/rate-limit pill, and `format_agy_quota_pill()` (orders `5h` before `weekly`).
-- `src/ui/sidebar.rs:9-234`: `SidebarAction` (`FocusLab`, `OpenAgent`, `OpenAddAgent`, `RunWorkflow`, `OpenWorkflowPanel`); lists Labs with agents, saved workflows, and 5 most recent runs.
-- `src/ui/agent_window.rs:14-951`: floating `egui::Window` per open agent (`520x560`, min `400x380`) with 4 tabs: `Chat` (streaming transcript + tool chips + approval bar + prompt box), `Status & Activity` (live `ActivityEntry` feed), `Usage & Stats` (per-agent tokens + `agy` quota bars + Claude stats/rate limits), and `Config` (edits `AgentConfig` draft, provider, model, permission, effort, extra dirs, reset/delete).
-- `src/ui/lab_dialog.rs:13-785`: 3 modal windows — `show_lab_dialog` (with built-in `FolderPickerState` directory browser and MCP pinning), `show_add_agent_dialog`, and `show_connect_labs_dialog` (lists both explicit and auto-derived conduits).
-- `src/ui/workflow_panel.rs:11-609`: `WorkflowPanelTab::Editor` (builder with trigger editor, `preview_cron_runs`, step list) and `WorkflowPanelTab::History` (expandable `WorkflowRun` & `StepRun` inspector).
+- `src/ui/sidebar.rs:9-272`: `SidebarAction` (`FocusLab`, `OpenAgent`, `OpenAddAgent`, `RunWorkflow`, `EditWorkflow`, `OpenWorkflowPanel`); lists Labs with their agents and attached workflows (`Workflow.lab_id`), then unassigned workflows, and 5 most recent runs. `workflow_row()` renders Run + clickable name (opens editor).
+- `src/ui/agent_window.rs:15-1101`: floating `egui::Window` per open agent (`520x560`, min `400x380`) with 5 tabs: `Chat` (streaming transcript + tool chips + approval bar + prompt box; Send disabled while a terminal is live), `Terminal` (`show_terminal_tab`, `src/ui/agent_window.rs:442`: start/stop/restart the interactive CLI, drawn by `src/ui/terminal_view.rs`; see [interactive-terminal.md](../runtime/interactive-terminal.md)), `Status & Activity` (live `ActivityEntry` feed), `Usage & Stats` (per-agent tokens + `agy` quota bars + Claude stats/rate limits), and `Config` (edits `AgentConfig` draft, provider, model, permission, effort, extra dirs, reset/delete). The draft is taken with a `config_baseline`; on save `merge_saved_agent` (`src/app.rs:97`) keeps the live `session_id` (dropped only on provider change or a Claude agent moving to a lab with a different folder) and keeps the live `permission_mode` unless the user changed it versus the baseline.
+- `src/ui/lab_dialog.rs:13-785`: 3 modal windows — `show_lab_dialog` (with built-in `FolderPickerState` directory browser, listing cached per directory, and MCP pinning), `show_add_agent_dialog`, and `show_connect_labs_dialog` (lists both explicit and auto-derived conduits).
+- `src/ui/workflow_panel.rs:11-635`: `WorkflowPanelTab::Editor` (builder with Lab picker (`Unassigned` or a Lab), trigger editor, `preview_cron_runs`, step list) and `WorkflowPanelTab::History` (expandable `WorkflowRun` & `StepRun` inspector). Save goes through `prepare_for_save` (`src/ui/workflow_panel.rs:619`), which rejects an enabled schedule whose cron/interval yields no next run; saving keeps the stored `last_run_at`.
 
 ## Connected to
 
 - **owns:** Ephemeral UI form drafts (`AgentWindowState`, `LabDialogState`, `AddAgentDialogState`, `ConnectLabsDialogState`, `WorkflowPanelState`)
 - **owned-by:** [app-shell.md](app-shell.md) (`AgentLabApp::update`)
 - **joins:** Reads models from [lab.md](../workspace/lab.md), [agent.md](../agents/agent.md), [chat-and-activity.md](../agents/chat-and-activity.md), [usage-and-quotas.md](../agents/usage-and-quotas.md), [workflow.md](../runtime/workflow.md)
-- **looks-like-but-is-not:** None of these modules touch `Store` or `RuntimeHandle` directly; all side effects happen in `src/app.rs` after collecting returned actions.
+- **looks-like-but-is-not:** None of these modules touch `Store` or `RuntimeHandle` directly; all side effects happen in `src/app.rs` after collecting returned actions. Exception in kind, not in rule: `show_agent_window` borrows the live `TerminalSession` mutably and writes keystrokes to its PTY.
 
 ## If you change this
 
@@ -43,10 +43,10 @@ Every UI module stays stateless with respect to persistence and async I/O: widge
 
 | Surface | Role |
 |---|---|
-| `AgentLabApp::update` (`src/app.rs:474-894`) | invokes every view and handles emitted actions |
+| `AgentLabApp::update` (`src/app.rs:755-1277`) | invokes every view and handles emitted actions |
 | `tests/ui_rendering.rs` | headless egui smoke test for top bar & agent usage tab |
 
 ## See
 
-- Source: [src/ui/agent_window.rs](../../../src/ui/agent_window.rs), [src/ui/top_bar.rs](../../../src/ui/top_bar.rs), [src/ui/sidebar.rs](../../../src/ui/sidebar.rs), [src/ui/lab_dialog.rs](../../../src/ui/lab_dialog.rs), [src/ui/workflow_panel.rs](../../../src/ui/workflow_panel.rs), [src/ui/theme.rs](../../../src/ui/theme.rs), [src/ui/theme_dialog.rs](../../../src/ui/theme_dialog.rs)
+- Source: [src/ui/agent_window.rs](../../../src/ui/agent_window.rs), [src/ui/terminal_view.rs](../../../src/ui/terminal_view.rs), [src/ui/top_bar.rs](../../../src/ui/top_bar.rs), [src/ui/sidebar.rs](../../../src/ui/sidebar.rs), [src/ui/lab_dialog.rs](../../../src/ui/lab_dialog.rs), [src/ui/workflow_panel.rs](../../../src/ui/workflow_panel.rs), [src/ui/theme.rs](../../../src/ui/theme.rs), [src/ui/theme_dialog.rs](../../../src/ui/theme_dialog.rs)
 - Tests: [tests/ui_rendering.rs](../../../tests/ui_rendering.rs)

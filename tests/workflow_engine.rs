@@ -389,3 +389,74 @@ fn night_shift_tick_claims_due_workflows_exactly_once() {
         "disabled workflows are left alone"
     );
 }
+
+#[test]
+fn five_field_cron_day_of_week_uses_unix_numbering() {
+    use chrono::{Datelike, Weekday};
+    // Standard cron: 0 and 7 are Sunday, 1 is Monday ... 6 is Saturday.
+    let days = |expr: &str| -> Vec<Weekday> {
+        let mut out: Vec<Weekday> = preview_cron_runs(expr, 14)
+            .unwrap_or_else(|e| panic!("{expr}: {e}"))
+            .iter()
+            .map(|d| d.weekday())
+            .collect();
+        out.sort_by_key(|d| d.num_days_from_monday());
+        out.dedup();
+        out
+    };
+    assert_eq!(days("0 9 * * 1"), [Weekday::Mon]);
+    assert_eq!(days("0 9 * * 0"), [Weekday::Sun]);
+    assert_eq!(days("0 9 * * 7"), [Weekday::Sun]);
+    assert_eq!(days("0 9 * * 6"), [Weekday::Sat]);
+    assert_eq!(
+        days("0 9 * * 1-5"),
+        [
+            Weekday::Mon,
+            Weekday::Tue,
+            Weekday::Wed,
+            Weekday::Thu,
+            Weekday::Fri
+        ]
+    );
+    assert_eq!(
+        days("0 9 * * 5-7"),
+        [Weekday::Fri, Weekday::Sat, Weekday::Sun]
+    );
+    assert_eq!(days("0 9 * * 1,3"), [Weekday::Mon, Weekday::Wed]);
+    assert_eq!(days("0 9 * * MON"), [Weekday::Mon]);
+    // Names and numbers can be mixed; numbers keep Unix meaning.
+    assert_eq!(days("0 9 * * 1,TUE"), [Weekday::Mon, Weekday::Tue]);
+    assert_eq!(
+        days("0 9 * * MON-3"),
+        [Weekday::Mon, Weekday::Tue, Weekday::Wed]
+    );
+    assert!(preview_cron_runs("0 9 * * 8", 1).is_err());
+    assert!(preview_cron_runs("0 9 * * FUNDAY", 1).is_err());
+}
+
+#[test]
+fn template_substitution_is_single_pass() {
+    // Substituted text containing placeholders must not be expanded again.
+    let outputs = vec![
+        "see {{input}} and {{step.2.output}}".to_string(),
+        "two".to_string(),
+    ];
+    let rendered = render_prompt_template(
+        "A={{step.1.output}} B={{input}} C={{prev.output}}",
+        "raw {{prev.output}}",
+        &outputs,
+    );
+    assert_eq!(
+        rendered,
+        "A=see {{input}} and {{step.2.output}} B=raw {{prev.output}} C=two"
+    );
+    // Unknown or out-of-range tokens stay literal; stray braces survive.
+    assert_eq!(
+        render_prompt_template(
+            "{{step.3.output}} {{nope}} {{{input}} {{input",
+            "x",
+            &outputs
+        ),
+        "{{step.3.output}} {{nope}} {x {{input"
+    );
+}

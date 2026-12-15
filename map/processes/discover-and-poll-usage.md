@@ -22,7 +22,7 @@ Full MCP and model discovery (`agy mcp list`, `claude mcp list`, `agy models`) i
 
 ## Steps
 
-1. Full discovery runs once at runtime startup, every 60 seconds, and on `RuntimeCommand::RefreshDiscovery` via `spawn_discovery` (`src/runtime/manager.rs:241-254`, `299-301`, `341-370`).
+1. Full discovery runs once at runtime startup, every 60 seconds, and on `RuntimeCommand::RefreshDiscovery` via `spawn_discovery` (`src/runtime/manager.rs:425-454`, `299-301`, `341-370`).
 2. `spawn_discovery` executes 5 async probes in parallel (`tokio::join!`):
    - `fetch_agy_usage` -> `agy usage --json` -> `parse_agy_usage_json` (`src/runtime/agy.rs:306-315`, `src/runtime/protocol.rs:796-886`)
    - `fetch_agy_models` -> `agy models` -> `parse_agy_models_output` (`src/runtime/agy.rs:317-323`, `src/runtime/protocol.rs:888-904`)
@@ -30,7 +30,7 @@ Full MCP and model discovery (`agy mcp list`, `claude mcp list`, `agy models`) i
    - `fetch_claude_mcps` -> `claude mcp list` -> `parse_claude_mcp_list` (`src/runtime/claude.rs:315-321`, `src/runtime/protocol.rs:939-984`)
    - `read_claude_local_stats` -> prefers `~/.claude/history.jsonl`, enriches overlapping 7-day tool counts from `~/.claude/stats-cache.json` (`src/runtime/claude.rs:323-360`, `src/runtime/protocol.rs:990-1143`)
 3. Post-turn lightweight refresh calls `spawn_usage_refresh` (only `fetch_agy_usage` + `read_claude_local_stats`, leaving `agy_models` and `mcps` empty) (`src/runtime/manager.rs:175`, `372-390`).
-4. During any turn, `rate_limit_event` stream lines parse via `parse_rate_limit_event` (`src/runtime/protocol.rs:720-767`) and emit `RuntimeEvent::ClaudeRateLimitUpdated`.
+4. During any turn, `rate_limit_event` stream lines parse via `parse_rate_limit_event` (`src/runtime/protocol.rs:909-956`) and emit `RuntimeEvent::ClaudeRateLimitUpdated`.
 5. `AgentLabApp::drain_runtime_events` merges `DiscoveryUpdated` (ignoring empty `agy_models`/`mcps` so partial refreshes preserve them, attaching cached `claude_rate_limits` onto `claude_stats`) and persists unexpired `claude_rate_limits_json` in SQLite `app_settings` (`src/app.rs:298-334`).
 
 ## If you change this

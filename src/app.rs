@@ -1,6 +1,6 @@
 use chrono::Utc;
 use eframe::egui;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
@@ -11,7 +11,10 @@ use crate::model::{
     ClaudeRateLimitWindow, ClaudeUsageSnapshot, DiscoveredMcp, Lab, LabLink, MessageRole,
     ModelOption, PermissionMode, ToolCallRecord, ToolCallStatus, Workflow, WorkflowRun,
 };
+use crate::runtime::agy::build_agy_interactive_args;
+use crate::runtime::claude::build_claude_interactive_args;
 use crate::runtime::scheduler::{compute_next_run, resolve_linked_dirs};
+use crate::runtime::terminal::{GridSize, TerminalSession};
 use crate::runtime::{RuntimeCommand, RuntimeEvent, RuntimeHandle, TurnRequest};
 use crate::sim::WorldSim;
 use crate::ui::agent_window::{show_agent_window, AgentWindowAction, AgentWindowState};
@@ -25,7 +28,93 @@ use crate::ui::sidebar::{show_sidebar, SidebarAction};
 use crate::ui::theme::{self, ThemeConfig};
 use crate::ui::theme_dialog::{show_theme_dialog, ThemeDialogAction};
 use crate::ui::top_bar::{show_top_bar, TopBarAction};
-use crate::ui::workflow_panel::{show_workflow_panel, WorkflowPanelAction, WorkflowPanelState};
+use crate::ui::workflow_panel::{
+    show_workflow_panel, WorkflowPanelAction, WorkflowPanelState, WorkflowPanelTab,
+};
+
+/// Logs a failed persistence call instead of silently dropping it.
+fn log_db<E: std::fmt::Display>(what: &str, res: Result<(), E>) {
+    if let Err(e) = res {
+        tracing::error!("Failed to {what}: {e}");
+    }
+}
+
+/// The agent a runtime event is about, or `None` for global events.
+pub fn runtime_event_agent(ev: &RuntimeEvent) -> Option<Uuid> {
+    match ev {
+        RuntimeEvent::SessionBound { agent_id, .. }
+        | RuntimeEvent::StatusChanged { agent_id, .. }
+        | RuntimeEvent::TextDelta { agent_id, .. }
+        | RuntimeEvent::ToolStarted { agent_id, .. }
+        | RuntimeEvent::ToolFinished { agent_id, .. }
+        | RuntimeEvent::PermissionBlocked { agent_id, .. }
+        | RuntimeEvent::TurnCompleted { agent_id, .. }
+        | RuntimeEvent::TurnFailed { agent_id, .. }
+        | RuntimeEvent::WorkflowTriggeredMessage { agent_id, .. } => Some(*agent_id),
+        RuntimeEvent::DiscoveryUpdated { .. }
+        | RuntimeEvent::ClaudeRateLimitUpdated(_)
+        | RuntimeEvent::WorkflowRunUpdated(_)
+        | RuntimeEvent::HandoffPacketFired { .. } => None,
+    }
+}
+
+/// Adds a tool call to a message, or refreshes the existing record with the same
+/// call id (summary, name, station). Returns the replaced record's old values
+/// when it was an update. Status and start time of an existing record are kept.
+pub fn upsert_tool_call(
+    calls: &mut Vec<ToolCallRecord>,
+    incoming: ToolCallRecord,
+) -> Option<ToolCallRecord> {
+    match calls.iter_mut().find(|t| t.id == incoming.id) {
+        Some(existing) => {
+            let old = existing.clone();
+            existing.name = incoming.name;
+            existing.summary = incoming.summary;
+            existing.station = incoming.station;
+            Some(old)
+        }
+        None => {
+            calls.push(incoming);
+            None
+        }
+    }
+}
+
+/// Applies an agent edited in the Config tab on top of the live agent.
+///
+/// The tab edits a snapshot taken earlier; the live session binding is not
+/// editable there, so the current one is kept instead of being overwritten by
+/// the stale copy. A session belongs to one CLI, and Claude sessions are also
+/// looked up by working directory, so the session is dropped when the provider
+/// changes or a Claude agent moves to a lab with a different folder.
+///
+/// The permission mode can also change while the tab is open (the approval
+/// banner's "Switch Agent to Auto"). `baseline` is the agent as it was when the
+/// draft was taken: the draft's mode only wins if the user actually changed it
+/// there; otherwise the live mode is kept. Without a baseline the live mode is
+/// kept, since silently re-applying a stale (possibly weaker or stronger) mode
+/// is the worse failure.
+pub fn merge_saved_agent(
+    existing: &AgentConfig,
+    mut updated: AgentConfig,
+    baseline: Option<&AgentConfig>,
+    labs: &[Lab],
+) -> AgentConfig {
+    let user_changed_permission =
+        baseline.is_some_and(|b| b.permission_mode != updated.permission_mode);
+    if !user_changed_permission {
+        updated.permission_mode = existing.permission_mode;
+    }
+    let root_of = |id: Uuid| labs.iter().find(|l| l.id == id).map(|l| &l.root_path);
+    updated.session_id = existing.session_id.clone();
+    let provider_changed = existing.provider != updated.provider;
+    let claude_cwd_changed = updated.provider == crate::model::Provider::Claude
+        && root_of(existing.lab_id) != root_of(updated.lab_id);
+    if provider_changed || claude_cwd_changed {
+        updated.session_id = None;
+    }
+    updated
+}
 
 pub struct AgentLabApp {
     store: Store,
@@ -62,9 +151,16 @@ pub struct AgentLabApp {
     workflows_open: bool,
     theme_settings_open: bool,
     theme_config: ThemeConfig,
+    /// Theme edited since it was last written to SQLite. Saved once the pointer
+    /// is released (not on every slider tick) or when the dialog closes.
+    theme_dirty: bool,
     scheduler_enabled: bool,
     open_agent_windows: Vec<Uuid>,
     agent_window_states: HashMap<Uuid, AgentWindowState>,
+    /// Interactive CLI sessions (Terminal tab), kept alive when the window closes.
+    terminals: HashMap<Uuid, TerminalSession>,
+    /// Terminals whose exit was already reported to the runtime and the chat.
+    terminal_exit_seen: HashSet<Uuid>,
     lab_dialog: Option<LabDialogState>,
     add_agent_dialog: Option<AddAgentDialogState>,
     connect_labs_dialog: Option<ConnectLabsDialogState>,
@@ -137,9 +233,12 @@ impl AgentLabApp {
             workflows_open: false,
             theme_settings_open: false,
             theme_config,
+            theme_dirty: false,
             scheduler_enabled,
             open_agent_windows: Vec::new(),
             agent_window_states: HashMap::new(),
+            terminals: HashMap::new(),
+            terminal_exit_seen: HashSet::new(),
             lab_dialog: None,
             add_agent_dialog: None,
             connect_labs_dialog: None,
@@ -149,6 +248,13 @@ impl AgentLabApp {
 
     fn drain_runtime_events(&mut self) {
         while let Some(ev) = self.runtime.try_recv_event() {
+            // Late events from a turn of an agent deleted meanwhile (e.g. the
+            // cancellation result) must not resurrect its in-memory state.
+            if let Some(agent_id) = runtime_event_agent(&ev) {
+                if !self.agents.iter().any(|a| a.id == agent_id) {
+                    continue;
+                }
+            }
             match ev {
                 RuntimeEvent::SessionBound {
                     agent_id,
@@ -178,22 +284,40 @@ impl AgentLabApp {
                     summary,
                     station,
                 } => {
-                    self.push_activity(
-                        agent_id,
-                        "TOOL",
-                        format!("{} -> {}", summary, station.short_label()),
-                        Some(station.clone()),
-                    );
+                    let detail = format!("{} -> {}", summary, station.short_label());
                     let msg = self.ensure_streaming_assistant_message(agent_id);
-                    msg.tool_calls.push(ToolCallRecord {
-                        id: call_id,
-                        name: tool_name,
-                        summary,
-                        station,
-                        status: ToolCallStatus::Running,
-                        started_at: Utc::now(),
-                        finished_at: None,
-                    });
+                    // The runtime may re-report a call id with richer input; update
+                    // the existing record instead of listing the tool twice.
+                    let previous = upsert_tool_call(
+                        &mut msg.tool_calls,
+                        ToolCallRecord {
+                            id: call_id,
+                            name: tool_name,
+                            summary: summary.clone(),
+                            station: station.clone(),
+                            status: ToolCallStatus::Running,
+                            started_at: Utc::now(),
+                            finished_at: None,
+                        },
+                    );
+                    match previous {
+                        Some(old) => {
+                            let old_detail =
+                                format!("{} -> {}", old.summary, old.station.short_label());
+                            let log = self.activities.entry(agent_id).or_default();
+                            if let Some(entry) = log
+                                .iter_mut()
+                                .rev()
+                                .find(|e| e.kind == "TOOL" && e.detail == old_detail)
+                            {
+                                entry.detail = detail;
+                                entry.station = Some(station);
+                            } else {
+                                self.push_activity(agent_id, "TOOL", detail, Some(station));
+                            }
+                        }
+                        None => self.push_activity(agent_id, "TOOL", detail, Some(station)),
+                    }
                 }
                 RuntimeEvent::ToolFinished {
                     agent_id,
@@ -405,10 +529,16 @@ impl AgentLabApp {
     }
 
     fn open_agent_window(&mut self, agent_id: Uuid) {
-        if !self.open_agent_windows.contains(&agent_id) {
+        let was_open = self.open_agent_windows.contains(&agent_id);
+        if !was_open {
             self.open_agent_windows.push(agent_id);
         }
-        self.agent_window_states.entry(agent_id).or_default();
+        let state = self.agent_window_states.entry(agent_id).or_default();
+        if !was_open {
+            // A config draft kept from an earlier session of this window is stale.
+            state.config_draft = None;
+            state.config_baseline = None;
+        }
     }
 
     /// Cancels any running turn for a deleted agent and drops all of its
@@ -418,6 +548,7 @@ impl AgentLabApp {
         self.agents.retain(|a| a.id != agent_id);
         self.open_agent_windows.retain(|id| *id != agent_id);
         self.agent_window_states.remove(&agent_id);
+        self.close_terminal(agent_id);
         self.messages.remove(&agent_id);
         self.statuses.remove(&agent_id);
         self.activities.remove(&agent_id);
@@ -437,6 +568,15 @@ impl AgentLabApp {
         let Some(lab) = self.labs.iter().find(|l| l.id == agent.lab_id).cloned() else {
             return;
         };
+        if self.terminal_live(agent_id) {
+            self.push_system_message(
+                agent_id,
+                "Not sent: this agent has an interactive terminal session open. \
+                 Stop the terminal first."
+                    .to_string(),
+            );
+            return;
+        }
 
         let user_msg = ChatMessage::new(agent_id, MessageRole::User, prompt.clone());
         let _ = self.store.upsert_message(&user_msg);
@@ -456,6 +596,147 @@ impl AgentLabApp {
                 is_workflow: false,
             }),
         });
+    }
+
+    fn push_system_message(&mut self, agent_id: Uuid, text: String) {
+        let msg = ChatMessage::new(agent_id, MessageRole::System, text);
+        let _ = self.store.upsert_message(&msg);
+        self.messages.entry(agent_id).or_default().push(msg);
+    }
+
+    fn terminal_live(&self, agent_id: Uuid) -> bool {
+        self.terminals
+            .get(&agent_id)
+            .is_some_and(|t| !t.has_exited())
+    }
+
+    /// Starts the agent's interactive CLI in a PTY, resuming its stored session.
+    fn start_terminal(&mut self, agent_id: Uuid, ctx: &egui::Context) {
+        if self.terminals.contains_key(&agent_id) {
+            return;
+        }
+        let Some(agent) = self.agents.iter().find(|a| a.id == agent_id).cloned() else {
+            return;
+        };
+        let Some(lab) = self.labs.iter().find(|l| l.id == agent.lab_id).cloned() else {
+            return;
+        };
+        let labs_map: HashMap<Uuid, Lab> = self.labs.iter().map(|l| (l.id, l.clone())).collect();
+        let linked_dirs = resolve_linked_dirs(lab.id, &labs_map, &self.links);
+        let cwd = lab.root_path.clone();
+        let req = TurnRequest {
+            agent: agent.clone(),
+            lab,
+            linked_dirs,
+            prompt: String::new(),
+            permission_override: None,
+            timeout_secs: None,
+            is_workflow: false,
+        };
+
+        let has_session = agent.session_id.as_deref().is_some_and(|s| !s.is_empty());
+        let (program, args, fresh_sid) = match agent.provider {
+            crate::model::Provider::Claude => {
+                let fresh = (!has_session).then(|| Uuid::new_v4().to_string());
+                let args = build_claude_interactive_args(&req, fresh.as_deref());
+                ("claude", args, fresh)
+            }
+            crate::model::Provider::Agy => ("agy", build_agy_interactive_args(&req), None),
+        };
+
+        match TerminalSession::spawn(
+            program,
+            &args,
+            &cwd,
+            GridSize {
+                cols: 100,
+                rows: 30,
+            },
+            ctx.clone(),
+        ) {
+            Ok(term) => {
+                if let Some(sid) = fresh_sid {
+                    if let Some(a) = self.agents.iter_mut().find(|a| a.id == agent_id) {
+                        a.session_id = Some(sid.clone());
+                    }
+                    log_db(
+                        "save agent session",
+                        self.store.update_agent_session(agent_id, Some(&sid)),
+                    );
+                }
+                self.push_activity(
+                    agent_id,
+                    "TERMINAL",
+                    format!("Started interactive {program}"),
+                    None,
+                );
+                self.terminals.insert(agent_id, term);
+                self.terminal_exit_seen.remove(&agent_id);
+                self.runtime.send(RuntimeCommand::SetTerminalActive {
+                    agent_id,
+                    active: true,
+                });
+            }
+            Err(e) => self.push_system_message(agent_id, e),
+        }
+    }
+
+    /// Reports terminals that exited since the last frame: unblocks headless
+    /// turns and notes in the chat that terminal turns are not shown there.
+    fn poll_terminal_exits(&mut self) {
+        let newly_exited: Vec<Uuid> = self
+            .terminals
+            .iter()
+            .filter(|(id, t)| t.has_exited() && !self.terminal_exit_seen.contains(id))
+            .map(|(id, _)| *id)
+            .collect();
+        for agent_id in newly_exited {
+            self.terminal_exit_seen.insert(agent_id);
+            self.runtime.send(RuntimeCommand::SetTerminalActive {
+                agent_id,
+                active: false,
+            });
+            self.push_activity(
+                agent_id,
+                "TERMINAL",
+                "Interactive CLI exited".to_string(),
+                None,
+            );
+            self.push_system_message(
+                agent_id,
+                "Terminal session ended. Turns made there are saved in the CLI session \
+                 but are not shown in this chat."
+                    .to_string(),
+            );
+        }
+    }
+
+    /// Kills (if needed) and drops the agent's terminal session.
+    fn close_terminal(&mut self, agent_id: Uuid) {
+        if let Some(term) = self.terminals.remove(&agent_id) {
+            term.kill();
+            if !self.terminal_exit_seen.contains(&agent_id) {
+                self.runtime.send(RuntimeCommand::SetTerminalActive {
+                    agent_id,
+                    active: false,
+                });
+            }
+        }
+        self.terminal_exit_seen.remove(&agent_id);
+    }
+
+    fn persist_theme_if_dirty(&mut self) {
+        if !self.theme_dirty {
+            return;
+        }
+        self.theme_dirty = false;
+        match serde_json::to_string(&self.theme_config) {
+            Ok(raw) => log_db(
+                "save theme",
+                self.store.set_setting(theme::THEME_SETTINGS_KEY, &raw),
+            ),
+            Err(e) => tracing::error!("Failed to serialize theme: {e}"),
+        }
     }
 
     fn suggested_new_lab_pos(&self) -> [f32; 2] {
@@ -480,6 +761,7 @@ impl eframe::App for AgentLabApp {
 
         // 1. Drain background CLI / workflow / discovery events
         self.drain_runtime_events();
+        self.poll_terminal_exits();
 
         // 2. Step 2D simulation
         let now = Instant::now();
@@ -546,9 +828,11 @@ impl eframe::App for AgentLabApp {
                 }
                 TopBarAction::SetSchedulerEnabled(val) => {
                     self.scheduler_enabled = val;
-                    let _ = self
-                        .store
-                        .set_setting("scheduler_enabled", if val { "true" } else { "false" });
+                    log_db(
+                        "save scheduler setting",
+                        self.store
+                            .set_setting("scheduler_enabled", if val { "true" } else { "false" }),
+                    );
                     self.runtime.send(RuntimeCommand::SetSchedulerEnabled(val));
                 }
             }
@@ -586,6 +870,13 @@ impl eframe::App for AgentLabApp {
                             initial_input: String::new(),
                             trigger_source: "Manual".to_string(),
                         });
+                    }
+                    SidebarAction::EditWorkflow(wf_id) => {
+                        if let Some(wf) = self.workflows.iter().find(|w| w.id == wf_id) {
+                            self.workflow_panel_state.select_workflow(wf);
+                            self.workflow_panel_state.tab = WorkflowPanelTab::Editor;
+                        }
+                        self.workflows_open = true;
                     }
                     SidebarAction::OpenWorkflowPanel => {
                         self.workflows_open = true;
@@ -632,7 +923,7 @@ impl eframe::App for AgentLabApp {
                         }
                         CanvasAction::LabMovedOrResized(lab_id) => {
                             if let Some(lab) = self.labs.iter().find(|l| l.id == lab_id) {
-                                let _ = self.store.upsert_lab(lab);
+                                log_db("save lab", self.store.upsert_lab(lab));
                             }
                         }
                         CanvasAction::OpenConnectLabs => {
@@ -684,6 +975,7 @@ impl eframe::App for AgentLabApp {
                 &self.agy_models,
                 self.claude_stats.as_ref(),
                 win_state,
+                self.terminals.get_mut(&agent_id),
             );
             collected_agent_actions.extend(a_acts);
         }
@@ -701,24 +993,38 @@ impl eframe::App for AgentLabApp {
                     self.runtime.send(RuntimeCommand::CancelAgent { agent_id });
                 }
                 AgentWindowAction::ResetSession(agent_id) => {
+                    self.close_terminal(agent_id);
                     if let Some(a) = self.agents.iter_mut().find(|a| a.id == agent_id) {
                         a.session_id = None;
                     }
-                    let _ = self.store.update_agent_session(agent_id, None);
-                    let _ = self.store.clear_messages(agent_id);
+                    log_db(
+                        "clear agent session",
+                        self.store.update_agent_session(agent_id, None),
+                    );
+                    log_db("clear messages", self.store.clear_messages(agent_id));
                     self.messages.insert(agent_id, Vec::new());
                     self.statuses.insert(agent_id, AgentStatus::Idle);
                 }
                 AgentWindowAction::SaveConfig(updated) => {
-                    let _ = self.store.upsert_agent(&updated);
                     if let Some(existing) = self.agents.iter_mut().find(|a| a.id == updated.id) {
-                        *existing = updated;
+                        let state = self.agent_window_states.entry(updated.id).or_default();
+                        let merged = merge_saved_agent(
+                            existing,
+                            updated,
+                            state.config_baseline.as_ref(),
+                            &self.labs,
+                        );
+                        log_db("save agent", self.store.upsert_agent(&merged));
+                        // Re-base the editor on what is now saved.
+                        state.config_draft = Some(merged.clone());
+                        state.config_baseline = Some(merged.clone());
+                        *existing = merged;
                     }
                 }
                 AgentWindowAction::SwitchPermissionMode { agent_id, mode } => {
                     if let Some(a) = self.agents.iter_mut().find(|a| a.id == agent_id) {
                         a.permission_mode = mode;
-                        let _ = self.store.upsert_agent(a);
+                        log_db("save agent", self.store.upsert_agent(a));
                     }
                     self.statuses.insert(agent_id, AgentStatus::Idle);
                 }
@@ -732,7 +1038,19 @@ impl eframe::App for AgentLabApp {
                     self.forget_agent(agent_id);
                 }
                 AgentWindowAction::CloseWindow(agent_id) => {
+                    // A running terminal keeps going; reopening the window reattaches.
                     self.open_agent_windows.retain(|id| *id != agent_id);
+                }
+                AgentWindowAction::StartTerminal(agent_id) => {
+                    self.start_terminal(agent_id, ctx);
+                }
+                AgentWindowAction::StopTerminal(agent_id) => {
+                    if let Some(term) = self.terminals.get(&agent_id) {
+                        term.kill();
+                    }
+                }
+                AgentWindowAction::CloseTerminal(agent_id) => {
+                    self.close_terminal(agent_id);
                 }
             }
         }
@@ -740,8 +1058,14 @@ impl eframe::App for AgentLabApp {
         // 7. Create/Edit Lab Dialog
         if let Some(mut dialog) = self.lab_dialog.take() {
             match show_lab_dialog(ctx, &mut dialog, &self.mcps) {
-                Some(LabDialogAction::SaveLab(lab)) => {
-                    let _ = self.store.upsert_lab(&lab);
+                Some(LabDialogAction::SaveLab(mut lab)) => {
+                    // The dialog is non-modal, so the lab may have been moved or
+                    // resized on the canvas since it was opened; keep that layout.
+                    if let Some(existing) = self.labs.iter().find(|l| l.id == lab.id) {
+                        lab.canvas_pos = existing.canvas_pos;
+                        lab.canvas_size = existing.canvas_size;
+                    }
+                    log_db("save lab", self.store.upsert_lab(&lab));
                     if let Some(existing) = self.labs.iter_mut().find(|l| l.id == lab.id) {
                         *existing = lab;
                     } else {
@@ -764,6 +1088,33 @@ impl eframe::App for AgentLabApp {
                     for aid in removed_agents {
                         self.forget_agent(aid);
                     }
+                    for wf in self.workflows.iter_mut() {
+                        if wf.lab_id == Some(lab_id) {
+                            wf.lab_id = None;
+                        }
+                    }
+                    if let Some(draft) = self.workflow_panel_state.draft.as_mut() {
+                        if draft.lab_id == Some(lab_id) {
+                            draft.lab_id = None;
+                        }
+                    }
+                    // Non-modal dialogs may still point at the deleted lab.
+                    if let Some(d) = self.add_agent_dialog.as_mut() {
+                        if d.agent.lab_id == lab_id {
+                            match self.labs.first() {
+                                Some(l) => d.agent.lab_id = l.id,
+                                None => self.add_agent_dialog = None,
+                            }
+                        }
+                    }
+                    if let Some(d) = self.connect_labs_dialog.as_mut() {
+                        if d.from_lab_id == Some(lab_id) {
+                            d.from_lab_id = None;
+                        }
+                        if d.to_lab_id == Some(lab_id) {
+                            d.to_lab_id = None;
+                        }
+                    }
                 }
                 Some(LabDialogAction::Close) => {}
                 None => {
@@ -777,11 +1128,19 @@ impl eframe::App for AgentLabApp {
             match show_add_agent_dialog(ctx, &mut dialog, &self.labs, &self.agy_models) {
                 Some(AddAgentAction::Create(agent)) => {
                     let aid = agent.id;
-                    let _ = self.store.upsert_agent(&agent);
-                    self.statuses.insert(aid, AgentStatus::Idle);
-                    self.messages.insert(aid, Vec::new());
-                    self.agents.push(agent);
-                    self.open_agent_window(aid);
+                    if !self.labs.iter().any(|l| l.id == agent.lab_id) {
+                        // Lab was deleted while the dialog was open; keep it open
+                        // so another lab can be picked.
+                        self.add_agent_dialog = Some(dialog);
+                    } else if let Err(e) = self.store.upsert_agent(&agent) {
+                        tracing::error!(%aid, "Failed to create agent: {e}");
+                        self.add_agent_dialog = Some(dialog);
+                    } else {
+                        self.statuses.insert(aid, AgentStatus::Idle);
+                        self.messages.insert(aid, Vec::new());
+                        self.agents.push(agent);
+                        self.open_agent_window(aid);
+                    }
                 }
                 Some(AddAgentAction::Close) => {}
                 None => {
@@ -801,12 +1160,18 @@ impl eframe::App for AgentLabApp {
                 &self.workflows,
             ) {
                 Some(ConnectLabsAction::AddLink(link)) => {
-                    let _ = self.store.upsert_link(&link);
-                    self.links.push(link);
+                    let labs_exist = self.labs.iter().any(|l| l.id == link.from_lab_id)
+                        && self.labs.iter().any(|l| l.id == link.to_lab_id);
+                    if labs_exist {
+                        match self.store.upsert_link(&link) {
+                            Ok(()) => self.links.push(link),
+                            Err(e) => tracing::error!("Failed to save lab link: {e}"),
+                        }
+                    }
                     self.connect_labs_dialog = Some(dialog);
                 }
                 Some(ConnectLabsAction::DeleteLink(id)) => {
-                    let _ = self.store.delete_link(id);
+                    log_db("delete lab link", self.store.delete_link(id));
                     self.links.retain(|l| l.id != id);
                     self.connect_labs_dialog = Some(dialog);
                 }
@@ -829,8 +1194,13 @@ impl eframe::App for AgentLabApp {
             );
             for act in wf_actions {
                 match act {
-                    WorkflowPanelAction::SaveWorkflow(wf) => {
-                        let _ = self.store.upsert_workflow(&wf);
+                    WorkflowPanelAction::SaveWorkflow(mut wf) => {
+                        // The editor works on a snapshot; run bookkeeping is owned
+                        // by the scheduler, so do not overwrite it with stale data.
+                        if let Some(existing) = self.workflows.iter().find(|w| w.id == wf.id) {
+                            wf.last_run_at = existing.last_run_at;
+                        }
+                        log_db("save workflow", self.store.upsert_workflow(&wf));
                         if let Some(existing) = self.workflows.iter_mut().find(|w| w.id == wf.id) {
                             *existing = wf;
                         } else {
@@ -838,7 +1208,7 @@ impl eframe::App for AgentLabApp {
                         }
                     }
                     WorkflowPanelAction::DeleteWorkflow(wf_id) => {
-                        let _ = self.store.delete_workflow(wf_id);
+                        log_db("delete workflow", self.store.delete_workflow(wf_id));
                         self.workflows.retain(|w| w.id != wf_id);
                     }
                     WorkflowPanelAction::RunWorkflow {
@@ -862,7 +1232,17 @@ impl eframe::App for AgentLabApp {
                             } else {
                                 None
                             };
-                            let _ = self.store.upsert_workflow(wf);
+                            log_db("save workflow", self.store.upsert_workflow(wf));
+                            // Keep an open editor draft in step with the toggle.
+                            if let Some(d) = self
+                                .workflow_panel_state
+                                .draft
+                                .as_mut()
+                                .filter(|d| d.id == workflow_id)
+                            {
+                                d.enabled = wf.enabled;
+                                d.next_run_at = wf.next_run_at;
+                            }
                         }
                     }
                     WorkflowPanelAction::OpenAgent(agent_id) => {
@@ -881,15 +1261,18 @@ impl eframe::App for AgentLabApp {
                 match act {
                     ThemeDialogAction::Update(cfg) => {
                         theme::apply_theme(ctx, &cfg);
-                        if let Ok(raw) = serde_json::to_string(&cfg) {
-                            let _ = self.store.set_setting(theme::THEME_SETTINGS_KEY, &raw);
-                        }
+                        self.theme_dirty = true;
                     }
                     ThemeDialogAction::Close => {
                         self.theme_settings_open = false;
+                        self.persist_theme_if_dirty();
                     }
                 }
             }
+        }
+        // Slider drags emit an update every frame; write once the pointer is up.
+        if self.theme_dirty && !ctx.input(|i| i.pointer.any_down()) {
+            self.persist_theme_if_dirty();
         }
     }
 }

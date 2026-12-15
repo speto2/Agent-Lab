@@ -11,6 +11,8 @@ pub enum SidebarAction {
     OpenAgent(Uuid),
     OpenAddAgent(Uuid),
     RunWorkflow(Uuid),
+    /// Open the Workflows window with this workflow selected in the editor.
+    EditWorkflow(Uuid),
     OpenWorkflowPanel,
 }
 
@@ -143,6 +145,26 @@ pub fn show_sidebar(
                                     });
                                 }
                             }
+
+                            let lab_workflows: Vec<&Workflow> = workflows
+                                .iter()
+                                .filter(|w| w.lab_id == Some(lab.id))
+                                .collect();
+                            if !lab_workflows.is_empty() {
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new("  WORKFLOWS")
+                                        .monospace()
+                                        .size(9.5)
+                                        .color(pal.text_muted),
+                                );
+                                for wf in lab_workflows {
+                                    ui.horizontal(|ui| {
+                                        ui.add_space(6.0);
+                                        workflow_row(ui, wf, &mut actions);
+                                    });
+                                }
+                            }
                         });
                     ui.add_space(6.0);
                 }
@@ -167,31 +189,23 @@ pub fn show_sidebar(
                 });
                 ui.add_space(4.0);
 
+                let unassigned: Vec<&Workflow> =
+                    workflows.iter().filter(|w| w.lab_id.is_none()).collect();
                 if workflows.is_empty() {
                     ui.label(
                         RichText::new("Create automated tasks or cross-Lab handoffs in Workflows.")
                             .size(11.0)
                             .color(pal.text_muted),
                     );
+                } else if unassigned.is_empty() {
+                    ui.label(
+                        RichText::new("All workflows are attached to a Lab.")
+                            .size(11.0)
+                            .color(pal.text_muted),
+                    );
                 } else {
-                    for wf in workflows {
-                        ui.horizontal(|ui| {
-                            if ui.small_button("Run").clicked() {
-                                actions.push(SidebarAction::RunWorkflow(wf.id));
-                            }
-                            ui.vertical(|ui| {
-                                ui.label(RichText::new(&wf.name).size(12.0).strong());
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{} · {} steps",
-                                        wf.trigger.label(),
-                                        wf.steps.len()
-                                    ))
-                                    .size(10.0)
-                                    .color(pal.text_muted),
-                                );
-                            });
-                        });
+                    for wf in unassigned {
+                        workflow_row(ui, wf, &mut actions);
                         ui.add_space(3.0);
                     }
                 }
@@ -231,4 +245,28 @@ pub fn show_sidebar(
         });
 
     actions
+}
+
+/// One workflow entry: Run button, clickable name (opens the editor), trigger summary.
+fn workflow_row(ui: &mut egui::Ui, wf: &Workflow, actions: &mut Vec<SidebarAction>) {
+    let pal = theme::palette();
+    ui.horizontal(|ui| {
+        if ui.small_button("Run").clicked() {
+            actions.push(SidebarAction::RunWorkflow(wf.id));
+        }
+        ui.vertical(|ui| {
+            if ui
+                .selectable_label(false, RichText::new(&wf.name).size(12.0).strong())
+                .on_hover_text("Edit workflow")
+                .clicked()
+            {
+                actions.push(SidebarAction::EditWorkflow(wf.id));
+            }
+            ui.label(
+                RichText::new(format!("{} · {} steps", wf.trigger.label(), wf.steps.len()))
+                    .size(10.0)
+                    .color(pal.text_muted),
+            );
+        });
+    });
 }

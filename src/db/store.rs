@@ -265,7 +265,8 @@ impl Store {
     }
 
     /// Deletes a Lab together with its links, its agents, and every agent's
-    /// messages and usage stats, in one transaction.
+    /// messages and usage stats, in one transaction. Workflows attached to the
+    /// Lab are kept but detached (their `lab_id` becomes NULL).
     pub fn delete_lab(&self, lab_id: Uuid) -> Result<(), DbError> {
         let mut conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
         let tx = conn.transaction()?;
@@ -280,6 +281,10 @@ impl Store {
         )?;
         tx.execute(
             "DELETE FROM lab_links WHERE from_lab_id = ?1 OR to_lab_id = ?1",
+            params![&id],
+        )?;
+        tx.execute(
+            "UPDATE workflows SET lab_id = NULL WHERE lab_id = ?1",
             params![&id],
         )?;
         tx.execute("DELETE FROM agents WHERE lab_id = ?1", params![&id])?;
@@ -496,13 +501,13 @@ impl Store {
         let mut stmt = conn.prepare(
             "SELECT id, agent_id, role, content, tool_calls_json, timestamp
              FROM (
-                 SELECT id, agent_id, role, content, tool_calls_json, timestamp
+                 SELECT rowid AS rid, id, agent_id, role, content, tool_calls_json, timestamp
                  FROM messages
                  WHERE agent_id = ?1
-                 ORDER BY timestamp DESC
+                 ORDER BY timestamp DESC, rowid DESC
                  LIMIT ?2
              )
-             ORDER BY timestamp ASC",
+             ORDER BY timestamp ASC, rid ASC",
         )?;
         let rows = stmt.query_map(params![agent_id.to_string(), limit as i64], |row| {
             let id_s: String = row.get(0)?;
@@ -638,7 +643,7 @@ impl Store {
         let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
         let mut stmt = conn.prepare(
             "SELECT id, name, description, enabled, trigger_json, steps_json,
-                    last_run_at, next_run_at, created_at
+                    last_run_at, next_run_at, created_at, lab_id
              FROM workflows ORDER BY created_at ASC",
         )?;
         let rows = stmt.query_map([], |row| {
@@ -651,6 +656,7 @@ impl Store {
             let last_s: Option<String> = row.get(6)?;
             let next_s: Option<String> = row.get(7)?;
             let created_s: String = row.get(8)?;
+            let lab_s: Option<String> = row.get(9)?;
 
             let trigger: WorkflowTrigger =
                 serde_json::from_str(&trigger_s).unwrap_or(WorkflowTrigger::Manual);
@@ -660,6 +666,7 @@ impl Store {
                 id: Uuid::parse_str(&id_s).unwrap_or_else(|_| Uuid::new_v4()),
                 name,
                 description,
+                lab_id: lab_s.and_then(|s| Uuid::parse_str(&s).ok()),
                 enabled: enabled != 0,
                 trigger,
                 steps,
@@ -691,11 +698,12 @@ impl Store {
         conn.execute(
             "INSERT INTO workflows (
                 id, name, description, enabled, trigger_json, steps_json,
-                last_run_at, next_run_at, created_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                last_run_at, next_run_at, created_at, lab_id
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
              ON CONFLICT(id) DO UPDATE SET
                 name=excluded.name,
                 description=excluded.description,
+                lab_id=excluded.lab_id,
                 enabled=excluded.enabled,
                 trigger_json=excluded.trigger_json,
                 steps_json=excluded.steps_json,
@@ -711,6 +719,7 @@ impl Store {
                 wf.last_run_at.map(|dt| dt.to_rfc3339()),
                 wf.next_run_at.map(|dt| dt.to_rfc3339()),
                 wf.created_at.to_rfc3339(),
+                wf.lab_id.map(|id| id.to_string()),
             ],
         )?;
         Ok(())
@@ -841,6 +850,8 @@ pub type Migration = fn(&Connection) -> rusqlite::Result<()>;
 pub const MIGRATIONS: &[Migration] = &[
     // v1: baseline schema, created by `init_schema`. Nothing to change.
     |_conn| Ok(()),
+    // v2: optional Lab attachment for workflows (NULL = unassigned).
+    |c| add_column_if_missing(c, "workflows", "lab_id", "TEXT"),
 ];
 
 fn read_user_version(conn: &Connection) -> rusqlite::Result<u32> {

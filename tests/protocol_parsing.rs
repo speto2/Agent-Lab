@@ -159,6 +159,56 @@ fn parses_claude_and_agy_stream_json_events() {
 }
 
 #[test]
+fn parses_agy_event_envelope_stream_json() {
+    let init = r#"{"event":"init","conversation_id":"conv-42","init":{"cwd":"/tmp","tools":[]}}"#;
+    assert!(matches!(
+        parse_stream_json_line(init).as_slice(),
+        [ParsedStreamItem::SessionId(id)] if id == "conv-42"
+    ));
+
+    let delta = r#"{"event":"step_update","step_update":{"conversation_id":"conv-42","step_index":2,"state":"ACTIVE","step_type":"agent_response","text_delta":"Hello world"}}"#;
+    let delta_items = parse_stream_json_line(delta);
+    assert!(delta_items
+        .iter()
+        .any(|i| matches!(i, ParsedStreamItem::TextDelta(t) if t == "Hello world")));
+
+    let tool_start = r#"{"event":"step_update","step_update":{"conversation_id":"conv-42","step_index":3,"state":"ACTIVE","step_type":"tool","tool_name":"read_file","tool_info":{"name":"read_file","parameters":{"Path":"/tmp/Cargo.toml"}}}}"#;
+    let tool_start_items = parse_stream_json_line(tool_start);
+    assert!(tool_start_items.iter().any(|i| matches!(
+        i,
+        ParsedStreamItem::ToolUse { id, name, args: Some(a) }
+            if id == "step-3" && name == "read_file" && a["Path"] == "/tmp/Cargo.toml"
+    )));
+
+    let tool_done = r#"{"event":"step_update","step_update":{"conversation_id":"conv-42","step_index":3,"state":"DONE","step_type":"tool","tool_name":"read_file","duration_seconds":0.4,"tool_info":{"name":"read_file","output":"31 lines"}}}"#;
+    let tool_done_items = parse_stream_json_line(tool_done);
+    assert!(tool_done_items.iter().any(|i| matches!(
+        i,
+        ParsedStreamItem::ToolResult { id, ok: true, summary }
+            if id == "step-3" && summary == "31 lines"
+    )));
+
+    let result = r#"{"event":"result","result":{"conversation_id":"conv-42","status":"SUCCESS","response":"Hello world\n","duration_seconds":3.1,"num_turns":1,"usage":{"input_tokens":100,"output_tokens":20,"thinking_tokens":10,"cache_read_tokens":50,"total_tokens":120}}}"#;
+    let result_items = parse_stream_json_line(result);
+    assert!(result_items.iter().any(|i| matches!(
+        i,
+        ParsedStreamItem::FinalResult {
+            text: Some(t),
+            session_id: Some(sid),
+            usage,
+            duration_secs,
+            is_error: false,
+            ..
+        } if t == "Hello world\n"
+            && sid == "conv-42"
+            && usage.input_tokens == 100
+            && usage.output_tokens == 20
+            && usage.thinking_tokens == 10
+            && (duration_secs - 3.1).abs() < 1e-6
+    )));
+}
+
+#[test]
 fn classifies_tools_to_visual_stations() {
     let root = PathBuf::from("/home/ty/project");
     let extra = PathBuf::from("/home/ty/shared-libs");
@@ -191,5 +241,61 @@ fn classifies_tools_to_visual_stations() {
     assert_eq!(
         classify_tool_station("WebSearch", Some(&json!({"query": "rust egui"})), &folders),
         StationKind::ToolWeb
+    );
+}
+
+#[test]
+fn folder_matching_respects_path_boundaries() {
+    let root = PathBuf::from("/work/app");
+    let other = PathBuf::from("/work/other");
+    let folders = vec![other.clone(), root.clone()];
+    let read =
+        |path: &str| classify_tool_station("Read", Some(&json!({ "file_path": path })), &folders);
+
+    assert_eq!(read("/work/app/src/main.rs"), StationKind::Folder(root));
+    // Sibling that merely shares a name prefix is not inside `/work/app`.
+    assert_eq!(read("/work/app2/src/main.rs"), StationKind::ToolCode);
+    // Absolute path outside every folder is not drawn at a folder station.
+    assert_eq!(read("/etc/hosts"), StationKind::ToolCode);
+    // Relative paths still map to the primary (first) folder.
+    assert_eq!(read("src/main.rs"), StationKind::Folder(other));
+}
+
+#[test]
+fn huge_token_counts_do_not_overflow() {
+    let line = format!(
+        r#"{{"type":"result","is_error":false,"result":"ok","usage":{{"input_tokens":{m},"output_tokens":{m},"thinking_tokens":{m}}}}}"#,
+        m = u64::MAX
+    );
+    let items = parse_stream_json_line(&line);
+    let usage = items
+        .iter()
+        .find_map(|i| match i {
+            ParsedStreamItem::FinalResult { usage, .. } => Some(usage.clone()),
+            _ => None,
+        })
+        .expect("final result");
+    assert_eq!(usage.total_tokens, u64::MAX);
+    assert_eq!(usage.effective_total(), u64::MAX);
+}
+
+#[tokio::test]
+async fn discovery_command_times_out_instead_of_hanging() {
+    use agent_lab::runtime::protocol::run_discovery_command;
+    use std::time::{Duration, Instant};
+
+    let out = run_discovery_command("echo", &["hi"], Duration::from_secs(5))
+        .await
+        .expect("echo runs");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "hi");
+
+    let started = Instant::now();
+    let hung = run_discovery_command("sleep", &["30"], Duration::from_millis(200)).await;
+    assert!(hung.is_none());
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(
+        run_discovery_command("agent-lab-no-such-cli", &[], Duration::from_secs(1))
+            .await
+            .is_none()
     );
 }

@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::process::Stdio;
 use std::time::Instant;
@@ -8,17 +9,18 @@ use tokio::sync::oneshot;
 
 use crate::model::{
     AgentStatus, AgyQuotaSnapshot, DiscoveredMcp, McpStatus, ModelOption, PermissionMode, Provider,
-    TurnUsage,
+    StationKind, TurnUsage,
 };
 use crate::runtime::protocol::{
     classify_tool_station, looks_like_permission_block, parse_agy_mcp_list,
-    parse_agy_models_output, parse_agy_usage_json, parse_stream_json_line, summarize_tool_call,
-    ParsedStreamItem, RuntimeEvent, TurnOutcome, TurnRequest,
+    parse_agy_models_output, parse_agy_usage_json, parse_stream_json_line, read_line_lossy,
+    run_discovery_command, strip_host_hook_env, summarize_tool_call, ParsedStreamItem,
+    RuntimeEvent, TurnOutcome, TurnRequest, DISCOVERY_TIMEOUT,
 };
 
 /// Builds the `agy` argument list for one turn (everything after the program name).
 pub fn build_agy_args(req: &TurnRequest) -> Vec<OsString> {
-    let mut args: Vec<OsString> = vec!["-p".into(), "--output-format".into(), "stream-json".into()];
+    let mut args: Vec<OsString> = vec!["--output-format".into(), "stream-json".into()];
 
     if let Some(ref sid) = req.agent.session_id {
         if !sid.is_empty() {
@@ -26,6 +28,46 @@ pub fn build_agy_args(req: &TurnRequest) -> Vec<OsString> {
             args.push(sid.into());
         }
     }
+
+    args.extend(agy_session_flags(req));
+
+    // agy has no system-prompt flag, so the persona rides on the first prompt
+    // of a conversation only.
+    let prompt_text =
+        if req.agent.session_id.is_none() && !req.agent.system_prompt.trim().is_empty() {
+            format!(
+                "[System Persona & Instructions]\n{}\n\n[User Request]\n{}",
+                req.agent.system_prompt.trim(),
+                req.prompt
+            )
+        } else {
+            req.prompt.clone()
+        };
+    // `-p` / `--print` takes the prompt as its value in `agy`, so place it
+    // directly before the prompt instead of before other flags.
+    args.push("-p".into());
+    args.push(prompt_text.into());
+    args
+}
+
+/// Builds the `agy` argument list for an interactive (TUI) session in the
+/// agent's terminal tab: the stored conversation is resumed when there is one.
+/// agy cannot be told a new conversation's ID up front, so a fresh session
+/// stays unbound.
+pub fn build_agy_interactive_args(req: &TurnRequest) -> Vec<OsString> {
+    let mut args: Vec<OsString> = Vec::new();
+    if let Some(sid) = req.agent.session_id.as_deref().filter(|s| !s.is_empty()) {
+        args.push("--conversation".into());
+        args.push(sid.into());
+    }
+    args.extend(agy_session_flags(req));
+    args
+}
+
+/// Flags shared by headless turns and interactive sessions: model, effort,
+/// permission mode and extra directories.
+fn agy_session_flags(req: &TurnRequest) -> Vec<OsString> {
+    let mut args: Vec<OsString> = Vec::new();
 
     if let Some(ref model) = req.agent.model {
         if !model.is_empty() {
@@ -53,19 +95,6 @@ pub fn build_agy_args(req: &TurnRequest) -> Vec<OsString> {
         args.push(dir.into());
     }
 
-    // agy has no system-prompt flag, so the persona rides on the first prompt
-    // of a conversation only.
-    let prompt_text =
-        if req.agent.session_id.is_none() && !req.agent.system_prompt.trim().is_empty() {
-            format!(
-                "[System Persona & Instructions]\n{}\n\n[User Request]\n{}",
-                req.agent.system_prompt.trim(),
-                req.prompt
-            )
-        } else {
-            req.prompt.clone()
-        };
-    args.push(prompt_text.into());
     args
 }
 
@@ -79,9 +108,12 @@ pub async fn run_agy_turn(
     let lab_folders = req.all_lab_folders();
 
     let mut cmd = Command::new("agy");
+    strip_host_hook_env(&mut cmd);
     cmd.current_dir(&req.lab.root_path);
     cmd.args(build_agy_args(&req));
     cmd.stdin(Stdio::null());
+    // A turn dropped by the manager timeout must not leave the CLI running.
+    cmd.kill_on_drop(true);
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
 
@@ -110,7 +142,9 @@ pub async fn run_agy_turn(
         buf
     });
 
-    let mut reader = BufReader::new(stdout).lines();
+    let mut reader = BufReader::new(stdout);
+    let mut line_buf: Vec<u8> = Vec::new();
+    let mut seen_tools: HashMap<String, (String, StationKind)> = HashMap::new();
     let mut accumulated_text = String::new();
     let mut final_text_override: Option<String> = None;
     let mut bound_session: Option<String> = req.agent.session_id.clone();
@@ -126,7 +160,7 @@ pub async fn run_agy_turn(
                 let _ = child.kill().await;
                 return Err("Turn cancelled by user".to_string());
             }
-            line_res = reader.next_line() => {
+            line_res = read_line_lossy(&mut reader, &mut line_buf) => {
                 match line_res {
                     Ok(Some(line)) => {
                         let parsed = parse_stream_json_line(&line);
@@ -166,9 +200,21 @@ pub async fn run_agy_turn(
                                     }
                                 }
                                 ParsedStreamItem::ToolUse { id, name, args } => {
-                                    tool_calls_count += 1;
+                                    // The same call can be reported more than once (claude: stream
+                                    // start event with empty input, then the full message). Count it
+                                    // once, and re-announce it only when the later report refines the
+                                    // summary or station so the UI can update its record in place.
                                     let station = classify_tool_station(&name, args.as_ref(), &lab_folders);
                                     let summary = summarize_tool_call(&name, args.as_ref());
+                                    let is_new = id == "call" || !seen_tools.contains_key(&id);
+                                    let refined = !is_new
+                                        && seen_tools.get(&id) != Some(&(summary.clone(), station.clone()));
+                                    if is_new {
+                                        tool_calls_count += 1;
+                                    }
+                                    if id != "call" {
+                                        seen_tools.insert(id.clone(), (summary.clone(), station.clone()));
+                                    }
                                     let _ = event_tx.send(RuntimeEvent::StatusChanged {
                                         agent_id,
                                         status: AgentStatus::RunningTool {
@@ -177,13 +223,15 @@ pub async fn run_agy_turn(
                                             target_station: station.clone(),
                                         },
                                     });
-                                    let _ = event_tx.send(RuntimeEvent::ToolStarted {
-                                        agent_id,
-                                        call_id: id,
-                                        tool_name: name,
-                                        summary,
-                                        station,
-                                    });
+                                    if is_new || refined {
+                                        let _ = event_tx.send(RuntimeEvent::ToolStarted {
+                                            agent_id,
+                                            call_id: id,
+                                            tool_name: name,
+                                            summary,
+                                            station,
+                                        });
+                                    }
                                 }
                                 ParsedStreamItem::ToolResult { id, ok, summary } => {
                                     let _ = event_tx.send(RuntimeEvent::ToolFinished {
@@ -244,6 +292,8 @@ pub async fn run_agy_turn(
                     Ok(None) => break,
                     Err(e) => {
                         final_error = Some(format!("Error reading agy stdout: {}", e));
+                        // Nothing reads the pipe any more; stop the CLI so the wait below cannot hang.
+                        let _ = child.start_kill();
                         break;
                     }
                 }
@@ -304,18 +354,13 @@ pub async fn run_agy_turn(
 }
 
 pub async fn fetch_agy_usage() -> Option<AgyQuotaSnapshot> {
-    let out = Command::new("agy")
-        .arg("usage")
-        .arg("--json")
-        .output()
-        .await
-        .ok()?;
+    let out = run_discovery_command("agy", &["usage", "--json"], DISCOVERY_TIMEOUT).await?;
     let stdout = String::from_utf8_lossy(&out.stdout);
     parse_agy_usage_json(&stdout).ok()
 }
 
 pub async fn fetch_agy_models() -> Vec<ModelOption> {
-    let Ok(out) = Command::new("agy").arg("models").output().await else {
+    let Some(out) = run_discovery_command("agy", &["models"], DISCOVERY_TIMEOUT).await else {
         return Vec::new();
     };
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -324,7 +369,7 @@ pub async fn fetch_agy_models() -> Vec<ModelOption> {
 
 pub async fn fetch_agy_mcps() -> Vec<DiscoveredMcp> {
     let mut mcps = Vec::new();
-    if let Ok(out) = Command::new("agy").arg("mcp").arg("list").output().await {
+    if let Some(out) = run_discovery_command("agy", &["mcp", "list"], DISCOVERY_TIMEOUT).await {
         let stdout = String::from_utf8_lossy(&out.stdout);
         mcps.extend(parse_agy_mcp_list(&stdout));
     }

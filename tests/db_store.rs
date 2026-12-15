@@ -238,3 +238,225 @@ fn failed_migration_rolls_back_and_keeps_last_good_version() {
         "failed migration must roll back its partial changes"
     );
 }
+
+#[test]
+fn workflow_lab_attachment_round_trips_and_detaches_on_lab_delete() {
+    let store = Store::open_in_memory().unwrap();
+    let lab = Lab::new("Ops Lab", PathBuf::from("/tmp/ops"), [0.0, 0.0]);
+    store.upsert_lab(&lab).unwrap();
+
+    let mut attached = Workflow::new("Lab Workflow");
+    attached.lab_id = Some(lab.id);
+    let loose = Workflow::new("Loose Workflow");
+    store.upsert_workflow(&attached).unwrap();
+    store.upsert_workflow(&loose).unwrap();
+
+    let loaded = store.load_all_workflows().unwrap();
+    let find = |name: &str| loaded.iter().find(|w| w.name == name).unwrap().lab_id;
+    assert_eq!(find("Lab Workflow"), Some(lab.id));
+    assert_eq!(find("Loose Workflow"), None);
+
+    // Re-attaching through upsert must update the column.
+    attached.lab_id = None;
+    store.upsert_workflow(&attached).unwrap();
+    attached.lab_id = Some(lab.id);
+    store.upsert_workflow(&attached).unwrap();
+
+    store.delete_lab(lab.id).unwrap();
+    let after = store.load_all_workflows().unwrap();
+    assert_eq!(after.len(), 2, "deleting a lab must keep its workflows");
+    assert!(after.iter().all(|w| w.lab_id.is_none()));
+}
+
+#[test]
+fn full_field_round_trip_preserves_every_persisted_field() {
+    use agent_lab::model::{
+        AvatarShape, EffortLevel, PermissionMode, RunStatus, StationKind, StepRun, ToolCallRecord,
+        ToolCallStatus, WorkflowRun,
+    };
+    let store = Store::open_in_memory().unwrap();
+
+    let mut lab = Lab::new("Full", PathBuf::from("/tmp/full"), [12.5, -40.25]);
+    lab.extra_dirs = vec![PathBuf::from("/tmp/a"), PathBuf::from("/tmp/b c")];
+    lab.canvas_size = [640.0, 480.0];
+    lab.accent_color = [1, 2, 3];
+    lab.pinned_mcps = vec!["github".into(), "fs".into()];
+    lab.notes = "line1\nline2 'quoted' \"dq\"; DROP TABLE labs;--".into();
+    store.upsert_lab(&lab).unwrap();
+    assert_eq!(store.load_all_labs().unwrap(), vec![lab.clone()]);
+
+    let mut agent = AgentConfig::new(lab.id, "Full", "Role", Provider::Claude);
+    agent.model = Some("opus".into());
+    agent.permission_mode = PermissionMode::Sandbox;
+    agent.effort = Some(EffortLevel::XHigh);
+    agent.system_prompt = "be nice".into();
+    agent.extra_dirs = vec![PathBuf::from("/tmp/x")];
+    agent.avatar_color = [9, 8, 7];
+    agent.avatar_shape = AvatarShape::Diamond;
+    agent.session_id = Some("sess-1".into());
+    store.upsert_agent(&agent).unwrap();
+    assert_eq!(store.load_all_agents().unwrap(), vec![agent.clone()]);
+
+    let mut msg = ChatMessage::new(agent.id, MessageRole::WorkflowHandoff, "body");
+    msg.tool_calls = vec![
+        ToolCallRecord {
+            id: "t1".into(),
+            name: "Read".into(),
+            summary: "s".into(),
+            station: StationKind::Folder(PathBuf::from("/tmp/f")),
+            status: ToolCallStatus::Blocked,
+            started_at: chrono::Utc::now(),
+            finished_at: Some(chrono::Utc::now()),
+        },
+        ToolCallRecord {
+            id: "t2".into(),
+            name: "mcp".into(),
+            summary: String::new(),
+            station: StationKind::Mcp("github".into()),
+            status: ToolCallStatus::Running,
+            started_at: chrono::Utc::now(),
+            finished_at: None,
+        },
+    ];
+    store.upsert_message(&msg).unwrap();
+    assert_eq!(
+        store.load_messages(agent.id, 10).unwrap(),
+        vec![msg.clone()]
+    );
+
+    let mut wf = Workflow::new("Full WF");
+    wf.description = "d".into();
+    wf.lab_id = Some(lab.id);
+    wf.enabled = true;
+    wf.trigger = WorkflowTrigger::Interval { minutes: 15 };
+    let mut step = WorkflowStep::new(1, agent.id, "do {{input}}");
+    step.permission_override = Some(PermissionMode::Plan);
+    step.timeout_secs = 42;
+    step.continue_on_error = true;
+    wf.steps = vec![step.clone()];
+    wf.last_run_at = Some(chrono::Utc::now());
+    wf.next_run_at = Some(chrono::Utc::now());
+    store.upsert_workflow(&wf).unwrap();
+    assert_eq!(store.load_all_workflows().unwrap(), vec![wf.clone()]);
+
+    let run = WorkflowRun {
+        id: uuid::Uuid::new_v4(),
+        workflow_id: wf.id,
+        workflow_name: wf.name.clone(),
+        trigger_source: "Manual".into(),
+        initial_input: "in".into(),
+        status: RunStatus::Cancelled,
+        step_runs: vec![StepRun {
+            step_id: step.id,
+            agent_id: agent.id,
+            order: 1,
+            status: RunStatus::Failed,
+            rendered_prompt: "p".into(),
+            output: "o".into(),
+            error: Some("boom".into()),
+            tokens_used: 77,
+            started_at: Some(chrono::Utc::now()),
+            finished_at: Some(chrono::Utc::now()),
+        }],
+        started_at: chrono::Utc::now(),
+        finished_at: Some(chrono::Utc::now()),
+    };
+    store.upsert_workflow_run(&run).unwrap();
+    assert_eq!(store.load_recent_workflow_runs(10).unwrap(), vec![run]);
+}
+
+#[test]
+fn legacy_databases_upgrade_in_place_and_keep_their_rows() {
+    use rusqlite::Connection;
+
+    // Schema as shipped before migration v2 (workflows had no `lab_id`).
+    // Cover both a pre-migration file (user_version 0) and a v1 file.
+    for legacy_version in [0u32, 1] {
+        let dir = std::env::temp_dir().join(format!("agent-lab-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("agent_lab.db");
+        let wf = Workflow::new("Old Workflow");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE workflows (
+                    id TEXT PRIMARY KEY, name TEXT NOT NULL, description TEXT NOT NULL,
+                    enabled INTEGER NOT NULL, trigger_json TEXT NOT NULL,
+                    steps_json TEXT NOT NULL, last_run_at TEXT, next_run_at TEXT,
+                    created_at TEXT NOT NULL
+                 );",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO workflows VALUES (?1, ?2, '', 1, '\"Manual\"', '[]', NULL, NULL, ?3)",
+                rusqlite::params![wf.id.to_string(), wf.name, wf.created_at.to_rfc3339()],
+            )
+            .unwrap();
+            conn.execute_batch(&format!("PRAGMA user_version = {legacy_version};"))
+                .unwrap();
+        }
+
+        let store = Store::open(&path).unwrap();
+        assert_eq!(
+            store.schema_version().unwrap() as usize,
+            agent_lab::db::MIGRATIONS.len()
+        );
+        let loaded = store.load_all_workflows().unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].name, "Old Workflow");
+        assert!(loaded[0].enabled);
+        assert_eq!(loaded[0].lab_id, None);
+
+        let mut attached = loaded[0].clone();
+        let lab = Lab::new("L", PathBuf::from("/tmp/l"), [0.0, 0.0]);
+        attached.lab_id = Some(lab.id);
+        store.upsert_workflow(&attached).unwrap();
+        assert_eq!(store.load_all_workflows().unwrap()[0].lab_id, Some(lab.id));
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn recent_messages_window_is_the_newest_n_in_chronological_order() {
+    use chrono::{Duration, Utc};
+    let store = Store::open_in_memory().unwrap();
+    let agent = AgentConfig::new(uuid::Uuid::new_v4(), "A", "r", Provider::Agy);
+    let base = Utc::now();
+    for i in 0..5i64 {
+        let mut m = ChatMessage::new(agent.id, MessageRole::User, format!("m{i}"));
+        m.timestamp = base + Duration::milliseconds(i);
+        store.upsert_message(&m).unwrap();
+    }
+    let got: Vec<String> = store
+        .load_messages(agent.id, 3)
+        .unwrap()
+        .into_iter()
+        .map(|m| m.content)
+        .collect();
+    assert_eq!(got, ["m2", "m3", "m4"]);
+}
+
+#[test]
+fn messages_with_identical_timestamps_keep_insertion_order() {
+    let store = Store::open_in_memory().unwrap();
+    let agent = AgentConfig::new(uuid::Uuid::new_v4(), "A", "r", Provider::Agy);
+    let ts = chrono::Utc::now();
+    // Random ids so ordering cannot accidentally follow the primary key.
+    for i in 0..6 {
+        let mut m = ChatMessage::new(agent.id, MessageRole::User, format!("m{i}"));
+        m.timestamp = ts;
+        store.upsert_message(&m).unwrap();
+    }
+    let contents = |limit| -> Vec<String> {
+        store
+            .load_messages(agent.id, limit)
+            .unwrap()
+            .into_iter()
+            .map(|m| m.content)
+            .collect()
+    };
+    assert_eq!(contents(100), ["m0", "m1", "m2", "m3", "m4", "m5"]);
+    assert_eq!(contents(3), ["m3", "m4", "m5"]);
+}

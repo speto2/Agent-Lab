@@ -1,5 +1,5 @@
 use chrono::Utc;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -30,6 +30,43 @@ pub enum RuntimeCommand {
         trigger_source: String,
     },
     SetSchedulerEnabled(bool),
+    /// Marks an agent as having an interactive terminal session open (or closed).
+    /// While open, headless turns for that agent (chat and workflow steps) are
+    /// refused so two processes never write the same CLI session.
+    SetTerminalActive {
+        agent_id: Uuid,
+        active: bool,
+    },
+}
+
+/// Workflows with a run in flight. A second run of the same workflow would
+/// cancel the first run's turns (one turn per agent at a time), so overlapping
+/// triggers are skipped.
+type RunningWorkflows = Arc<Mutex<HashSet<Uuid>>>;
+
+/// Holds a workflow's "running" mark until dropped.
+struct RunningWorkflowGuard {
+    running: RunningWorkflows,
+    workflow_id: Uuid,
+}
+
+impl RunningWorkflowGuard {
+    /// `None` when the workflow already has a run in flight.
+    fn acquire(running: &RunningWorkflows, workflow_id: Uuid) -> Option<Self> {
+        let mut set = running.lock().ok()?;
+        set.insert(workflow_id).then(|| Self {
+            running: running.clone(),
+            workflow_id,
+        })
+    }
+}
+
+impl Drop for RunningWorkflowGuard {
+    fn drop(&mut self) {
+        if let Ok(mut set) = self.running.lock() {
+            set.remove(&self.workflow_id);
+        }
+    }
 }
 
 pub struct RuntimeHandle {
@@ -58,7 +95,10 @@ struct TurnRunner {
     store: Store,
     event_tx: mpsc::UnboundedSender<RuntimeEvent>,
     repaint_ctx: Arc<Mutex<Option<eframe::egui::Context>>>,
-    active_cancels: AsyncMutex<HashMap<Uuid, oneshot::Sender<()>>>,
+    /// Cancel handle of each agent's running turn, tagged with a per-turn token
+    /// so a finishing turn only removes its own entry.
+    active_cancels: AsyncMutex<HashMap<Uuid, (Uuid, oneshot::Sender<()>)>>,
+    terminal_agents: Mutex<HashSet<Uuid>>,
 }
 
 impl TurnRunner {
@@ -76,7 +116,7 @@ impl TurnRunner {
             let mut guard = self.active_cancels.lock().await;
             guard.remove(&agent_id)
         };
-        if let Some(tx) = tx {
+        if let Some((_, tx)) = tx {
             let _ = tx.send(());
         }
     }
@@ -85,13 +125,30 @@ impl TurnRunner {
         let agent_id = req.agent.id;
         let is_workflow = req.is_workflow;
 
+        let terminal_open = self
+            .terminal_agents
+            .lock()
+            .map(|g| g.contains(&agent_id))
+            .unwrap_or(false);
+        if terminal_open {
+            let err = "This agent has an interactive terminal session open. \
+                       Stop the terminal before sending headless turns."
+                .to_string();
+            self.emit(RuntimeEvent::TurnFailed {
+                agent_id,
+                error: err.clone(),
+            });
+            return Err(err);
+        }
+
         // Cancel any lingering run for the same agent before starting
         self.cancel_agent(agent_id).await;
 
         let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
+        let turn_token = Uuid::new_v4();
         {
             let mut guard = self.active_cancels.lock().await;
-            guard.insert(agent_id, cancel_tx);
+            guard.insert(agent_id, (turn_token, cancel_tx));
         }
 
         self.emit(RuntimeEvent::StatusChanged {
@@ -142,8 +199,12 @@ impl TurnRunner {
 
         let _ = forwarder.await;
         {
+            // A newer turn may have replaced our entry; dropping its sender
+            // here would cancel that turn.
             let mut guard = self.active_cancels.lock().await;
-            guard.remove(&agent_id);
+            if guard.get(&agent_id).is_some_and(|(t, _)| *t == turn_token) {
+                guard.remove(&agent_id);
+            }
         }
 
         match &result {
@@ -234,9 +295,11 @@ pub fn spawn_runtime(store: Store, initial_scheduler_enabled: bool) -> RuntimeHa
                     event_tx: event_tx.clone(),
                     repaint_ctx: repaint_for_thread.clone(),
                     active_cancels: AsyncMutex::new(HashMap::new()),
+                    terminal_agents: Mutex::new(HashSet::new()),
                 });
 
                 let scheduler_enabled = Arc::new(AtomicBool::new(initial_scheduler_enabled));
+                let running_workflows: RunningWorkflows = Arc::new(Mutex::new(HashSet::new()));
 
                 // Initial discovery fetch
                 spawn_discovery(event_tx.clone(), repaint_for_thread.clone());
@@ -258,6 +321,7 @@ pub fn spawn_runtime(store: Store, initial_scheduler_enabled: bool) -> RuntimeHa
                 let sched_runner = runner.clone();
                 let sched_tx = event_tx.clone();
                 let sched_flag = scheduler_enabled.clone();
+                let sched_running = running_workflows.clone();
                 tokio::spawn(async move {
                     let mut ticker = interval(Duration::from_secs(5));
                     loop {
@@ -266,10 +330,15 @@ pub fn spawn_runtime(store: Store, initial_scheduler_enabled: bool) -> RuntimeHa
                             continue;
                         }
                         for wf in claim_due_workflows(&sched_store, Utc::now()) {
+                            let Some(guard) = RunningWorkflowGuard::acquire(&sched_running, wf.id)
+                            else {
+                                continue;
+                            };
                             let s_clone = sched_store.clone();
                             let r_clone = sched_runner.clone();
                             let tx_clone = sched_tx.clone();
                             tokio::spawn(async move {
+                                let _guard = guard;
                                 execute_workflow(
                                     wf,
                                     String::new(),
@@ -306,10 +375,16 @@ pub fn spawn_runtime(store: Store, initial_scheduler_enabled: bool) -> RuntimeHa
                         } => {
                             let workflows = store.load_all_workflows().unwrap_or_default();
                             if let Some(wf) = workflows.into_iter().find(|w| w.id == workflow_id) {
+                                let Some(guard) =
+                                    RunningWorkflowGuard::acquire(&running_workflows, wf.id)
+                                else {
+                                    continue;
+                                };
                                 let s_clone = store.clone();
                                 let r_clone = runner.clone();
                                 let tx_clone = event_tx.clone();
                                 tokio::spawn(async move {
+                                    let _guard = guard;
                                     execute_workflow(
                                         wf,
                                         initial_input,
@@ -324,6 +399,15 @@ pub fn spawn_runtime(store: Store, initial_scheduler_enabled: bool) -> RuntimeHa
                         }
                         RuntimeCommand::SetSchedulerEnabled(val) => {
                             scheduler_enabled.store(val, Ordering::Relaxed);
+                        }
+                        RuntimeCommand::SetTerminalActive { agent_id, active } => {
+                            if let Ok(mut g) = runner.terminal_agents.lock() {
+                                if active {
+                                    g.insert(agent_id);
+                                } else {
+                                    g.remove(&agent_id);
+                                }
+                            }
                         }
                     }
                 }

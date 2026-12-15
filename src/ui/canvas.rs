@@ -170,11 +170,25 @@ pub fn show_world_canvas(
     }
 
     // 3. Draw Labs, Stations, and Avatars
-    let pointer_pos = ui.input(|i| i.pointer.hover_pos());
+    // Only treat the pointer as over the canvas when the canvas widget itself is
+    // hovered: a floating window, dialog or the minimap on top must not start lab
+    // drags, trigger header buttons or raise canvas tooltips through itself.
+    let pointer_pos = if response.hovered() {
+        ui.input(|i| i.pointer.hover_pos())
+    } else {
+        None
+    };
     let primary_pressed = ui.input(|i| i.pointer.primary_pressed());
     let primary_down = ui.input(|i| i.pointer.primary_down());
     let primary_released = ui.input(|i| i.pointer.primary_released());
     let drag_delta = ui.input(|i| i.pointer.delta());
+
+    // A fresh press always starts a new gesture. A release that never reached us
+    // (focus lost mid-drag) must not leave a stale lab drag armed.
+    if primary_pressed {
+        interaction.dragging_lab = None;
+        interaction.resizing_lab = None;
+    }
 
     let mut consumed_click = false;
     let mut hover_tooltip: Option<String> = None;

@@ -51,6 +51,10 @@ pub struct Workflow {
     pub id: Uuid,
     pub name: String,
     pub description: String,
+    /// Lab this workflow belongs to. `None` means unassigned (shown in the
+    /// global Workflows list instead of under a Lab in the sidebar).
+    #[serde(default)]
+    pub lab_id: Option<Uuid>,
     pub enabled: bool,
     pub trigger: WorkflowTrigger,
     pub steps: Vec<WorkflowStep>,
@@ -65,6 +69,7 @@ impl Workflow {
             id: Uuid::new_v4(),
             name: name.into(),
             description: String::new(),
+            lab_id: None,
             enabled: false,
             trigger: WorkflowTrigger::Manual,
             steps: Vec::new(),

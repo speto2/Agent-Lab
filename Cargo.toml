@@ -25,6 +25,7 @@ directories = "6"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 thiserror = "2"
+alacritty_terminal = "0.26"
 
 [profile.release]
 opt-level = 3

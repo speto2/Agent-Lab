@@ -15,29 +15,30 @@ Chained multi-agent automation definitions (`Workflow`, `WorkflowStep`, `Workflo
 
 ## Why this shape
 
-Abstracting step execution behind the `StepExecutor` trait (`src/runtime/scheduler.rs:82-87`) lets `execute_workflow()` run end-to-end against real `TurnRunner` in production and a `MockExecutor` in integration tests, while persisting `WorkflowRun` after every step so crashes or Night Shift runs remain inspectable on disk.
+Abstracting step execution behind the `StepExecutor` trait (`src/runtime/scheduler.rs:174-179`) lets `execute_workflow()` run end-to-end against real `TurnRunner` in production and a `MockExecutor` in integration tests, while persisting `WorkflowRun` after every step so crashes or Night Shift runs remain inspectable on disk.
 
 ## Shape
 
-- `WorkflowTrigger` (`src/model/workflow.rs:8-22`): `Manual | Interval { minutes } | Cron { expression }`. `parse_cron_schedule()` (`src/runtime/scheduler.rs:44-58`) normalizes standard 5-field cron by prepending `"0 "` for the `cron` crate's seconds field.
+- `WorkflowTrigger` (`src/model/workflow.rs:8-22`): `Manual | Interval { minutes } | Cron { expression }`. `parse_cron_schedule()` (`src/runtime/scheduler.rs:76-100`) normalizes standard 5-field cron by prepending `"0 "` for the `cron` crate's seconds field, and translates its day-of-week field from Unix numbering (0-6, 0 or 7 = Sunday; names and mixed lists/ranges allowed) to the `cron` crate's 1-7 via `unix_weekday_field` (`src/runtime/scheduler.rs:107`). 6/7-field expressions go to the crate as written (1 = Sunday).
 - `WorkflowStep` (`src/model/workflow.rs:25-47`): `id`, `order`, `agent_id`, `prompt_template`, `permission_override`, `timeout_secs` (default 300, clamped >=15s at runtime), `continue_on_error`.
-- `Workflow` (`src/model/workflow.rs:50-76`): `id`, `name`, `description`, `enabled`, `trigger`, `steps`, `last_run_at`, `next_run_at`, `created_at`.
-- `WorkflowRun` & `StepRun` (`src/model/workflow.rs:79-131`): `RunStatus` (`Queued | Running | Succeeded | Failed | Cancelled`), per-step rendered prompt, output, error, token count, timestamps.
-- Template engine (`src/runtime/scheduler.rs:20-41`): substitutes `{{input}}`, `{{workflow.input}}`, `{{prev.output}}` (falls back to initial input on step 1), and 1-indexed `{{step.N.output}}`.
-- `recommended_workflow_permission()` (`src/runtime/scheduler.rs:323-328`): upgrades `AcceptEdits` to `Auto` for unattended runs.
-- `claim_due_workflows()` (`src/runtime/scheduler.rs:298-320`): one Night Shift tick; returns due enabled workflows after advancing and persisting their `next_run_at`.
+- `Workflow` (`src/model/workflow.rs:50-82`): `id`, `name`, `description`, `lab_id: Option<Uuid>` (owning Lab; `None` = unassigned, `#[serde(default)]`), `enabled`, `trigger`, `steps`, `last_run_at`, `next_run_at`, `created_at`.
+- `WorkflowRun` & `StepRun` (`src/model/workflow.rs:83-136`): `RunStatus` (`Queued | Running | Succeeded | Failed | Cancelled`), per-step rendered prompt, output, error, token count, timestamps.
+- Template engine `render_prompt_template` (`src/runtime/scheduler.rs:23-68`): single pass (substituted text is never re-scanned; unknown or out-of-range tokens stay literal), substitutes `{{input}}`, `{{workflow.input}}`, `{{prev.output}}` (falls back to initial input on step 1), and 1-indexed `{{step.N.output}}`.
+- `recommended_workflow_permission()` (`src/runtime/scheduler.rs:415-420`): upgrades `AcceptEdits` to `Auto` for unattended runs.
+- `claim_due_workflows()` (`src/runtime/scheduler.rs:390-412`): one Night Shift tick; returns due enabled workflows after advancing and persisting their `next_run_at`.
+- Overlap: a trigger for a workflow already running is skipped by `RunningWorkflowGuard` in [runtime-manager.md](runtime-manager.md); a skipped scheduled tick is dropped (its `next_run_at` was already advanced).
 - Run end state: steps never reached after an aborting failure are `Cancelled`; `last_run_at`/`next_run_at` are written onto a fresh copy of the workflow from SQLite, never the run's starting snapshot.
 
 ## Connected to
 
 - **owns:** `WorkflowStep` list (embedded JSON in `workflows`), `StepRun` list (embedded JSON in `workflow_runs`)
 - **owned-by:** SQLite `workflows` & `workflow_runs` tables (`Store`)
-- **joins:** [agent.md](../agents/agent.md) (`WorkflowStep.agent_id`), [lab-link-and-conduit.md](../workspace/lab-link-and-conduit.md) (cross-Lab step pairs auto-create `WorkflowHandoff` conduits and fire `HandoffPacketFired`), [runtime-manager.md](runtime-manager.md) (5s cron poller & `StepExecutor`)
+- **joins:** [lab.md](../workspace/lab.md) (`Workflow.lab_id`, optional; detached to `None` when the Lab is deleted), [agent.md](../agents/agent.md) (`WorkflowStep.agent_id`), [lab-link-and-conduit.md](../workspace/lab-link-and-conduit.md) (cross-Lab step pairs auto-create `WorkflowHandoff` conduits and fire `HandoffPacketFired`), [runtime-manager.md](runtime-manager.md) (5s cron poller & `StepExecutor`)
 - **looks-like-but-is-not:** `Workflow` is the reusable blueprint; `WorkflowRun` is an immutable-once-terminal execution log row.
 
 ## If you change this
 
-- **Hits:** [sqlite-store.md](sqlite-store.md) (`workflows` & `workflow_runs` tables), [runtime-manager.md](runtime-manager.md) (5s scheduler loop), [panels-and-windows.md](../ui/panels-and-windows.md) (`WorkflowPanelState` editor & history), [lab-link-and-conduit.md](../workspace/lab-link-and-conduit.md) (`derive_effective_conduits`), [tests/workflow_engine.rs](../../../tests/workflow_engine.rs)
+- **Hits:** [sqlite-store.md](sqlite-store.md) (`workflows` & `workflow_runs` tables), [runtime-manager.md](runtime-manager.md) (5s scheduler loop), [panels-and-windows.md](../ui/panels-and-windows.md) (`WorkflowPanelState` editor & history; sidebar lists attached workflows inside their Lab card), [lab-link-and-conduit.md](../workspace/lab-link-and-conduit.md) (`derive_effective_conduits`), [tests/workflow_engine.rs](../../../tests/workflow_engine.rs)
 - **Does not hit:** [provider-adapters.md](provider-adapters.md) (adapters only see `TurnRequest` with `is_workflow: true`)
 
 ## Surfaces

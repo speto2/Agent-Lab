@@ -13,6 +13,45 @@ use crate::ui::theme;
 pub struct FolderPickerState {
     pub current_dir: PathBuf,
     pub target: FolderPickerTarget,
+    /// Cached subdirectory listing of `listed_dir`, so the directory is not
+    /// re-read and stat'ed on the UI thread every frame.
+    listing: Option<(PathBuf, Vec<PathBuf>)>,
+}
+
+impl FolderPickerState {
+    pub fn new(current_dir: PathBuf, target: FolderPickerTarget) -> Self {
+        Self {
+            current_dir,
+            target,
+            listing: None,
+        }
+    }
+
+    fn subdirs(&mut self) -> &[PathBuf] {
+        let stale = self
+            .listing
+            .as_ref()
+            .is_none_or(|(dir, _)| *dir != self.current_dir);
+        if stale {
+            let mut subdirs: Vec<PathBuf> = std::fs::read_dir(&self.current_dir)
+                .ok()
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.is_dir()
+                        && !p
+                            .file_name()
+                            .map(|n| n.to_string_lossy().starts_with('.'))
+                            .unwrap_or(false)
+                })
+                .collect();
+            subdirs.sort();
+            self.listing = Some((self.current_dir.clone(), subdirs));
+        }
+        self.listing.as_ref().map_or(&[], |(_, v)| v.as_slice())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,10 +146,8 @@ pub fn show_lab_dialog(
                                 } else {
                                     home_dir()
                                 };
-                                state.folder_picker = Some(FolderPickerState {
-                                    current_dir: dir,
-                                    target: FolderPickerTarget::LabRoot,
-                                });
+                                state.folder_picker =
+                                    Some(FolderPickerState::new(dir, FolderPickerTarget::LabRoot));
                             }
                         });
                         ui.end_row();
@@ -181,10 +218,10 @@ pub fn show_lab_dialog(
                         }
                     }
                     if ui.button("Browse").clicked() {
-                        state.folder_picker = Some(FolderPickerState {
-                            current_dir: home_dir(),
-                            target: FolderPickerTarget::LabExtraDir,
-                        });
+                        state.folder_picker = Some(FolderPickerState::new(
+                            home_dir(),
+                            FolderPickerTarget::LabExtraDir,
+                        ));
                     }
                 });
 
@@ -313,21 +350,7 @@ pub fn show_lab_dialog(
                 });
                 ui.separator();
 
-                let mut subdirs: Vec<PathBuf> = std::fs::read_dir(&picker.current_dir)
-                    .ok()
-                    .into_iter()
-                    .flatten()
-                    .flatten()
-                    .map(|e| e.path())
-                    .filter(|p| {
-                        p.is_dir()
-                            && !p
-                                .file_name()
-                                .map(|n| n.to_string_lossy().starts_with('.'))
-                                .unwrap_or(false)
-                    })
-                    .collect();
-                subdirs.sort();
+                let subdirs: Vec<PathBuf> = picker.subdirs().to_vec();
 
                 egui::ScrollArea::vertical()
                     .max_height(260.0)
@@ -457,7 +480,7 @@ pub fn show_add_agent_dialog(
                                 Provider::Agy,
                                 "Antigravity (agy)",
                             )
-                            .clicked()
+                            .changed()
                         {
                             state.agent.model = None;
                             state.agent.avatar_color = [96, 165, 250];
@@ -469,7 +492,7 @@ pub fn show_add_agent_dialog(
                                 Provider::Claude,
                                 "Claude Code",
                             )
-                            .clicked()
+                            .changed()
                         {
                             state.agent.model = None;
                             state.agent.avatar_color = [251, 146, 60];

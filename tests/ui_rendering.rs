@@ -96,6 +96,7 @@ fn agent_usage_tab_and_top_bar_render_finite_geometry_without_panicking() {
     for agent in [&agy_agent, &claude_agent] {
         for tab in [
             AgentTab::Chat,
+            AgentTab::Terminal,
             AgentTab::Status,
             AgentTab::Usage,
             AgentTab::Config,
@@ -139,6 +140,7 @@ fn agent_usage_tab_and_top_bar_render_finite_geometry_without_panicking() {
                         &[],
                         Some(&claude_stats),
                         &mut win_state,
+                        None,
                     );
                 });
 
@@ -291,4 +293,238 @@ fn theme_config_persists_in_sqlite_and_renders_canvas_sidebar_and_dialog() {
             }
         }
     }
+}
+
+/// Runs the canvas for four frames (draw, hover, press, drag) with the pointer
+/// pressing the given lab header spot, optionally with a floating window on top
+/// of it, and returns the lab's `canvas_pos` afterwards.
+fn drag_lab_header_with_optional_window_on_top(window_on_top: bool) -> [f32; 2] {
+    let ctx = egui::Context::default();
+    theme::apply_theme(&ctx, &ThemeConfig::default());
+    let mut labs = vec![Lab::new("Lab", PathBuf::from("/tmp"), [40.0, 40.0])];
+    let agents: Vec<AgentConfig> = Vec::new();
+    let statuses = HashMap::new();
+    let sim = WorldSim::default();
+    let mut camera = CanvasCamera::default();
+    let mut interaction = CanvasInteraction::default();
+
+    // Default camera pan is (40, 30) at zoom 1: the lab header starts at (80, 70).
+    let press = egui::pos2(200.0, 85.0);
+    let drag_to = egui::pos2(300.0, 160.0);
+    let frames: [Vec<egui::Event>; 4] = [
+        vec![],
+        vec![egui::Event::PointerMoved(press)],
+        vec![egui::Event::PointerButton {
+            pos: press,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        }],
+        vec![egui::Event::PointerMoved(drag_to)],
+    ];
+    for (i, events) in frames.into_iter().enumerate() {
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1400.0, 860.0),
+            )),
+            time: Some(i as f64 * 0.05),
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run(raw_input, |ctx| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| {
+                    let _ = show_world_canvas(
+                        ui,
+                        &mut camera,
+                        &mut interaction,
+                        &mut labs,
+                        &agents,
+                        &statuses,
+                        &[],
+                        &[],
+                        &[],
+                        &sim,
+                        &[],
+                    );
+                });
+            if window_on_top {
+                egui::Window::new("blocker")
+                    .fixed_pos(egui::pos2(150.0, 60.0))
+                    .fixed_size(egui::vec2(260.0, 120.0))
+                    .show(ctx, |ui| {
+                        ui.label("floating agent window");
+                    });
+            }
+        });
+    }
+    labs[0].canvas_pos
+}
+
+#[test]
+fn pressing_a_window_over_a_lab_header_does_not_drag_the_lab() {
+    // Sanity: without a window the header press drags the lab.
+    let moved = drag_lab_header_with_optional_window_on_top(false);
+    assert!(
+        moved[0] > 40.0 && moved[1] > 40.0,
+        "control: lab should follow the drag, got {moved:?}"
+    );
+    // With a floating window covering the header, the press belongs to the window.
+    let blocked = drag_lab_header_with_optional_window_on_top(true);
+    assert_eq!(
+        blocked,
+        [40.0, 40.0],
+        "a press on a window above the canvas must not start a lab drag"
+    );
+}
+
+#[test]
+fn alt_text_is_sent_with_an_escape_prefix_to_the_terminal() {
+    use agent_lab::ui::terminal_view::text_bytes;
+    assert_eq!(text_bytes("b", false), b"b".to_vec());
+    assert_eq!(text_bytes("b", true), b"\x1bb".to_vec());
+    assert!(text_bytes("", true).is_empty());
+}
+
+#[test]
+fn invalid_enabled_schedule_is_rejected_instead_of_saved_without_next_run() {
+    use agent_lab::model::{Workflow, WorkflowTrigger};
+    use agent_lab::ui::workflow_panel::prepare_for_save;
+
+    let mut wf = Workflow::new("Nightly");
+    wf.trigger = WorkflowTrigger::Cron {
+        expression: "not a cron".to_string(),
+    };
+    wf.enabled = true;
+    assert!(prepare_for_save(&wf).is_err());
+
+    wf.trigger = WorkflowTrigger::Interval { minutes: 30 };
+    let saved = prepare_for_save(&wf).expect("valid interval");
+    assert!(saved.next_run_at.is_some());
+
+    // Disabled drafts never keep a stale next run.
+    wf.enabled = false;
+    wf.next_run_at = Some(Utc::now());
+    assert!(prepare_for_save(&wf).unwrap().next_run_at.is_none());
+}
+
+#[test]
+fn saving_config_keeps_live_session_unless_provider_or_claude_folder_changes() {
+    use agent_lab::app::merge_saved_agent;
+
+    let lab_a = Lab::new("A", PathBuf::from("/tmp/a"), [0.0, 0.0]);
+    let lab_b = Lab::new("B", PathBuf::from("/tmp/b"), [0.0, 0.0]);
+    let labs = vec![lab_a.clone(), lab_b.clone()];
+
+    let mut live = AgentConfig::new(lab_a.id, "Atlas", "Eng", Provider::Claude);
+    live.session_id = Some("live-session".to_string());
+
+    // Config tab opened before the session was bound: stale draft has none.
+    let mut draft = live.clone();
+    draft.session_id = None;
+    draft.name = "Renamed".to_string();
+    let merged = merge_saved_agent(&live, draft, None, &labs);
+    assert_eq!(merged.name, "Renamed");
+    assert_eq!(merged.session_id.as_deref(), Some("live-session"));
+
+    // Claude agent moved to a lab with a different folder: session is unusable.
+    let mut moved = live.clone();
+    moved.lab_id = lab_b.id;
+    assert_eq!(
+        merge_saved_agent(&live, moved, None, &labs).session_id,
+        None
+    );
+
+    // Provider switch: the session belongs to the other CLI.
+    let mut switched = live.clone();
+    switched.provider = Provider::Agy;
+    assert_eq!(
+        merge_saved_agent(&live, switched, None, &labs).session_id,
+        None
+    );
+}
+
+#[test]
+fn runtime_events_are_attributed_to_their_agent() {
+    use agent_lab::app::runtime_event_agent;
+    use agent_lab::runtime::RuntimeEvent;
+
+    let id = uuid::Uuid::new_v4();
+    let ev = RuntimeEvent::TurnFailed {
+        agent_id: id,
+        error: "cancelled".to_string(),
+    };
+    assert_eq!(runtime_event_agent(&ev), Some(id));
+    let global = RuntimeEvent::ClaudeRateLimitUpdated(ClaudeRateLimitWindow {
+        window: "five_hour".to_string(),
+        utilization: 0.1,
+        resets_at: None,
+        status: "allowed".to_string(),
+    });
+    assert_eq!(runtime_event_agent(&global), None);
+}
+
+#[test]
+fn saving_config_keeps_live_permission_mode_unless_user_edited_it() {
+    use agent_lab::app::merge_saved_agent;
+    use agent_lab::model::PermissionMode;
+
+    let lab = Lab::new("A", PathBuf::from("/tmp/a"), [0.0, 0.0]);
+    let labs = vec![lab.clone()];
+
+    // Draft opened while Plan; the approval banner then switched the agent to Auto.
+    let mut baseline = AgentConfig::new(lab.id, "Atlas", "Eng", Provider::Claude);
+    baseline.permission_mode = PermissionMode::Plan;
+    let mut live = baseline.clone();
+    live.permission_mode = PermissionMode::Auto;
+
+    // User only renamed: the live Auto mode must survive.
+    let mut draft = baseline.clone();
+    draft.name = "Renamed".to_string();
+    let merged = merge_saved_agent(&live, draft, Some(&baseline), &labs);
+    assert_eq!(merged.name, "Renamed");
+    assert_eq!(merged.permission_mode, PermissionMode::Auto);
+
+    // User explicitly picked a mode in the draft: that wins.
+    let mut draft = baseline.clone();
+    draft.permission_mode = PermissionMode::AcceptEdits;
+    let merged = merge_saved_agent(&live, draft, Some(&baseline), &labs);
+    assert_eq!(merged.permission_mode, PermissionMode::AcceptEdits);
+
+    // No baseline: keep the live mode.
+    let draft = baseline.clone();
+    assert_eq!(
+        merge_saved_agent(&live, draft, None, &labs).permission_mode,
+        PermissionMode::Auto
+    );
+}
+
+#[test]
+fn repeated_tool_started_for_same_call_id_updates_one_record() {
+    use agent_lab::app::upsert_tool_call;
+    use agent_lab::model::{StationKind, ToolCallRecord, ToolCallStatus};
+
+    let rec = |summary: &str| ToolCallRecord {
+        id: "toolu_1".to_string(),
+        name: "Bash".to_string(),
+        summary: summary.to_string(),
+        station: StationKind::ToolTerminal,
+        status: ToolCallStatus::Running,
+        started_at: Utc::now(),
+        finished_at: None,
+    };
+    let mut calls = Vec::new();
+    assert!(upsert_tool_call(&mut calls, rec("Bash")).is_none());
+    let old = upsert_tool_call(&mut calls, rec("Bash: cargo test")).expect("update");
+    assert_eq!(old.summary, "Bash");
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].summary, "Bash: cargo test");
+
+    // A different call id is a new record.
+    let mut other = rec("Read");
+    other.id = "toolu_2".to_string();
+    assert!(upsert_tool_call(&mut calls, other).is_none());
+    assert_eq!(calls.len(), 2);
 }
