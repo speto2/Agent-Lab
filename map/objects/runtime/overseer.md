@@ -22,9 +22,9 @@ The CLIs (`claude -p`, `agy`) have no IPC back into the app. Their final text is
 - **Knowledge pack** (`src/overseer/knowledge.rs`):
   - `ENV_OVERSEER_PACK`, `LAB_OVERSEER_PACK` and `ACTIONS_SCHEMA` are embedded with `include_str!` from `src/overseer/knowledge/*.md` (`:16-20`).
   - `write_command_lab_files` (`:37`) regenerates `CLAUDE.md` and `.claude/skills/agent-lab/SKILL.md` in the Command Lab folder on every start. It creates `memory.md` and `lab_memory/` only when missing.
-  - `effective_system_prompt` (`:91`) builds the per-turn system prompt:
-    - Lab Overseers and an `agy` EO get pack + persona.
-    - Workers and a `claude` EO get the persona only; the `claude` EO reads the pack from its cwd files.
+  - `effective_system_prompt(agent, custom_presets)` (`:115`) builds the per-turn system prompt (pack + Role/Personality + custom instructions); `active_behavior_reminder(agent, custom_presets)` returns the compact Role/Personality block for resumed `agy` turns:
+    - Lab Overseers and an `agy` EO get pack + Role/Personality + custom instructions.
+    - Workers and a `claude` EO get Role/Personality + custom instructions; the `claude` EO reads the pack from its cwd files.
   - `compose_overseer_prompt` (`:109`) prefixes `[Agent Lab feedback]` (if any) and `[Agent Lab snapshot]` to `[Request]`.
 - **Snapshots** (`src/overseer/snapshot.rs`):
   - `build_env_snapshot` (`:148`) covers every Lab, agent (kind, provider, permission, status, last message), link and workflow, plus the scheduler, theme, auto-watch default and the EO memory.

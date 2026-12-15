@@ -15,6 +15,7 @@ pub enum TopBarAction {
     RefreshDiscovery,
     ToggleSidebar,
     ToggleThemeSettings,
+    TogglePersonaManager,
     SetSchedulerEnabled(bool),
     /// Open the Environment Overseer's Actions tab (pending approvals).
     OpenApprovals,
@@ -25,6 +26,7 @@ pub fn show_top_bar(
     ctx: &egui::Context,
     sidebar_open: bool,
     workflows_open: bool,
+    persona_open: bool,
     scheduler_enabled: bool,
     statuses: &HashMap<Uuid, AgentStatus>,
     agy_quota: Option<&AgyQuotaSnapshot>,
@@ -97,6 +99,13 @@ pub fn show_top_bar(
                 };
                 if ui.selectable_label(workflows_open, wf_label).clicked() {
                     actions.push(TopBarAction::ToggleWorkflows);
+                }
+                if ui
+                    .selectable_label(persona_open, "Roles & Traits")
+                    .on_hover_text("Create and manage agent Roles & Personalities")
+                    .clicked()
+                {
+                    actions.push(TopBarAction::TogglePersonaManager);
                 }
                 if ui.button("Fit View").clicked() {
                     actions.push(TopBarAction::FitView);

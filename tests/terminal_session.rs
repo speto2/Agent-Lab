@@ -184,6 +184,7 @@ fn terminal_tab_draws_live_session() {
                 &mut win_state,
                 Some(&mut session),
                 &[],
+                &[],
             );
         });
         for prim in ctx.tessellate(out.shapes, out.pixels_per_point) {

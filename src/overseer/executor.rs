@@ -13,8 +13,8 @@ use uuid::Uuid;
 
 use crate::db::Store;
 use crate::model::{
-    AgentConfig, AgentKind, AgentStatus, EffortLevel, Lab, LabLink, LinkKind, PermissionMode,
-    Provider, Workflow, WorkflowStep, WorkflowTrigger,
+    find_preset, AgentConfig, AgentKind, AgentStatus, BehaviorPreset, EffortLevel, Lab, LabLink,
+    LinkKind, PermissionMode, PresetKind, Provider, Workflow, WorkflowStep, WorkflowTrigger,
 };
 use crate::overseer::actions::{parse_actions, OverseerAction, TriggerSpec};
 use crate::overseer::guard::{DispatchGuard, MAX_CHAIN_DEPTH};
@@ -39,6 +39,8 @@ pub struct OverseerWorld<'a> {
     pub scheduler_enabled: &'a mut bool,
     pub auto_watch_default: &'a mut bool,
     pub theme: &'a mut ThemeConfig,
+    /// User-created Role & Personality presets (built-ins are always available).
+    pub custom_presets: &'a [BehaviorPreset],
     /// Command Lab folder (memory files).
     pub command_root: &'a Path,
 }
@@ -393,6 +395,7 @@ fn run(
             lab,
             name,
             role,
+            personality,
             provider,
             model,
             permission_mode,
@@ -407,9 +410,15 @@ fn run(
             let mut agent = AgentConfig::new(
                 world.labs[li].id,
                 non_empty(name, "name")?,
-                role.clone().unwrap_or_default(),
+                String::new(),
                 provider,
             );
+            if let Some(r) = role {
+                apply_role_str(&mut agent, r, world.custom_presets);
+            }
+            if let Some(p) = personality {
+                apply_personality_str(&mut agent, p, world.custom_presets)?;
+            }
             agent.model = model.clone().filter(|m| !m.trim().is_empty());
             if let Some(p) = permission_mode {
                 agent.permission_mode = parse_permission(p)?;
@@ -437,6 +446,7 @@ fn run(
             agent,
             name,
             role,
+            personality,
             provider,
             model,
             permission_mode,
@@ -461,7 +471,10 @@ fn run(
                 updated.name = non_empty(n, "name")?.to_string();
             }
             if let Some(r) = role {
-                updated.role = r.clone();
+                apply_role_str(&mut updated, r, world.custom_presets);
+            }
+            if let Some(p) = personality {
+                apply_personality_str(&mut updated, p, world.custom_presets)?;
             }
             if let Some(p) = provider {
                 updated.provider = parse_provider(p)?;
@@ -802,5 +815,36 @@ fn run(
                 ],
             ))
         }
+    }
+}
+
+fn apply_role_str(agent: &mut AgentConfig, raw: &str, custom_presets: &[BehaviorPreset]) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        agent.apply_role_preset(None);
+    } else if let Some(preset) = find_preset(PresetKind::Role, trimmed, custom_presets) {
+        agent.apply_role_preset(Some(&preset));
+    } else {
+        // Keep free-text role label for backwards compatibility.
+        agent.role_id = None;
+        agent.role = trimmed.to_string();
+    }
+}
+
+fn apply_personality_str(
+    agent: &mut AgentConfig,
+    raw: &str,
+    custom_presets: &[BehaviorPreset],
+) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        agent.apply_personality_preset(None);
+        return Ok(());
+    }
+    if let Some(preset) = find_preset(PresetKind::Personality, trimmed, custom_presets) {
+        agent.apply_personality_preset(Some(&preset));
+        Ok(())
+    } else {
+        Err(format!("unknown personality \"{trimmed}\""))
     }
 }

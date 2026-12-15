@@ -35,6 +35,7 @@ impl World {
             scheduler_enabled: true,
             theme_name: "Phosphor CRT",
             auto_watch_default: true,
+            custom_presets: &[],
             memory: "- user likes short answers",
         }
     }
@@ -176,21 +177,30 @@ fn system_prompt_carries_the_pack_by_kind_and_provider() {
     let lab = Uuid::new_v4();
     let mut worker = AgentConfig::new(lab, "W", "r", Provider::Claude);
     worker.system_prompt = "Be terse.".into();
-    assert_eq!(effective_system_prompt(&worker), "Be terse.");
+    assert_eq!(effective_system_prompt(&worker, &[]), "Be terse.");
 
     let mut lo = AgentConfig::new_lab_overseer(lab, Provider::Agy);
     lo.system_prompt = "Be terse.".into();
-    let p = effective_system_prompt(&lo);
+    let p = effective_system_prompt(&lo, &[]);
     assert!(p.starts_with(LAB_OVERSEER_PACK.trim()));
     assert!(p.contains("agentlab-actions"));
+    assert!(p.contains("## Role: Coordinator"));
+    assert!(p.contains("## Personality: Analytical"));
     assert!(p.ends_with("Be terse."));
 
-    // A claude EO reads the pack from CLAUDE.md / SKILL.md in its folder.
-    let eo_claude = AgentConfig::new_env_overseer(lab, Provider::Claude);
-    assert_eq!(effective_system_prompt(&eo_claude), "");
+    // A claude EO reads the pack from CLAUDE.md / SKILL.md in its folder,
+    // while still receiving its Role & Personality via --append-system-prompt.
+    let mut eo_claude = AgentConfig::new_env_overseer(lab, Provider::Claude);
+    let eo_prompt = effective_system_prompt(&eo_claude, &[]);
+    assert!(!eo_prompt.contains(ENV_OVERSEER_PACK.trim()));
+    assert!(eo_prompt.contains("## Role: Coordinator"));
+    assert!(eo_prompt.contains("## Personality: Analytical"));
+    eo_claude.role_id = None;
+    eo_claude.personality_id = None;
+    assert_eq!(effective_system_prompt(&eo_claude, &[]), "");
     // agy has no project memory file: the pack rides on the system prompt.
     let eo_agy = AgentConfig::new_env_overseer(lab, Provider::Agy);
-    assert!(effective_system_prompt(&eo_agy).starts_with(ENV_OVERSEER_PACK.trim()));
+    assert!(effective_system_prompt(&eo_agy, &[]).starts_with(ENV_OVERSEER_PACK.trim()));
 }
 
 #[test]
@@ -280,6 +290,7 @@ impl Fx {
                 scheduler_enabled: &mut self.scheduler,
                 auto_watch_default: &mut self.auto_watch,
                 theme: &mut self.theme,
+                custom_presets: &[],
                 command_root: &self.root,
             },
             &mut self.guard,
@@ -845,4 +856,47 @@ mod auto_watch {
             Some(WatchKind::Failed("claude exited with code 1".into()))
         );
     }
+}
+
+#[test]
+fn overseer_actions_and_snapshots_support_role_and_personality_presets() {
+    let mut env = Fx::new();
+    let eo = env.eo();
+    let (o1, _) = env.run(
+        eo,
+        r#"{"action": "CreateAgent", "lab": "Backend", "name": "Scout", "role": "Researcher", "personality": "Skeptical", "provider": "claude"}"#,
+    );
+    assert!(matches!(o1, ActionOutcome::Applied(_)), "{o1:?}");
+    let (o2, _) = env.run(
+        eo,
+        r#"{"action": "EditAgent", "agent": "Scout", "personality": "Strict"}"#,
+    );
+    assert!(matches!(o2, ActionOutcome::Applied(_)), "{o2:?}");
+    let (o3, _) = env.run(
+        eo,
+        r#"{"action": "EditAgent", "agent": "Scout", "personality": "DoesNotExist"}"#,
+    );
+    assert!(rejected(&o3), "{o3:?}");
+
+    let scout = env.agents.iter().find(|a| a.name == "Scout").unwrap();
+    assert_eq!(scout.role_id.as_deref(), Some("role:researcher"));
+    assert_eq!(scout.role, "Researcher");
+    assert_eq!(scout.personality_id.as_deref(), Some("personality:strict"));
+
+    // Snapshot includes personality="Strict"
+    let snap = build_env_snapshot(&SnapshotInput {
+        labs: &env.labs,
+        agents: &env.agents,
+        statuses: &env.statuses,
+        links: &env.links,
+        workflows: &env.workflows,
+        messages: &HashMap::new(),
+        scheduler_enabled: false,
+        theme_name: "Observatory Void",
+        auto_watch_default: true,
+        custom_presets: &[],
+        memory: "",
+    });
+    assert!(snap.contains("role=\"Researcher\""), "{snap}");
+    assert!(snap.contains("personality=\"Strict\""), "{snap}");
 }

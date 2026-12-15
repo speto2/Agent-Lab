@@ -6,8 +6,9 @@ use std::collections::HashMap;
 use uuid::Uuid;
 
 use crate::model::{
-    ActivityChip, ActivityChipKind, AgentConfig, AgentStatus, AgentUsageStats, AvatarShape,
-    DiscoveredMcp, Lab, LabGitStatus, LabLink, LinkKind, StationKind, Workflow,
+    find_preset_by_id, ActivityChip, ActivityChipKind, AgentConfig, AgentStatus, AgentUsageStats,
+    AvatarShape, BehaviorPreset, DiscoveredMcp, Lab, LabGitStatus, LabLink, LinkKind, StationKind,
+    Workflow,
 };
 use crate::sim::world::{
     collect_linked_dirs_for_lab, compute_lab_auto_fit_size, effective_lab_size,
@@ -96,6 +97,8 @@ pub struct CanvasTelemetry<'a> {
     pub pending_approvals: usize,
     /// Global Lab Overseer auto-watch default (a Lab may override it).
     pub auto_watch_default: bool,
+    /// User-created Role & Personality presets for tooltip labels.
+    pub custom_presets: &'a [BehaviorPreset],
 }
 
 #[derive(Debug, Clone)]
@@ -749,6 +752,7 @@ pub fn show_world_canvas(
                 statuses,
                 sim,
                 telemetry.usage_stats,
+                telemetry.custom_presets,
                 lab_pointer,
                 response.clicked() && !consumed_click,
                 camera.zoom,
@@ -1053,11 +1057,12 @@ pub fn show_world_canvas(
                 );
 
                 if is_hovered {
+                    let trait_label = format_agent_trait_summary(agent, telemetry.custom_presets);
                     hover_tooltip = Some(format!(
                         "{} ({}) — {}\nStatus: {}\nClick to open Inspector & Chat",
                         agent.name,
                         agent.provider.short_badge(),
-                        agent.role,
+                        trait_label,
                         status.short_text()
                     ));
                     if response.clicked() && !consumed_click {
@@ -2623,6 +2628,7 @@ fn draw_collapsed_lab_body(
     statuses: &HashMap<Uuid, AgentStatus>,
     sim: &WorldSim,
     usage_stats: Option<&HashMap<Uuid, AgentUsageStats>>,
+    custom_presets: &[BehaviorPreset],
     pointer_pos: Option<Pos2>,
     clicked: bool,
     zoom: f32,
@@ -2771,11 +2777,12 @@ fn draw_collapsed_lab_body(
 
         if hovered {
             any_hovered = true;
+            let trait_label = format_agent_trait_summary(agent, custom_presets);
             *hover_tooltip = Some(format!(
                 "{} ({}) — {}\nStatus: {}\nClick to open Inspector & Chat",
                 agent.name,
                 agent.provider.short_badge(),
-                agent.role,
+                trait_label,
                 status.short_text()
             ));
             if clicked {
@@ -2786,4 +2793,28 @@ fn draw_collapsed_lab_body(
     }
 
     (clicked_agent, any_hovered)
+}
+
+fn format_agent_trait_summary(agent: &AgentConfig, custom_presets: &[BehaviorPreset]) -> String {
+    let role = agent
+        .role_id
+        .as_deref()
+        .and_then(|id| find_preset_by_id(id, custom_presets))
+        .map(|p| p.name)
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            let trimmed = agent.role.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        });
+    let personality = agent
+        .personality_id
+        .as_deref()
+        .and_then(|id| find_preset_by_id(id, custom_presets))
+        .map(|p| p.name);
+    match (role, personality) {
+        (Some(r), Some(p)) => format!("{r} · {p}"),
+        (Some(r), None) => r,
+        (None, Some(p)) => p,
+        (None, None) => "Agent".to_string(),
+    }
 }

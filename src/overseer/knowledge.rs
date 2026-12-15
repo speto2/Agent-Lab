@@ -10,7 +10,10 @@ use std::io;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
-use crate::model::{AgentConfig, AgentKind, Provider};
+use crate::model::{
+    find_preset_by_id, format_role_and_personality, AgentConfig, AgentKind, BehaviorPreset,
+    Provider,
+};
 
 /// Environment Overseer concepts, scope and safety rules.
 pub const ENV_OVERSEER_PACK: &str = include_str!("knowledge/env_overseer.md");
@@ -86,10 +89,38 @@ pub fn append_memory(path: &Path, note: &str) -> io::Result<()> {
     writeln!(f, "- {} {}", chrono::Local::now().format("%Y-%m-%d"), line)
 }
 
+/// Returns the compact Role + Personality behavioral instructions for `agent`,
+/// if either a Role or Personality preset is assigned. Used both inside
+/// [`effective_system_prompt`] and as a per-turn reminder on resumed `agy`
+/// conversations so behavior stays consistent across turns, compactions, and
+/// mid-session edits.
+pub fn active_behavior_reminder(
+    agent: &AgentConfig,
+    custom_presets: &[BehaviorPreset],
+) -> Option<String> {
+    let role = agent
+        .role_id
+        .as_deref()
+        .and_then(|id| find_preset_by_id(id, custom_presets));
+    let personality = agent
+        .personality_id
+        .as_deref()
+        .and_then(|id| find_preset_by_id(id, custom_presets));
+    format_role_and_personality(role.as_ref(), personality.as_ref())
+}
+
 /// The system prompt a turn of `agent` runs with: the knowledge pack (when
-/// the agent needs it there) followed by the user's own persona. Never stored.
-pub fn effective_system_prompt(agent: &AgentConfig) -> String {
-    let persona = agent.system_prompt.trim();
+/// the agent needs it there) followed by the agent's Role + Personality presets
+/// and the user's own custom instructions. Never stored.
+pub fn effective_system_prompt(agent: &AgentConfig, custom_presets: &[BehaviorPreset]) -> String {
+    let behavior = active_behavior_reminder(agent, custom_presets);
+    let custom = agent.system_prompt.trim();
+    let persona = match (behavior, custom.is_empty()) {
+        (Some(b), true) => b,
+        (Some(b), false) => format!("{b}\n\n## Additional Instructions\n\n{custom}"),
+        (None, true) => String::new(),
+        (None, false) => custom.to_string(),
+    };
     let pack = match (agent.kind, agent.provider) {
         (AgentKind::Worker, _) => None,
         // `claude` loads CLAUDE.md and the skill from the Command Lab folder.
@@ -98,7 +129,7 @@ pub fn effective_system_prompt(agent: &AgentConfig) -> String {
         (AgentKind::LabOverseer, _) => Some(lab_pack()),
     };
     match pack {
-        None => persona.to_string(),
+        None => persona,
         Some(p) if persona.is_empty() => p,
         Some(p) => format!("{p}\n\n## Your persona (set by the user)\n\n{persona}"),
     }

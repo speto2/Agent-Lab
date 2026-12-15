@@ -28,6 +28,7 @@ fn request(provider: Provider, root: PathBuf) -> TurnRequest {
         permission_override: None,
         timeout_secs: None,
         is_workflow: false,
+        behavior_reminder: None,
     }
 }
 
@@ -687,4 +688,40 @@ fn overlapping_triggers_of_one_workflow_do_not_run_twice() {
     trigger(&handle);
     wait_finished(&mut handle, &mut seen);
     assert_eq!(seen.len(), 2);
+}
+
+#[test]
+fn role_and_personality_persist_across_resumed_agy_and_claude_turns() {
+    use agent_lab::overseer::knowledge::{active_behavior_reminder, effective_system_prompt};
+
+    // Resumed Claude turn keeps Role & Personality in --append-system-prompt.
+    let mut claude = request(Provider::Claude, PathBuf::from("/tmp"));
+    claude.agent.session_id = Some("sess-42".into());
+    claude.agent.role_id = Some("role:reviewer".into());
+    claude.agent.personality_id = Some("personality:strict".into());
+    claude.agent.system_prompt = effective_system_prompt(&claude.agent, &[]);
+    claude.behavior_reminder = active_behavior_reminder(&claude.agent, &[]);
+    let args = strings(&build_claude_args(&claude));
+    assert!(has_pair(&args, "--resume", "sess-42"));
+    let sys_idx = args
+        .iter()
+        .position(|a| a == "--append-system-prompt")
+        .expect("claude must pass --append-system-prompt on resumed turns");
+    assert!(args[sys_idx + 1].contains("## Role: Reviewer"));
+    assert!(args[sys_idx + 1].contains("## Personality: Strict"));
+
+    // Resumed agy turn injects [Active Role & Personality] reminder.
+    let mut agy = request(Provider::Agy, PathBuf::from("/tmp"));
+    agy.agent.session_id = Some("conv-99".into());
+    agy.agent.role_id = Some("role:researcher".into());
+    agy.agent.personality_id = Some("personality:creative".into());
+    agy.agent.system_prompt = effective_system_prompt(&agy.agent, &[]);
+    agy.behavior_reminder = active_behavior_reminder(&agy.agent, &[]);
+    let args = strings(&build_agy_args(&agy));
+    assert!(has_pair(&args, "--conversation", "conv-99"));
+    let prompt_arg = args.last().unwrap();
+    assert!(prompt_arg.contains("[Active Role & Personality]"));
+    assert!(prompt_arg.contains("## Role: Researcher"));
+    assert!(prompt_arg.contains("## Personality: Creative"));
+    assert!(prompt_arg.ends_with("do the thing"));
 }

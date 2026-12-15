@@ -3,7 +3,9 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use uuid::Uuid;
 
-use crate::model::StationKind;
+use crate::model::{
+    BehaviorPreset, StationKind, DEFAULT_OVERSEER_PERSONALITY_ID, DEFAULT_OVERSEER_ROLE_ID,
+};
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub enum Provider {
@@ -227,6 +229,10 @@ pub struct AgentConfig {
     pub lab_id: Uuid,
     pub name: String,
     pub role: String,
+    #[serde(default)]
+    pub role_id: Option<String>,
+    #[serde(default)]
+    pub personality_id: Option<String>,
     pub provider: Provider,
     pub model: Option<String>,
     pub permission_mode: PermissionMode,
@@ -257,6 +263,8 @@ impl AgentConfig {
             lab_id,
             name: name.into(),
             role: role.into(),
+            role_id: None,
+            personality_id: None,
             provider,
             model: None,
             permission_mode: PermissionMode::AcceptEdits,
@@ -273,18 +281,41 @@ impl AgentConfig {
 
     /// The default Lab Overseer for a Lab. Overseer turns default to `Plan`.
     pub fn new_lab_overseer(lab_id: Uuid, provider: Provider) -> Self {
-        let mut a = Self::new(lab_id, "Overseer", "Lab Overseer", provider);
+        let mut a = Self::new(lab_id, "Overseer", "Coordinator", provider);
         a.kind = AgentKind::LabOverseer;
         a.permission_mode = PermissionMode::Plan;
+        a.role_id = Some(DEFAULT_OVERSEER_ROLE_ID.to_string());
+        a.personality_id = Some(DEFAULT_OVERSEER_PERSONALITY_ID.to_string());
         a
     }
 
     /// The Environment Overseer that lives in the Command Lab.
     pub fn new_env_overseer(lab_id: Uuid, provider: Provider) -> Self {
-        let mut a = Self::new(lab_id, "Environment Overseer", "Environment Overseer", provider);
+        let mut a = Self::new(lab_id, "Environment Overseer", "Coordinator", provider);
         a.kind = AgentKind::EnvOverseer;
         a.permission_mode = PermissionMode::Plan;
+        a.role_id = Some(DEFAULT_OVERSEER_ROLE_ID.to_string());
+        a.personality_id = Some(DEFAULT_OVERSEER_PERSONALITY_ID.to_string());
         a
+    }
+
+    /// Assigns (or clears) a Role preset and keeps the display `role` field in sync.
+    pub fn apply_role_preset(&mut self, preset: Option<&BehaviorPreset>) {
+        match preset {
+            Some(p) => {
+                self.role_id = Some(p.id.clone());
+                self.role = p.name.clone();
+            }
+            None => {
+                self.role_id = None;
+                self.role.clear();
+            }
+        }
+    }
+
+    /// Assigns (or clears) a Personality preset.
+    pub fn apply_personality_preset(&mut self, preset: Option<&BehaviorPreset>) {
+        self.personality_id = preset.map(|p| p.id.clone());
     }
 
     pub fn is_overseer(&self) -> bool {

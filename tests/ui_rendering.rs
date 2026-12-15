@@ -125,6 +125,7 @@ fn agent_usage_tab_and_top_bar_render_finite_geometry_without_panicking() {
                         ctx,
                         true,
                         false,
+                        false,
                         true,
                         &statuses,
                         Some(&agy_quota),
@@ -145,6 +146,7 @@ fn agent_usage_tab_and_top_bar_render_finite_geometry_without_panicking() {
                         Some(&claude_stats),
                         &mut win_state,
                         None,
+                        &[],
                         &[],
                     );
                 });
@@ -263,7 +265,7 @@ fn theme_config_persists_in_sqlite_and_renders_canvas_sidebar_and_dialog() {
         ..Default::default()
     };
     let full_output = ctx.run(raw_input, |ctx| {
-        let _ = show_top_bar(ctx, true, false, true, &statuses, None, None, &[], 0);
+        let _ = show_top_bar(ctx, true, false, false, true, &statuses, None, None, &[], 0);
         let _ = show_sidebar(ctx, &labs, &agents, &statuses, &[], &[]);
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(theme::palette().bg_canvas))
@@ -933,6 +935,7 @@ fn actions_tab_lists_pending_applied_and_rejected_items_with_approve_buttons() {
             &mut win_state,
             None,
             &log,
+            &[],
         );
     });
     let joined = texts.join("\n");
@@ -967,6 +970,7 @@ fn actions_tab_lists_pending_applied_and_rejected_items_with_approve_buttons() {
             &mut ws,
             None,
             &[],
+            &[],
         );
     });
     assert!(!texts.iter().any(|t| t == "Actions"));
@@ -980,7 +984,7 @@ fn command_lab_dialog_has_global_auto_watch_and_no_delete_button() {
     let cmd = Lab::new_command_lab(PathBuf::from("/tmp"), [0.0, 0.0]);
     let mut st = LabDialogState::edit_lab(cmd);
     let texts = frame_texts(&ctx, |ctx| {
-        let _ = show_lab_dialog(ctx, &mut st, &[], true);
+        let _ = show_lab_dialog(ctx, &mut st, &[], true, &[]);
     })
     .join("\n");
     assert!(!texts.contains("Delete Lab"), "{texts}");
@@ -990,7 +994,7 @@ fn command_lab_dialog_has_global_auto_watch_and_no_delete_button() {
     let lab = Lab::new("A", PathBuf::from("/tmp"), [0.0, 0.0]);
     let mut st = LabDialogState::edit_lab(lab);
     let texts = frame_texts(&ctx, |ctx| {
-        let _ = show_lab_dialog(ctx, &mut st, &[], true);
+        let _ = show_lab_dialog(ctx, &mut st, &[], true, &[]);
     })
     .join("\n");
     assert!(texts.contains("Delete Lab"));
@@ -1003,12 +1007,12 @@ fn top_bar_shows_the_pending_approval_count() {
     let ctx = egui::Context::default();
     let statuses = HashMap::new();
     let texts = frame_texts(&ctx, |ctx| {
-        let _ = show_top_bar(ctx, true, false, false, &statuses, None, None, &[], 2);
+        let _ = show_top_bar(ctx, true, false, false, false, &statuses, None, None, &[], 2);
     })
     .join("\n");
     assert!(texts.contains("2 to approve"), "{texts}");
     let texts = frame_texts(&ctx, |ctx| {
-        let _ = show_top_bar(ctx, true, false, false, &statuses, None, None, &[], 0);
+        let _ = show_top_bar(ctx, true, false, false, false, &statuses, None, None, &[], 0);
     })
     .join("\n");
     assert!(!texts.contains("to approve"));
@@ -1337,6 +1341,59 @@ fn same_lab_packets_and_watch_lines_render_finite_geometry() {
             if let egui::epaint::Primitive::Mesh(mesh) = prim.primitive {
                 for v in &mesh.vertices {
                     assert!(v.pos.x.is_finite() && v.pos.y.is_finite(), "zoom {zoom}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn persona_manager_and_add_agent_dialogs_render_finite_geometry() {
+    use agent_lab::model::{BehaviorPreset, PresetKind};
+    use agent_lab::ui::lab_dialog::{show_add_agent_dialog, AddAgentDialogState};
+    use agent_lab::ui::persona_dialog::{show_persona_dialog, PersonaDialogState};
+
+    let lab = Lab::new("Main", PathBuf::from("/tmp"), [0.0, 0.0]);
+    let agent = AgentConfig::new_lab_overseer(lab.id, Provider::Claude);
+    let custom = vec![BehaviorPreset::new_custom(
+        PresetKind::Role,
+        "Security Auditor",
+        "Checks auth",
+        "Audit every boundary.",
+    )];
+
+    let ctx = egui::Context::default();
+    let mut dlg = PersonaDialogState::open(PresetKind::Role);
+    let mut add_dlg = AddAgentDialogState::new(lab.id);
+
+    for step in 0..3 {
+        if step == 1 {
+            dlg.switch_tab(PresetKind::Personality);
+        } else if step == 2 {
+            dlg.start_new(PresetKind::Role);
+        }
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 800.0),
+            )),
+            ..Default::default()
+        };
+        let out = ctx.run(raw_input, |ctx| {
+            let _ = show_persona_dialog(ctx, &mut dlg, &custom, std::slice::from_ref(&agent));
+            let _ = show_add_agent_dialog(
+                ctx,
+                &mut add_dlg,
+                std::slice::from_ref(&lab),
+                &[],
+                &custom,
+            );
+        });
+        for prim in ctx.tessellate(out.shapes, out.pixels_per_point) {
+            assert!(prim.clip_rect.is_finite());
+            if let egui::epaint::Primitive::Mesh(mesh) = prim.primitive {
+                for v in &mesh.vertices {
+                    assert!(v.pos.x.is_finite() && v.pos.y.is_finite());
                 }
             }
         }

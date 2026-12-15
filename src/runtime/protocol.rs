@@ -20,6 +20,9 @@ pub struct TurnRequest {
     pub permission_override: Option<PermissionMode>,
     pub timeout_secs: Option<u64>,
     pub is_workflow: bool,
+    /// Optional compact Role + Personality instructions re-injected on resumed
+    /// `agy` turns (since `agy` has no `--append-system-prompt` flag).
+    pub behavior_reminder: Option<String>,
 }
 
 impl TurnRequest {

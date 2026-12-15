@@ -758,7 +758,10 @@ fn v3_database_upgrades_to_v6_with_defaults_and_backfills_once() {
     }
 
     let store = Store::open(&path).unwrap();
-    assert_eq!(store.schema_version().unwrap(), 6);
+    assert_eq!(
+        store.schema_version().unwrap(),
+        agent_lab::db::MIGRATIONS.len() as u32
+    );
     let labs = store.load_all_labs().unwrap();
     assert_eq!(labs[0].kind, LabKind::Standard);
     assert_eq!(labs[0].auto_watch, None);
@@ -784,4 +787,61 @@ fn auto_watch_default_setting_defaults_to_on() {
     assert!(store.auto_watch_default());
     store.set_auto_watch_default(false).unwrap();
     assert!(!store.auto_watch_default());
+}
+
+#[test]
+fn custom_presets_and_agent_role_personality_round_trip_and_cleanup() {
+    use agent_lab::model::{builtin_roles, BehaviorPreset, PresetKind};
+
+    let store = Store::open_in_memory().unwrap();
+    let lab = Lab::new("Preset Lab", PathBuf::from("/tmp/preset-lab"), [0.0, 0.0]);
+    store.upsert_lab(&lab).unwrap();
+
+    // Built-in presets cannot be overwritten in SQLite.
+    let builtin = builtin_roles().remove(0);
+    assert!(matches!(
+        store.upsert_custom_preset(&builtin),
+        Err(DbError::Protected(_))
+    ));
+
+    let custom_role = BehaviorPreset::new_custom(
+        PresetKind::Role,
+        "Security Auditor",
+        "Audits threat models and auth paths.",
+        "Focus on threat modeling, auth boundaries, and injection vectors.",
+    );
+    let custom_personality = BehaviorPreset::new_custom(
+        PresetKind::Personality,
+        "Stoic",
+        "Calm and minimal.",
+        "Stay calm, objective, and brief under pressure.",
+    );
+    store.upsert_custom_preset(&custom_role).unwrap();
+    store.upsert_custom_preset(&custom_personality).unwrap();
+
+    let loaded_presets = store.load_custom_presets().unwrap();
+    assert_eq!(loaded_presets.len(), 2);
+
+    let mut agent = AgentConfig::new(lab.id, "Guard", "Security Auditor", Provider::Claude);
+    agent.role_id = Some(custom_role.id.clone());
+    agent.personality_id = Some(custom_personality.id.clone());
+    store.upsert_agent(&agent).unwrap();
+
+    let loaded = store.load_all_agents().unwrap();
+    assert_eq!(loaded[0].role_id.as_deref(), Some(custom_role.id.as_str()));
+    assert_eq!(
+        loaded[0].personality_id.as_deref(),
+        Some(custom_personality.id.as_str())
+    );
+
+    // Deleting a custom preset removes it and clears agent references (and role label) in one transaction.
+    store.delete_custom_preset(&custom_role.id).unwrap();
+    assert_eq!(store.load_custom_presets().unwrap().len(), 1);
+    let loaded = store.load_all_agents().unwrap();
+    assert_eq!(loaded[0].role_id, None);
+    assert!(loaded[0].role.is_empty());
+    assert_eq!(
+        loaded[0].personality_id.as_deref(),
+        Some(custom_personality.id.as_str())
+    );
 }
