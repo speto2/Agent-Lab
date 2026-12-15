@@ -201,7 +201,8 @@ fn show_editor_view(
                                 }
                                 ui.label(
                                     RichText::new(format!(
-                                        "{} · {} step(s)",
+                                        "{} · {} · {} step(s)",
+                                        lab_name(wf.lab_id, labs),
                                         wf.trigger.label(),
                                         wf.steps.len()
                                     ))
@@ -254,6 +255,20 @@ fn show_editor_view(
                     ui.label("Notes:");
                     ui.text_edit_singleline(&mut draft.description);
                 });
+                ui.horizontal(|ui| {
+                    ui.label("Lab:");
+                    egui::ComboBox::from_id_salt(("wf_lab", draft.id))
+                        .selected_text(lab_name(draft.lab_id, labs))
+                        .width(210.0)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut draft.lab_id, None, "Unassigned");
+                            for l in labs {
+                                ui.selectable_value(&mut draft.lab_id, Some(l.id), &l.name);
+                            }
+                        });
+                })
+                .response
+                .on_hover_text("Attached workflows are listed under their Lab in the sidebar.");
 
                 ui.add_space(6.0);
                 ui.label(RichText::new("Trigger").strong());
@@ -403,6 +418,7 @@ fn show_editor_view(
                             ui.add_space(4.0);
                             ui.add(
                                 egui::TextEdit::multiline(&mut step.prompt_template)
+                                    .id_salt(("wf_step_prompt", step.id))
                                     .desired_rows(3)
                                     .desired_width(f32::INFINITY),
                             );
@@ -462,38 +478,39 @@ fn show_editor_view(
                 });
 
                 if let Some(ref msg) = state.status_notice {
-                    ui.label(RichText::new(msg).size(11.0).color(pal.color_running));
+                    let col = if msg.starts_with("Not saved") {
+                        pal.color_error
+                    } else {
+                        pal.color_running
+                    };
+                    ui.label(RichText::new(msg).size(11.0).color(col));
                 }
 
                 let mut deleted_draft = false;
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     if ui.button(RichText::new("Save Workflow").strong()).clicked() {
-                        let mut to_save = draft.clone();
-                        if to_save.enabled {
-                            to_save.next_run_at = compute_next_run(&to_save.trigger, chrono::Utc::now())
-                                .ok()
-                                .flatten();
-                        } else {
-                            to_save.next_run_at = None;
+                        match prepare_for_save(draft) {
+                            Ok(to_save) => {
+                                state.status_notice = Some("Saved workflow!".to_string());
+                                actions.push(WorkflowPanelAction::SaveWorkflow(to_save));
+                            }
+                            Err(e) => state.status_notice = Some(e),
                         }
-                        state.status_notice = Some("Saved workflow!".to_string());
-                        actions.push(WorkflowPanelAction::SaveWorkflow(to_save));
                     }
                     if ui.button("Save & Run Now").clicked() {
-                        let mut to_save = draft.clone();
-                        if to_save.enabled {
-                            to_save.next_run_at = compute_next_run(&to_save.trigger, chrono::Utc::now())
-                                .ok()
-                                .flatten();
+                        match prepare_for_save(draft) {
+                            Ok(to_save) => {
+                                let wf_id = to_save.id;
+                                actions.push(WorkflowPanelAction::SaveWorkflow(to_save));
+                                actions.push(WorkflowPanelAction::RunWorkflow {
+                                    workflow_id: wf_id,
+                                    initial_input: state.manual_input_draft.clone(),
+                                });
+                                state.tab = WorkflowPanelTab::History;
+                            }
+                            Err(e) => state.status_notice = Some(e),
                         }
-                        let wf_id = to_save.id;
-                        actions.push(WorkflowPanelAction::SaveWorkflow(to_save));
-                        actions.push(WorkflowPanelAction::RunWorkflow {
-                            workflow_id: wf_id,
-                            initial_input: state.manual_input_draft.clone(),
-                        });
-                        state.tab = WorkflowPanelTab::History;
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let wf_id = draft.id;
@@ -596,6 +613,22 @@ fn show_history_view(
     });
 }
 
+/// Clones the draft for saving with its schedule recomputed. An enabled
+/// schedule that cannot compute a next run (e.g. an invalid cron expression)
+/// would be saved and then silently never fire, so it is rejected instead.
+pub fn prepare_for_save(draft: &Workflow) -> Result<Workflow, String> {
+    let mut to_save = draft.clone();
+    if to_save.enabled {
+        match compute_next_run(&to_save.trigger, chrono::Utc::now()) {
+            Ok(next) => to_save.next_run_at = next,
+            Err(e) => return Err(format!("Not saved: schedule is invalid ({e})")),
+        }
+    } else {
+        to_save.next_run_at = None;
+    }
+    Ok(to_save)
+}
+
 fn agent_label(agent_id: Uuid, agents: &[AgentConfig], labs: &[Lab]) -> String {
     let Some(a) = agents.iter().find(|x| x.id == agent_id) else {
         return "Deleted Agent".to_string();
@@ -606,4 +639,15 @@ fn agent_label(agent_id: Uuid, agents: &[AgentConfig], labs: &[Lab]) -> String {
         .map(|l| l.name.as_str())
         .unwrap_or("?");
     format!("[{}] {} ({})", lab_name, a.name, a.provider.short_badge())
+}
+
+fn lab_name(lab_id: Option<Uuid>, labs: &[Lab]) -> String {
+    match lab_id {
+        None => "Unassigned".to_string(),
+        Some(id) => labs
+            .iter()
+            .find(|l| l.id == id)
+            .map(|l| l.name.clone())
+            .unwrap_or_else(|| "Unassigned".to_string()),
+    }
 }

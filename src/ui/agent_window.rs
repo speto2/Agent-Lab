@@ -8,12 +8,14 @@ use crate::model::{
     ChatMessage, ClaudeUsageSnapshot, EffortLevel, Lab, MessageRole, ModelOption, PermissionMode,
     Provider, ToolCallStatus,
 };
-use crate::ui::theme;
+use crate::runtime::terminal::TerminalSession;
+use crate::ui::{terminal_view, theme};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AgentTab {
     #[default]
     Chat,
+    Terminal,
     Status,
     Usage,
     Config,
@@ -24,6 +26,9 @@ pub struct AgentWindowState {
     pub active_tab: AgentTab,
     pub prompt_draft: String,
     pub config_draft: Option<AgentConfig>,
+    /// The agent as it was when `config_draft` was taken, to tell what the user
+    /// edited from what changed live meanwhile.
+    pub config_baseline: Option<AgentConfig>,
     pub new_extra_dir: String,
     pub custom_model_input: String,
 }
@@ -34,6 +39,7 @@ impl Default for AgentWindowState {
             active_tab: AgentTab::Chat,
             prompt_draft: String::new(),
             config_draft: None,
+            config_baseline: None,
             new_extra_dir: String::new(),
             custom_model_input: String::new(),
         }
@@ -57,6 +63,12 @@ pub enum AgentWindowAction {
     DismissApproval(Uuid),
     DeleteAgent(Uuid),
     CloseWindow(Uuid),
+    /// Start the interactive CLI for this agent in the Terminal tab.
+    StartTerminal(Uuid),
+    /// Kill the running interactive CLI.
+    StopTerminal(Uuid),
+    /// Drop an exited terminal session (back to the start screen).
+    CloseTerminal(Uuid),
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -72,6 +84,7 @@ pub fn show_agent_window(
     agy_models: &[ModelOption],
     claude_stats: Option<&ClaudeUsageSnapshot>,
     win_state: &mut AgentWindowState,
+    terminal: Option<&mut TerminalSession>,
 ) -> Vec<AgentWindowAction> {
     let mut actions = Vec::new();
     let mut is_open = true;
@@ -130,17 +143,26 @@ pub fn show_agent_window(
             // Tab bar
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut win_state.active_tab, AgentTab::Chat, "Chat");
+                let term_label = match terminal.as_deref() {
+                    Some(t) if !t.has_exited() => "Terminal \u{25cf}",
+                    _ => "Terminal",
+                };
+                ui.selectable_value(&mut win_state.active_tab, AgentTab::Terminal, term_label)
+                    .on_hover_text("Interactive CLI for this agent, resuming the same session");
                 ui.selectable_value(
                     &mut win_state.active_tab,
                     AgentTab::Status,
                     "Status & Activity",
                 );
                 ui.selectable_value(&mut win_state.active_tab, AgentTab::Usage, "Usage & Stats");
+                // `changed`, not `clicked`: re-clicking the active tab must not
+                // discard the unsaved draft.
                 if ui
                     .selectable_value(&mut win_state.active_tab, AgentTab::Config, "Config")
-                    .clicked()
+                    .changed()
                 {
                     win_state.config_draft = Some(agent.clone());
+                    win_state.config_baseline = Some(agent.clone());
                     win_state.custom_model_input = agent.model.clone().unwrap_or_default();
                 }
             });
@@ -148,7 +170,19 @@ pub fn show_agent_window(
 
             match win_state.active_tab {
                 AgentTab::Chat => {
-                    show_chat_tab(ui, agent, status, messages, win_state, &mut actions);
+                    let terminal_live = terminal.as_deref().is_some_and(|t| !t.has_exited());
+                    show_chat_tab(
+                        ui,
+                        agent,
+                        status,
+                        messages,
+                        terminal_live,
+                        win_state,
+                        &mut actions,
+                    );
+                }
+                AgentTab::Terminal => {
+                    show_terminal_tab(ui, agent, labs, status, terminal, &mut actions);
                 }
                 AgentTab::Status => {
                     show_status_tab(ui, agent, status, activities, &mut actions);
@@ -174,10 +208,22 @@ fn show_chat_tab(
     agent: &AgentConfig,
     status: &AgentStatus,
     messages: &[ChatMessage],
+    terminal_live: bool,
     win_state: &mut AgentWindowState,
     actions: &mut Vec<AgentWindowAction>,
 ) {
     let pal = theme::palette();
+    if terminal_live {
+        ui.label(
+            RichText::new(
+                "Terminal session active. Chat is paused so two processes do not write \
+                 the same session. Stop the terminal to chat here again.",
+            )
+            .size(11.5)
+            .color(pal.color_warn),
+        );
+        ui.add_space(4.0);
+    }
     // Inline permission approval banner if blocked
     if let AgentStatus::NeedsApproval {
         reason,
@@ -356,7 +402,10 @@ fn show_chat_tab(
     ui.separator();
 
     // Prompt composer
+    // Explicit id: the banners above come and go, which would shift an auto id
+    // and drop focus/cursor mid-typing.
     let text_edit = egui::TextEdit::multiline(&mut win_state.prompt_draft)
+        .id_salt(("prompt_draft", agent.id))
         .desired_rows(2)
         .desired_width(f32::INFINITY)
         .hint_text("Message this agent... (Ctrl+Enter to send)");
@@ -365,7 +414,8 @@ fn show_chat_tab(
         resp.has_focus() && ui.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Enter));
 
     ui.horizontal(|ui| {
-        let can_send = !win_state.prompt_draft.trim().is_empty() && !status.is_busy();
+        let can_send =
+            !win_state.prompt_draft.trim().is_empty() && !status.is_busy() && !terminal_live;
         if ui
             .add_enabled(can_send, egui::Button::new("Send"))
             .clicked()
@@ -397,6 +447,106 @@ fn show_chat_tab(
             ui.label(RichText::new(session_txt).size(10.5).color(pal.text_muted));
         });
     });
+}
+
+fn show_terminal_tab(
+    ui: &mut egui::Ui,
+    agent: &AgentConfig,
+    labs: &[Lab],
+    status: &AgentStatus,
+    terminal: Option<&mut TerminalSession>,
+    actions: &mut Vec<AgentWindowAction>,
+) {
+    let pal = theme::palette();
+    let session_txt = agent
+        .session_id
+        .as_deref()
+        .map(|s| format!("Session: {}", crate::runtime::protocol::truncate_str(s, 14)))
+        .unwrap_or_else(|| "New session".to_string());
+
+    let Some(term) = terminal else {
+        let program = match agent.provider {
+            Provider::Claude => "claude",
+            Provider::Agy => "agy",
+        };
+        let folder = labs
+            .iter()
+            .find(|l| l.id == agent.lab_id)
+            .map(|l| l.root_path.display().to_string())
+            .unwrap_or_default();
+        ui.add_space(12.0);
+        ui.label(
+            RichText::new(format!(
+                "Run the interactive `{program}` CLI for {}.",
+                agent.name
+            ))
+            .color(pal.text_primary),
+        );
+        let resume_note = match (agent.provider, agent.session_id.is_some()) {
+            (_, true) => {
+                "It resumes this agent's current session, so chat and terminal share one conversation."
+            }
+            (Provider::Claude, false) => "It starts a new session and binds it to this agent.",
+            (Provider::Agy, false) => {
+                "It starts a new conversation. agy cannot report its ID up front, so it is not bound to this agent."
+            }
+        };
+        ui.label(RichText::new(resume_note).size(11.5).color(pal.text_muted));
+        ui.label(
+            RichText::new(format!("Folder: {folder}"))
+                .size(11.0)
+                .monospace()
+                .color(pal.text_muted),
+        );
+        ui.label(RichText::new(&session_txt).size(10.5).color(pal.text_muted));
+        ui.add_space(8.0);
+        let busy = status.is_busy();
+        let resp = ui.add_enabled(!busy, egui::Button::new("Start terminal"));
+        if busy {
+            resp.on_disabled_hover_text("Wait for the running turn to finish");
+        } else if resp.clicked() {
+            actions.push(AgentWindowAction::StartTerminal(agent.id));
+        }
+        return;
+    };
+
+    ui.horizontal(|ui| {
+        if term.has_exited() {
+            let code = term
+                .exit_code()
+                .map(|c| format!("exit code {c}"))
+                .unwrap_or_else(|| "no exit code".to_string());
+            ui.label(RichText::new(format!("CLI exited ({code})")).color(pal.color_warn));
+            if ui.button("Restart").clicked() {
+                actions.push(AgentWindowAction::CloseTerminal(agent.id));
+                actions.push(AgentWindowAction::StartTerminal(agent.id));
+            }
+            if ui.button("Close").clicked() {
+                actions.push(AgentWindowAction::CloseTerminal(agent.id));
+            }
+        } else if ui
+            .button(RichText::new("Stop terminal").color(pal.color_error))
+            .on_hover_text("Kill the CLI process (SIGHUP)")
+            .clicked()
+        {
+            actions.push(AgentWindowAction::StopTerminal(agent.id));
+        }
+        if let Some(title) = term.title() {
+            ui.label(RichText::new(title).size(10.5).color(pal.text_secondary));
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(RichText::new(&session_txt).size(10.5).color(pal.text_muted));
+        });
+    });
+    ui.label(
+        RichText::new(&term.command_line)
+            .size(10.0)
+            .monospace()
+            .color(pal.text_muted),
+    )
+    .on_hover_text(&term.command_line);
+    ui.add_space(2.0);
+    terminal_view::show_terminal(ui, term, ("agent_term", agent.id));
 }
 
 fn show_status_tab(
@@ -726,6 +876,9 @@ fn show_config_tab(
     actions: &mut Vec<AgentWindowAction>,
 ) {
     let pal = theme::palette();
+    if win_state.config_draft.is_none() {
+        win_state.config_baseline = Some(agent.clone());
+    }
     let draft = win_state.config_draft.get_or_insert_with(|| agent.clone());
 
     egui::ScrollArea::vertical()

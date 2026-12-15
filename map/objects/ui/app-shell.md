@@ -20,17 +20,17 @@ The top-level `eframe::App` coordinator (`AgentLabApp` in `src/app.rs`) plus nat
 ## Shape
 
 - Entry (`src/main.rs:8-57`): initializes `tracing`, opens `Store` at `ProjectDirs::from("dev", "agent-lab", "AgentLab")/agent_lab.db`, calls `bootstrap_if_empty(cwd)`, loads `scheduler_enabled`, spawns Tokio runtime, launches `1440x900` (`min 960x640`) `eframe` window.
-- State (`src/app.rs:30-72`): holds `Store`, `RuntimeHandle`, domain collections (`labs`, `links`, `agents`, `statuses`, `messages`, `activities`, `usage_stats`, `workflows`, `runs`), discovery snapshots (`agy_quota`, `agy_models`, `mcps`, `claude_stats`, `claude_rate_limits`), `sim: WorldSim`, `camera: CanvasCamera`, `canvas_interaction`, `theme_config: ThemeConfig`, and open panel/dialog states (`theme_settings_open`, etc.).
-- Hydration (`src/app.rs:75-148`): loads all labs/links/agents/workflows/usage stats, 40 recent runs, 100 recent messages per agent, unexpired `claude_rate_limits_json`, and persisted `theme_config_json` from `app_settings`.
-- Frame order in `update()` (`src/app.rs:474-894`): (0) register theme (`theme::apply_theme`) & repaint `egui::Context` once -> (1) `drain_runtime_events()` -> (2) `sim.step()` + repaint scheduling (16ms active / 40ms idle) -> (3) Top bar -> (4) Sidebar -> (5) Central World Canvas (runs one-time `fit_labs`) -> (6) Floating Agent Windows -> (7–9) Modals (Lab, Add Agent, Connect Labs) -> (10) Workflows panel -> (11) Theme & Surface Settings dialog.
-- Event drain (`src/app.rs:150-372`): merges streaming deltas into active assistant `ChatMessage`, caps `activities` at 150/agent (`src/app.rs:402-404`), preserves existing `agy_models`/`mcps` when `spawn_usage_refresh` sends empty vecs (`src/app.rs:307-312`), and persists `claude_rate_limits_json` (`src/app.rs:329`).
+- State (`src/app.rs:119-168`): holds `Store`, `RuntimeHandle`, domain collections (`labs`, `links`, `agents`, `statuses`, `messages`, `activities`, `usage_stats`, `workflows`, `runs`), discovery snapshots (`agy_quota`, `agy_models`, `mcps`, `claude_stats`, `claude_rate_limits`), `sim: WorldSim`, `camera: CanvasCamera`, `canvas_interaction`, `theme_config: ThemeConfig`, and open panel/dialog states (`theme_settings_open`, etc.).
+- Hydration (`src/app.rs:171-247`): loads all labs/links/agents/workflows/usage stats, 40 recent runs, 100 recent messages per agent, unexpired `claude_rate_limits_json`, and persisted `theme_config_json` from `app_settings`.
+- Frame order in `update()` (`src/app.rs:755-1277`): (0) register theme (`theme::apply_theme`) & repaint `egui::Context` once -> (1) `drain_runtime_events()` -> (2) `sim.step()` + repaint scheduling (16ms active / 40ms idle) -> (3) Top bar -> (4) Sidebar -> (5) Central World Canvas (runs one-time `fit_labs`) -> (6) Floating Agent Windows -> (7–9) Modals (Lab, Add Agent, Connect Labs) -> (10) Workflows panel -> (11) Theme & Surface Settings dialog.
+- Event drain (`src/app.rs:249-496`): skips events for agents that no longer exist (`runtime_event_agent`, `src/app.rs:43`, an exhaustive match), upserts tool records by `call_id` (`upsert_tool_call`, `src/app.rs:64`), merges streaming deltas into active assistant `ChatMessage`, caps `activities` at 150/agent (`src/app.rs:526-527`), preserves existing `agy_models`/`mcps` when `spawn_usage_refresh` sends empty vecs (`src/app.rs:431-436`), and persists `claude_rate_limits_json` (`src/app.rs:453`). Store write failures from UI actions are logged via `log_db` (`src/app.rs:36`); theme changes are written when the slider is released or the dialog closes, not every frame.
 
 ## Connected to
 
 - **owns:** All in-memory UI state, `WorldSim`, `CanvasCamera`, `RuntimeHandle`, `Store` handle
 - **owned-by:** `eframe::run_native` (`src/main.rs:46-56`)
 - **joins:** Every other cluster — dispatches actions from [world-canvas.md](world-canvas.md) and [panels-and-windows.md](panels-and-windows.md) into [sqlite-store.md](../runtime/sqlite-store.md) and [runtime-manager.md](../runtime/runtime-manager.md)
-- **looks-like-but-is-not:** `AgentLabApp` mirrors `usage_stats` in memory on `TurnCompleted` (`src/app.rs:266-272`) while `TurnRunner` writes them to SQLite (`src/runtime/manager.rs:155-164`); both call `AgentUsageStats::record_turn`.
+- **looks-like-but-is-not:** `AgentLabApp` mirrors `usage_stats` in memory on `TurnCompleted` (`src/app.rs:370-381`) while `TurnRunner` writes them to SQLite (`src/runtime/manager.rs:216-225`); both call `AgentUsageStats::record_turn`.
 
 ## If you change this
 

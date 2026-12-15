@@ -1,7 +1,8 @@
 use chrono::{DateTime, Duration, Local, NaiveDate, TimeZone, Utc};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt};
 use uuid::Uuid;
 
 use crate::model::{
@@ -279,15 +280,20 @@ fn find_matching_folder(args: Option<&Value>, lab_folders: &[PathBuf]) -> Option
             continue;
         }
         for cand in &candidate_paths {
-            if cand.starts_with(folder_str.as_ref()) && folder_str.len() > best_len {
+            // Component-wise: `/work/app2/x` is not inside `/work/app`.
+            if Path::new(cand).starts_with(folder) && folder_str.len() > best_len {
                 best_len = folder_str.len();
                 best = Some(folder.clone());
             }
         }
     }
 
-    // If relative path was passed (e.g. "src/main.rs"), map to the primary root folder (index 0)
-    if best.is_none() && !candidate_paths.is_empty() && !lab_folders.is_empty() {
+    // If a relative path was passed (e.g. "src/main.rs"), map to the primary root folder
+    // (index 0). An absolute path outside every mounted folder maps to none.
+    if best.is_none()
+        && candidate_paths.iter().any(|c| Path::new(c).is_relative())
+        && !lab_folders.is_empty()
+    {
         return Some(lab_folders[0].clone());
     }
 
@@ -363,6 +369,67 @@ pub fn truncate_str(s: &str, max_chars: usize) -> String {
     }
 }
 
+/// Removes inherited host-IDE agent-hook environment variables (e.g. when Agent Lab
+/// is launched from an Orca terminal) so child CLI turns do not fire the host IDE's
+/// status hooks or desktop notifications.
+pub fn strip_host_hook_env(cmd: &mut tokio::process::Command) {
+    for key in host_hook_env_keys() {
+        cmd.env_remove(&key);
+    }
+}
+
+/// Names of the inherited host-IDE hook variables that child CLIs must not see.
+/// Shared by the headless turn runners and the interactive terminal.
+pub fn host_hook_env_keys() -> Vec<std::ffi::OsString> {
+    let mut keys = Vec::new();
+    for (key, val) in std::env::vars_os() {
+        let key_str = key.to_string_lossy();
+        let is_host_hook = key_str.starts_with("ORCA_")
+            || key_str == "ANTIGRAVITY_SOURCE_METADATA"
+            || (key_str == "CLAUDE_CODE_PLUGIN_DIRS"
+                && val.to_string_lossy().to_lowercase().contains("orca"));
+        if is_host_hook {
+            keys.push(key);
+        }
+    }
+    keys
+}
+
+/// How long a discovery command (`agy usage`, `claude mcp list`, ...) may run.
+pub const DISCOVERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Runs a short discovery command and captures its output. Returns `None` if it
+/// cannot start, fails to run, or exceeds `limit`; the process is killed on
+/// timeout so a hung CLI cannot pile up with every discovery poll.
+pub async fn run_discovery_command(
+    program: &str,
+    args: &[&str],
+    limit: std::time::Duration,
+) -> Option<std::process::Output> {
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.args(args).kill_on_drop(true);
+    tokio::time::timeout(limit, cmd.output()).await.ok()?.ok()
+}
+
+/// Reads one `\n`-terminated line, replacing invalid UTF-8 instead of failing.
+///
+/// `lines()` turns a single non-UTF-8 byte into a read error and stops draining
+/// the pipe, which can leave the child blocked on a full pipe. `buf` carries any
+/// partial line across calls, so the future is safe to drop (e.g. in `select!`).
+/// Returns `Ok(None)` at end of stream.
+pub async fn read_line_lossy<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+) -> std::io::Result<Option<String>> {
+    let n = reader.read_until(b'\n', buf).await?;
+    if n == 0 && buf.is_empty() {
+        return Ok(None);
+    }
+    let line = String::from_utf8_lossy(buf).into_owned();
+    buf.clear();
+    Ok(Some(line))
+}
+
 /// Parses a single NDJSON output line from either `claude --output-format stream-json`
 /// or `agy --output-format stream-json`.
 pub fn parse_stream_json_line(line: &str) -> Vec<ParsedStreamItem> {
@@ -377,13 +444,56 @@ pub fn parse_stream_json_line(line: &str) -> Vec<ParsedStreamItem> {
     let mut items = Vec::new();
 
     // Capture session / conversation ID if present at top level
-    if let Some(sid) = v
+    let top_sid = v
         .get("session_id")
         .or_else(|| v.get("conversation_id"))
         .and_then(|x| x.as_str())
-        .filter(|s| !s.is_empty())
-    {
+        .filter(|s| !s.is_empty());
+    if let Some(sid) = top_sid {
         items.push(ParsedStreamItem::SessionId(sid.to_string()));
+    }
+
+    // Handle `agy --output-format stream-json` event envelopes:
+    // {"event":"init","conversation_id":"...","init":{...}}
+    // {"event":"step_update","step_update":{...}}
+    // {"event":"result","result":{...}}
+    if let Some(event_kind) = v.get("event").and_then(|x| x.as_str()) {
+        match event_kind {
+            "init" => {
+                // conversation_id already captured above
+            }
+            "step_update" => {
+                if let Some(su) = v.get("step_update") {
+                    parse_agy_step_update(su, top_sid.is_some(), &mut items);
+                }
+            }
+            "result" => {
+                let target = v.get("result").filter(|r| r.is_object()).unwrap_or(&v);
+                items.push(parse_result_object(target));
+            }
+            "error" => {
+                let msg = v
+                    .get("error")
+                    .and_then(|e| e.get("message").or(Some(e)))
+                    .and_then(|x| x.as_str())
+                    .or_else(|| v.get("message").and_then(|x| x.as_str()))
+                    .unwrap_or("Unknown CLI error")
+                    .to_string();
+                if looks_like_permission_block(&msg) {
+                    items.push(ParsedStreamItem::PermissionBlocked(msg.clone()));
+                }
+                items.push(ParsedStreamItem::FinalResult {
+                    text: None,
+                    session_id: None,
+                    usage: TurnUsage::default(),
+                    duration_secs: 0.0,
+                    is_error: true,
+                    error_msg: Some(msg),
+                });
+            }
+            _ => {}
+        }
+        return items;
     }
 
     let msg_type = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
@@ -572,6 +682,81 @@ pub fn parse_stream_json_line(line: &str) -> Vec<ParsedStreamItem> {
     items
 }
 
+fn parse_agy_step_update(su: &Value, has_top_sid: bool, items: &mut Vec<ParsedStreamItem>) {
+    if !has_top_sid {
+        if let Some(sid) = su
+            .get("conversation_id")
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.is_empty())
+        {
+            items.push(ParsedStreamItem::SessionId(sid.to_string()));
+        }
+    }
+
+    let step_type = su.get("step_type").and_then(|x| x.as_str()).unwrap_or("");
+    let state = su.get("state").and_then(|x| x.as_str()).unwrap_or("");
+
+    match step_type {
+        "agent_response" => {
+            if let Some(delta) = su.get("text_delta").and_then(|x| x.as_str()) {
+                if !delta.is_empty() {
+                    items.push(ParsedStreamItem::TextDelta(delta.to_string()));
+                }
+            }
+        }
+        "tool" => {
+            let id = su
+                .get("step_index")
+                .and_then(|x| x.as_u64())
+                .map(|idx| format!("step-{idx}"))
+                .unwrap_or_else(|| "call".to_string());
+            let tool_info = su.get("tool_info");
+            let name = su
+                .get("tool_name")
+                .or_else(|| tool_info.and_then(|ti| ti.get("name")))
+                .and_then(|x| x.as_str())
+                .unwrap_or("tool")
+                .to_string();
+            let args = tool_info
+                .and_then(|ti| {
+                    ti.get("parameters")
+                        .or_else(|| ti.get("args"))
+                        .or_else(|| ti.get("input"))
+                })
+                .cloned();
+
+            match state {
+                "ACTIVE" | "RUNNING" | "PENDING" => {
+                    items.push(ParsedStreamItem::ToolUse { id, name, args });
+                }
+                "DONE" | "COMPLETED" | "ERROR" | "FAILED" | "CANCELLED" => {
+                    let is_err = matches!(state, "ERROR" | "FAILED" | "CANCELLED")
+                        || tool_info
+                            .and_then(|ti| ti.get("is_error"))
+                            .and_then(|x| x.as_bool())
+                            .unwrap_or(false)
+                        || tool_info.and_then(|ti| ti.get("error")).is_some();
+                    let summary = extract_tool_result_text(tool_info.and_then(|ti| {
+                        ti.get("error")
+                            .or_else(|| ti.get("output"))
+                            .or_else(|| ti.get("result"))
+                    }));
+                    if is_err && looks_like_permission_block(&summary) {
+                        items.push(ParsedStreamItem::PermissionBlocked(summary.clone()));
+                    }
+                    items.push(ParsedStreamItem::ToolResult {
+                        id,
+                        ok: !is_err,
+                        summary,
+                    });
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+}
+
 fn parse_inner_stream_event(ev: &Value, items: &mut Vec<ParsedStreamItem>) {
     let etype = ev.get("type").and_then(|x| x.as_str()).unwrap_or("");
     match etype {
@@ -679,7 +864,11 @@ fn parse_usage_obj(u: Option<&Value>) -> TurnUsage {
     let total_tokens = u
         .get("total_tokens")
         .and_then(|x| x.as_u64())
-        .unwrap_or(input_tokens + output_tokens + thinking_tokens);
+        .unwrap_or_else(|| {
+            input_tokens
+                .saturating_add(output_tokens)
+                .saturating_add(thinking_tokens)
+        });
 
     TurnUsage {
         input_tokens,

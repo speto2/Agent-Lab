@@ -17,6 +17,9 @@ use crate::model::{
 use crate::runtime::protocol::{RuntimeEvent, TurnOutcome, TurnRequest};
 
 /// Renders `{{input}}`, `{{workflow.input}}`, `{{prev.output}}`, and `{{step.N.output}}` (1-indexed).
+///
+/// Single pass: substituted text is never scanned again, so an input or step
+/// output that itself contains `{{...}}` is inserted literally.
 pub fn render_prompt_template(
     template: &str,
     initial_input: &str,
@@ -26,26 +29,65 @@ pub fn render_prompt_template(
         .last()
         .map(|s| s.as_str())
         .unwrap_or(initial_input);
+    let resolve = |name: &str| -> Option<&str> {
+        match name {
+            "input" | "workflow.input" => Some(initial_input),
+            "prev.output" => Some(prev),
+            _ => name
+                .strip_prefix("step.")
+                .and_then(|n| n.strip_suffix(".output"))
+                .and_then(|n| n.parse::<usize>().ok())
+                .and_then(|n| n.checked_sub(1))
+                .and_then(|i| step_outputs.get(i))
+                .map(|s| s.as_str()),
+        }
+    };
 
-    let mut rendered = template
-        .replace("{{input}}", initial_input)
-        .replace("{{workflow.input}}", initial_input)
-        .replace("{{prev.output}}", prev);
-
-    for (idx, out) in step_outputs.iter().enumerate() {
-        let token = format!("{{{{step.{}.output}}}}", idx + 1);
-        rendered = rendered.replace(&token, out);
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(start) = rest.find("{{") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        match after
+            .find("}}")
+            .and_then(|end| Some((end, resolve(&after[..end])?)))
+        {
+            Some((end, value)) => {
+                out.push_str(value);
+                rest = &after[end + 2..];
+            }
+            None => {
+                // Not a known token: emit one brace and rescan from the next one.
+                out.push('{');
+                rest = &rest[start + 1..];
+            }
+        }
     }
-
-    rendered
+    out.push_str(rest);
+    out
 }
 
 /// Accepts both standard 5-field cron (`min hr dom mon dow`) and 6/7-field cron.
+///
+/// Weekday numbering differs: 5-field expressions use Unix numbering (0-6 with
+/// 0 or 7 = Sunday, 1 = Monday) and are translated here. 6/7-field expressions
+/// are passed to the `cron` crate as written, so they use its numbering
+/// (1-7, 1 = Sunday); weekday names are safe in both forms.
 pub fn parse_cron_schedule(expression: &str) -> Result<Schedule, String> {
     let trimmed = expression.trim();
     let fields: Vec<&str> = trimmed.split_whitespace().collect();
     let normalized = match fields.len() {
-        5 => format!("0 {}", trimmed),
+        // The `cron` crate numbers weekdays 1-7 starting at Sunday, while the
+        // standard 5-field syntax uses 0-6 (or 7) starting at Sunday, so a plain
+        // `0 9 * * 1` would fire on Sundays instead of Mondays.
+        5 => format!(
+            "0 {} {} {} {} {}",
+            fields[0],
+            fields[1],
+            fields[2],
+            fields[3],
+            unix_weekday_field(fields[4])?
+        ),
         6 | 7 => trimmed.to_string(),
         _ => {
             return Err(format!(
@@ -55,6 +97,56 @@ pub fn parse_cron_schedule(expression: &str) -> Result<Schedule, String> {
         }
     };
     Schedule::from_str(&normalized).map_err(|e| format!("Invalid cron expression: {}", e))
+}
+
+/// Rewrites a standard cron day-of-week field into the `cron` crate's
+/// numbering (1-7, Sunday = 1). Input numbers are Unix-style (0-7, with 0 and 7
+/// both Sunday); weekday names (`MON`, `tuesday`) may be mixed with numbers in
+/// lists and ranges (`1,TUE`, `MON-3`). The result is an explicit list of days.
+/// `*` and `?` pass through unchanged.
+fn unix_weekday_field(field: &str) -> Result<String, String> {
+    if field == "*" || field == "?" {
+        return Ok(field.to_string());
+    }
+    let bad = || format!("Invalid day-of-week field '{}'", field);
+    // One endpoint: a number 0-7 or a weekday name (Sunday = 0).
+    let day = |tok: &str| -> Result<usize, String> {
+        if let Ok(n) = tok.parse::<usize>() {
+            return Ok(n);
+        }
+        const NAMES: [&str; 7] = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"];
+        let lower = tok.to_ascii_lowercase();
+        NAMES
+            .iter()
+            .position(|n| lower == *n || (lower.len() > 3 && lower.starts_with(n)))
+            .ok_or_else(bad)
+    };
+    let mut days = [false; 7];
+    for item in field.split(',') {
+        let (range, step) = match item.split_once('/') {
+            Some((r, s)) => (r, s.parse::<usize>().map_err(|_| bad())?.max(1)),
+            None => (item, 1),
+        };
+        let (lo, hi) = if range == "*" {
+            (0, 6)
+        } else if let Some((a, b)) = range.split_once('-') {
+            (day(a)?, day(b)?)
+        } else {
+            let n = day(range)?;
+            (n, if item.contains('/') { 6 } else { n })
+        };
+        if lo > hi || hi > 7 {
+            return Err(bad());
+        }
+        for d in (lo..=hi).step_by(step) {
+            days[d % 7] = true;
+        }
+    }
+    let list: Vec<String> = (0..7)
+        .filter(|d| days[*d])
+        .map(|d| (d + 1).to_string())
+        .collect();
+    Ok(list.join(","))
 }
 
 pub fn compute_next_run(

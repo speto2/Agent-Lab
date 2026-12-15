@@ -22,12 +22,13 @@ A project workspace room on the 2D blueprint canvas (`Lab`), together with its a
 - `Lab`: `id: Uuid`, `name`, `root_path: PathBuf`, `extra_dirs: Vec<PathBuf>`, `canvas_pos: [f32; 2]`, `canvas_size: [f32; 2]` (default `[520.0, 360.0]`), `accent_color: [u8; 3]`, `pinned_mcps: Vec<String>`, `notes`, `created_at` (`src/model/lab.rs:9-37`).
 - `Lab::all_folders()` returns `[root_path]` plus deduplicated `extra_dirs` (`src/model/lab.rs:39-47`).
 - `DiscoveredMcp`: `name`, `provider`, `transport`, `status: McpStatus` (`Connected | NeedsAuth | Disabled | Unknown`), `endpoint` (`src/model/lab.rs:98-123`). Empty `pinned_mcps` shows all non-disabled MCPs matching providers of agents in the lab.
+- Saving the (non-modal) Lab dialog keeps the lab's current `canvas_pos`/`canvas_size`; Add Agent and Connect Labs check the lab still exists and that the DB write succeeded before touching memory.
 
 ## Connected to
 
 - **owns:** Agents (`AgentConfig.lab_id`), computed `StationLayout`s inside the room
 - **owned-by:** SQLite `labs` table (`Store`), in-memory `AgentLabApp.labs`
-- **joins:** [lab-link-and-conduit.md](lab-link-and-conduit.md) (`LabLink` endpoints & linked folders), [station-and-world-sim.md](station-and-world-sim.md) (`compute_lab_stations`)
+- **joins:** [lab-link-and-conduit.md](lab-link-and-conduit.md) (`LabLink` endpoints & linked folders), [station-and-world-sim.md](station-and-world-sim.md) (`compute_lab_stations`), [workflow.md](../runtime/workflow.md) (optional `Workflow.lab_id`; deleting a Lab detaches its workflows)
 - **looks-like-but-is-not:** `StationKind::Folder` is a visual station anchor inside a Lab, not a Lab itself; `AgentConfig.extra_dirs` is per-agent rather than per-lab.
 
 ## If you change this

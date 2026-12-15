@@ -19,7 +19,9 @@ impl TurnUsage {
         if self.total_tokens > 0 {
             self.total_tokens
         } else {
-            self.input_tokens + self.output_tokens + self.thinking_tokens
+            self.input_tokens
+                .saturating_add(self.output_tokens)
+                .saturating_add(self.thinking_tokens)
         }
     }
 }
@@ -66,7 +68,9 @@ impl AgentUsageStats {
     }
 
     pub fn total_tokens(&self) -> u64 {
-        self.input_tokens + self.output_tokens + self.thinking_tokens
+        self.input_tokens
+            .saturating_add(self.output_tokens)
+            .saturating_add(self.thinking_tokens)
     }
 }
 

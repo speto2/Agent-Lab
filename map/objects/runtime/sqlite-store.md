@@ -20,23 +20,23 @@ Both the UI thread (`AgentLabApp`) and the background Tokio runtime (`TurnRunner
 ## Shape
 
 - Constructors (`src/db/store.rs:30-49`): `Store::open(path)` (creates parent dirs, runs `init_schema`) and `Store::open_in_memory()`.
-- Migrations (`src/db/store.rs:828-897`): after the baseline tables, `run_migrations(conn, MIGRATIONS)` applies each not-yet-applied entry in its own transaction and bumps `PRAGMA user_version`; `schema_version()` reads it. `MIGRATIONS[0]` is the v1 baseline (no-op). `add_column_if_missing` is the idempotent `ALTER TABLE ... ADD COLUMN` helper. A DB newer than the build is left untouched with a warning.
+- Migrations (`src/db/store.rs:839-908`): after the baseline tables, `run_migrations(conn, MIGRATIONS)` applies each not-yet-applied entry in its own transaction and bumps `PRAGMA user_version`; `schema_version()` reads it. `MIGRATIONS[0]` is the v1 baseline (no-op); `MIGRATIONS[1]` (v2) adds nullable `workflows.lab_id`. `add_column_if_missing` is the idempotent `ALTER TABLE ... ADD COLUMN` helper. A DB newer than the build is left untouched with a warning.
 - Schema (`src/db/store.rs:51-154`): `PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;` and 8 tables:
   1. `labs` (room geometry + JSON `extra_dirs`, `accent_rgb`, `pinned_mcps`)
   2. `lab_links` (explicit `LabLink`s)
   3. `agents` (`AgentConfig` + `session_id`)
-  4. `messages` (indexed on `(agent_id, timestamp)`; `tool_calls_json`)
+  4. `messages` (indexed on `(agent_id, timestamp)`; `tool_calls_json`; `load_messages` (`src/db/store.rs:499`) returns the newest `limit` rows in chronological order, ties on `timestamp` broken by `rowid` = insertion order)
   5. `usage_stats` (keyed by `agent_id`)
-  6. `workflows` (`trigger_json`, `steps_json`, `last_run_at`, `next_run_at`)
+  6. `workflows` (`trigger_json`, `steps_json`, `last_run_at`, `next_run_at`, nullable `lab_id` added by migration v2)
   7. `workflow_runs` (indexed on `started_at DESC`; `step_runs_json`)
   8. `app_settings` (key/value: `scheduler_enabled`, `claude_rate_limits_json`, `theme_config_json`)
 - `bootstrap_if_empty(default_root)` (`src/db/store.rs:162-183`): seeds `"Main Lab"` with two starter agents (`Nova` on `Agy`, `Forge` on `Claude`) when `labs` is empty.
-- Note on deletion: `delete_agent()` (`src/db/store.rs:470-479`) deletes `messages`, `usage_stats`, and `agents`; `delete_lab()` (`src/db/store.rs:269-289`) deletes its agents' `messages` and `usage_stats`, then `lab_links`, `agents`, and `labs`. Both run in one transaction (tables do not declare SQL `FOREIGN KEY ... ON DELETE CASCADE`).
+- Note on deletion: `delete_agent()` (`src/db/store.rs:475-484`) deletes `messages`, `usage_stats`, and `agents`; `delete_lab()` (`src/db/store.rs:270-294`) deletes its agents' `messages` and `usage_stats`, then `lab_links`, sets attached `workflows.lab_id` to NULL (workflows survive, unassigned), then deletes `agents` and `labs`. Both run in one transaction (tables do not declare SQL `FOREIGN KEY ... ON DELETE CASCADE`).
 
 ## Connected to
 
 - **owns:** All 8 SQLite tables in `~/.local/share/agentlab/agent_lab.db`
-- **owned-by:** Created in `main()` (`src/main.rs:20`), passed into `AgentLabApp::new` and cloned into `spawn_runtime`
+- **owned-by:** Created in `main()` (`src/main.rs:8`), passed into `AgentLabApp::new` and cloned into `spawn_runtime`
 - **joins:** Persists [lab.md](../workspace/lab.md), [lab-link-and-conduit.md](../workspace/lab-link-and-conduit.md), [agent.md](../agents/agent.md), [chat-and-activity.md](../agents/chat-and-activity.md), [usage-and-quotas.md](../agents/usage-and-quotas.md), [workflow.md](workflow.md)
 - **looks-like-but-is-not:** `AgyQuotaSnapshot`, `DiscoveredMcp`s, `ActivityEntry` logs, and `AgentSimState` are never stored here (note: `ClaudeRateLimitWindow`s *are* cached in `app_settings` under `claude_rate_limits_json`, `src/app.rs:95-104`, `320-331`).
 

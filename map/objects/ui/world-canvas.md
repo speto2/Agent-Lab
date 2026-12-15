@@ -40,7 +40,7 @@ Custom painting via `egui::Painter` over world-to-screen camera math (`CanvasCam
 
 | Surface | Role |
 |---|---|
-| `AgentLabApp::update` (`src/app.rs:597-644`) | invokes `show_world_canvas` and persists `LabMovedOrResized` |
+| `AgentLabApp::update` (`src/app.rs:755-1277`) | invokes `show_world_canvas` and persists `LabMovedOrResized` |
 | `sim/world.rs` | supplies `StationLayout`, `EffectiveConduit`, `AgentSimState`, `HandoffPacket` |
 
 ## See

@@ -1,4 +1,5 @@
 use chrono::Local;
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::process::Stdio;
 use std::time::Instant;
@@ -6,11 +7,14 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot};
 
-use crate::model::{AgentStatus, ClaudeUsageSnapshot, DiscoveredMcp, PermissionMode, TurnUsage};
+use crate::model::{
+    AgentStatus, ClaudeUsageSnapshot, DiscoveredMcp, PermissionMode, StationKind, TurnUsage,
+};
 use crate::runtime::protocol::{
     classify_tool_station, looks_like_permission_block, parse_claude_history_jsonl_as_of,
-    parse_claude_mcp_list, parse_claude_stats_json_as_of, parse_stream_json_line,
-    summarize_tool_call, ParsedStreamItem, RuntimeEvent, TurnOutcome, TurnRequest,
+    parse_claude_mcp_list, parse_claude_stats_json_as_of, parse_stream_json_line, read_line_lossy,
+    run_discovery_command, strip_host_hook_env, summarize_tool_call, ParsedStreamItem,
+    RuntimeEvent, TurnOutcome, TurnRequest, DISCOVERY_TIMEOUT,
 };
 
 /// Inline `--settings` JSON that turns on Claude Code's OS-level Bash sandbox
@@ -33,6 +37,42 @@ pub fn build_claude_args(req: &TurnRequest) -> Vec<OsString> {
             args.push(sid.into());
         }
     }
+
+    args.extend(claude_session_flags(req));
+    args.push(req.prompt.clone().into());
+    args
+}
+
+/// Builds the `claude` argument list for an interactive (TUI) session in the
+/// agent's terminal tab. Same session flags as a headless turn, without `-p`,
+/// stream-json output or a prompt. A stored session is resumed; otherwise the
+/// caller's `fresh_session_id` pins the new session's ID so it can be bound to
+/// the agent before the CLI reports it.
+pub fn build_claude_interactive_args(
+    req: &TurnRequest,
+    fresh_session_id: Option<&str>,
+) -> Vec<OsString> {
+    let mut args: Vec<OsString> = Vec::new();
+    match req.agent.session_id.as_deref().filter(|s| !s.is_empty()) {
+        Some(sid) => {
+            args.push("--resume".into());
+            args.push(sid.into());
+        }
+        None => {
+            if let Some(fresh) = fresh_session_id {
+                args.push("--session-id".into());
+                args.push(fresh.into());
+            }
+        }
+    }
+    args.extend(claude_session_flags(req));
+    args
+}
+
+/// Flags shared by headless turns and interactive sessions: model, effort,
+/// persona, permission mode and extra directories.
+fn claude_session_flags(req: &TurnRequest) -> Vec<OsString> {
+    let mut args: Vec<OsString> = Vec::new();
 
     if let Some(ref model) = req.agent.model {
         if !model.is_empty() {
@@ -82,7 +122,6 @@ pub fn build_claude_args(req: &TurnRequest) -> Vec<OsString> {
         args.push(dir.into());
     }
 
-    args.push(req.prompt.clone().into());
     args
 }
 
@@ -96,9 +135,12 @@ pub async fn run_claude_turn(
     let lab_folders = req.all_lab_folders();
 
     let mut cmd = Command::new("claude");
+    strip_host_hook_env(&mut cmd);
     cmd.current_dir(&req.lab.root_path);
     cmd.args(build_claude_args(&req));
     cmd.stdin(Stdio::null());
+    // A turn dropped by the manager timeout must not leave the CLI running.
+    cmd.kill_on_drop(true);
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
 
@@ -127,7 +169,9 @@ pub async fn run_claude_turn(
         buf
     });
 
-    let mut reader = BufReader::new(stdout).lines();
+    let mut reader = BufReader::new(stdout);
+    let mut line_buf: Vec<u8> = Vec::new();
+    let mut seen_tools: HashMap<String, (String, StationKind)> = HashMap::new();
     let mut accumulated_text = String::new();
     let mut final_text_override: Option<String> = None;
     let mut bound_session: Option<String> = req.agent.session_id.clone();
@@ -143,7 +187,7 @@ pub async fn run_claude_turn(
                 let _ = child.kill().await;
                 return Err("Turn cancelled by user".to_string());
             }
-            line_res = reader.next_line() => {
+            line_res = read_line_lossy(&mut reader, &mut line_buf) => {
                 match line_res {
                     Ok(Some(line)) => {
                         let parsed = parse_stream_json_line(&line);
@@ -179,9 +223,21 @@ pub async fn run_claude_turn(
                                     }
                                 }
                                 ParsedStreamItem::ToolUse { id, name, args } => {
-                                    tool_calls_count += 1;
+                                    // The same call can be reported more than once (claude: stream
+                                    // start event with empty input, then the full message). Count it
+                                    // once, and re-announce it only when the later report refines the
+                                    // summary or station so the UI can update its record in place.
                                     let station = classify_tool_station(&name, args.as_ref(), &lab_folders);
                                     let summary = summarize_tool_call(&name, args.as_ref());
+                                    let is_new = id == "call" || !seen_tools.contains_key(&id);
+                                    let refined = !is_new
+                                        && seen_tools.get(&id) != Some(&(summary.clone(), station.clone()));
+                                    if is_new {
+                                        tool_calls_count += 1;
+                                    }
+                                    if id != "call" {
+                                        seen_tools.insert(id.clone(), (summary.clone(), station.clone()));
+                                    }
                                     let _ = event_tx.send(RuntimeEvent::StatusChanged {
                                         agent_id,
                                         status: AgentStatus::RunningTool {
@@ -190,13 +246,15 @@ pub async fn run_claude_turn(
                                             target_station: station.clone(),
                                         },
                                     });
-                                    let _ = event_tx.send(RuntimeEvent::ToolStarted {
-                                        agent_id,
-                                        call_id: id,
-                                        tool_name: name,
-                                        summary,
-                                        station,
-                                    });
+                                    if is_new || refined {
+                                        let _ = event_tx.send(RuntimeEvent::ToolStarted {
+                                            agent_id,
+                                            call_id: id,
+                                            tool_name: name,
+                                            summary,
+                                            station,
+                                        });
+                                    }
                                 }
                                 ParsedStreamItem::ToolResult { id, ok, summary } => {
                                     let _ = event_tx.send(RuntimeEvent::ToolFinished {
@@ -257,6 +315,8 @@ pub async fn run_claude_turn(
                     Ok(None) => break,
                     Err(e) => {
                         final_error = Some(format!("Error reading claude stdout: {}", e));
+                        // Nothing reads the pipe any more; stop the CLI so the wait below cannot hang.
+                        let _ = child.start_kill();
                         break;
                     }
                 }
@@ -313,7 +373,8 @@ pub async fn run_claude_turn(
 }
 
 pub async fn fetch_claude_mcps() -> Vec<DiscoveredMcp> {
-    let Ok(out) = Command::new("claude").arg("mcp").arg("list").output().await else {
+    let Some(out) = run_discovery_command("claude", &["mcp", "list"], DISCOVERY_TIMEOUT).await
+    else {
         return Vec::new();
     };
     let stdout = String::from_utf8_lossy(&out.stdout);

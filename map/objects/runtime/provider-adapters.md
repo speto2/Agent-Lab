@@ -20,12 +20,14 @@ Agent Lab intentionally avoids API keys and SDK wrappers, driving the user's ins
 ## Shape
 
 - **`agy` adapter (`src/runtime/agy.rs`):**
-  - `build_agy_args` (`src/runtime/agy.rs:20-70`) builds the argument list; `run_agy_turn` (`src/runtime/agy.rs:72-304`) spawns it. Flags: `agy -p --output-format stream-json`, `--conversation <sid>`, `--model`, `--effort`, permission flags (`--mode plan|accept-edits|auto`, `--sandbox --mode auto`, or `--dangerously-skip-permissions`), `--add-dir`, and prepends `[System Persona & Instructions]` into the first turn prompt when `session_id.is_none()`.
-  - Discovery (`src/runtime/agy.rs:306-354`): `agy usage --json`, `agy models`, `agy mcp list` plus plugin directories scanned from `~/.gemini/antigravity-cli/mcp/`.
+  - `build_agy_args` (`src/runtime/agy.rs:22-51`) builds the argument list; `run_agy_turn` (`src/runtime/agy.rs:101-354`) spawns it. Model/effort/mode/`--add-dir` come from `agy_session_flags` (`src/runtime/agy.rs:69`), shared with `build_agy_interactive_args` (`src/runtime/agy.rs:57`) for the Terminal tab. Flags: `agy --output-format stream-json`, `--conversation <sid>`, `--model`, `--effort`, permission flags (`--mode plan|accept-edits|auto`, `--sandbox --mode auto`, or `--dangerously-skip-permissions`), `--add-dir`, and `-p <prompt>` (prepending `[System Persona & Instructions]` into the first turn prompt when `session_id.is_none()`).
+  - Discovery (`src/runtime/agy.rs:356-399`): `agy usage --json`, `agy models`, `agy mcp list` plus plugin directories scanned from `~/.gemini/antigravity-cli/mcp/`.
 - **`claude` adapter (`src/runtime/claude.rs`):**
-  - `build_claude_args` (`src/runtime/claude.rs:21-87`) builds the argument list; `run_claude_turn` (`src/runtime/claude.rs:89-313`) spawns it. Flags: `claude -p --output-format stream-json --verbose --include-partial-messages`, `--resume <sid>`, `--model`, `--effort`, `--append-system-prompt`, permission flags (`--permission-mode plan|acceptEdits|auto`, Sandbox = `--settings CLAUDE_SANDBOX_SETTINGS --permission-mode auto` to match agy's `--sandbox --mode auto`, or `--dangerously-skip-permissions`), `--add-dir`. Not `--restricted`: that flag removes Bash/WebFetch instead of sandboxing them.
-  - Discovery (`src/runtime/claude.rs:315-360`): `claude mcp list`, plus local stats preferring `~/.claude/history.jsonl` enriched with tool-call counts from `~/.claude/stats-cache.json`.
-- Both adapters run inside `req.lab.root_path`, capture stderr in a separate task, support immediate `child.kill()` via `cancel_rx`, and emit `PermissionBlocked` if stream items or final error match `looks_like_permission_block()`.
+  - `build_claude_args` (`src/runtime/claude.rs:25-44`) builds the argument list; `run_claude_turn` (`src/runtime/claude.rs:128-373`) spawns it. Model/effort/persona/permission/`--add-dir` come from `claude_session_flags` (`src/runtime/claude.rs:74`), shared with `build_claude_interactive_args` (`src/runtime/claude.rs:51`) for the Terminal tab. Flags: `claude -p --output-format stream-json --verbose --include-partial-messages`, `--resume <sid>`, `--model`, `--effort`, `--append-system-prompt`, permission flags (`--permission-mode plan|acceptEdits|auto`, Sandbox = `--settings CLAUDE_SANDBOX_SETTINGS --permission-mode auto` to match agy's `--sandbox --mode auto`, or `--dangerously-skip-permissions`), `--add-dir`. Not `--restricted`: that flag removes Bash/WebFetch instead of sandboxing them.
+  - Discovery (`src/runtime/claude.rs:375-421`): `claude mcp list`, plus local stats preferring `~/.claude/history.jsonl` enriched with tool-call counts from `~/.claude/stats-cache.json`.
+- Both adapters run inside `req.lab.root_path`, strip inherited host-IDE hook env vars (`ORCA_*`, etc.) via `strip_host_hook_env()`, capture stderr in a separate task, support immediate `child.kill()` via `cancel_rx`, and emit `PermissionBlocked` if stream items or final error match `looks_like_permission_block()`.
+- Process hygiene: turn and discovery children use `kill_on_drop(true)`, so a manager timeout or app exit kills the CLI; stdout is read with `read_line_lossy` (invalid UTF-8 is replaced, not fatal) and a real read error calls `start_kill()` before `wait()`. Discovery commands go through `run_discovery_command` with `DISCOVERY_TIMEOUT` (30s).
+- Tool dedupe: a per-turn `seen_tools` map (call id -> summary, station) counts each call id once; `ToolStarted` is re-emitted for the same id only when summary or station changed (Claude's empty-input `content_block_start` is refined by the full `assistant` message). The fallback id `"call"` is always treated as new.
 
 ## Connected to
 
@@ -36,7 +38,7 @@ Agent Lab intentionally avoids API keys and SDK wrappers, driving the user's ins
 
 ## If you change this
 
-- **Hits:** [stream-protocol.md](stream-protocol.md) (if CLI output flags/schema change), [agent.md](../agents/agent.md) (if new `PermissionMode` or `EffortLevel` variants are added)
+- **Hits:** [interactive-terminal.md](interactive-terminal.md) (session flags are shared with the interactive builders), [stream-protocol.md](stream-protocol.md) (if CLI output flags/schema change), [agent.md](../agents/agent.md) (if new `PermissionMode` or `EffortLevel` variants are added)
 - **Does not hit:** [world-canvas.md](../ui/world-canvas.md), [sqlite-store.md](sqlite-store.md), [workflow.md](workflow.md) (workflows call `StepExecutor`, which delegates through `TurnRunner`)
 
 ## Surfaces
