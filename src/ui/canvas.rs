@@ -258,6 +258,10 @@ pub fn show_world_canvas(
             labs_snapshot.get(&conduit.from_lab_id),
             labs_snapshot.get(&conduit.to_lab_id),
         ) {
+            let in_flight = sim.packets.iter().any(|p| {
+                (p.from_lab == conduit.from_lab_id && p.to_lab == conduit.to_lab_id)
+                    || (p.from_lab == conduit.to_lab_id && p.to_lab == conduit.from_lab_id)
+            });
             draw_conduit(
                 &painter,
                 rect,
@@ -266,6 +270,7 @@ pub fn show_world_canvas(
                 to_lab,
                 conduit,
                 sim.elapsed,
+                in_flight,
             );
         }
     }
@@ -367,10 +372,16 @@ pub fn show_world_canvas(
             Color32::from_rgba_unmultiplied(0, 0, 0, 140),
         );
         painter.rect_filled(lab_rect, CornerRadius::same(radius), pal.bg_lab);
+        // The Command Lab gets an accent frame so it reads as the control room.
+        let frame_stroke = if lab.is_command() {
+            Stroke::new((1.6 * camera.zoom).clamp(1.0, 2.4), accent.linear_multiply(0.8))
+        } else {
+            Stroke::new(1.0_f32, pal.border_subtle)
+        };
         painter.rect_stroke(
             lab_rect,
             CornerRadius::same(radius),
-            Stroke::new(1.0_f32, pal.border_subtle),
+            frame_stroke,
             egui::StrokeKind::Inside,
         );
 
@@ -522,6 +533,23 @@ pub fn show_world_canvas(
             let min_pills_x = header_rect.min.x + (eff_size[0] * 0.42) * camera.zoom;
             let pill_h = 17.0 * camera.zoom;
             let pill_y = header_rect.center().y - pill_h * 0.5;
+
+            // Command Lab badge
+            if lab.is_command() {
+                if let Some(prect) = draw_header_pill(
+                    &painter,
+                    right_used_x,
+                    min_pills_x,
+                    pill_y,
+                    pill_h,
+                    "COMMAND",
+                    accent,
+                    lab_pointer,
+                    camera.zoom,
+                ) {
+                    right_used_x = prect.min.x - 5.0 * camera.zoom;
+                }
+            }
 
             // Priority 0: overseer actions waiting for approval (Command Lab)
             if lab.is_command() && telemetry.pending_approvals > 0 {
@@ -1272,24 +1300,24 @@ pub fn show_world_canvas(
             };
 
             let pos = eval_cubic(p0, p1, p2, p3, pkt.progress);
+            let pkt_col = if from_lab.is_command() || to_lab.is_command() {
+                theme::link_color(LinkKind::Overseer)
+            } else {
+                pal.color_handoff
+            };
             painter.circle_filled(
                 pos,
                 9.5 * camera.zoom,
-                Color32::from_rgba_unmultiplied(
-                    pal.color_handoff.r(),
-                    pal.color_handoff.g(),
-                    pal.color_handoff.b(),
-                    65,
-                ),
+                Color32::from_rgba_unmultiplied(pkt_col.r(), pkt_col.g(), pkt_col.b(), 65),
             );
-            painter.circle_filled(pos, 4.8 * camera.zoom, pal.color_handoff);
+            painter.circle_filled(pos, 4.8 * camera.zoom, pkt_col);
             painter.circle_filled(pos, 2.2 * camera.zoom, pal.text_primary);
             painter.text(
                 Pos2::new(pos.x, pos.y - 14.0 * camera.zoom),
                 Align2::CENTER_BOTTOM,
                 &pkt.label,
                 FontId::proportional((10.0 * camera.zoom).clamp(8.0, 13.0)),
-                pal.color_handoff,
+                pkt_col,
             );
         }
     }
@@ -1300,7 +1328,11 @@ pub fn show_world_canvas(
     );
 
     // 6. Floating canvas legend & zoom badge in bottom-left
-    draw_canvas_hud(&painter, rect, camera, labs.len(), conduits.len(), &pal);
+    let user_conduits = conduits
+        .iter()
+        .filter(|c| c.kind != LinkKind::Overseer)
+        .count();
+    draw_canvas_hud(&painter, rect, camera, labs.len(), user_conduits, &pal);
 
     // Hover tooltip
     if let Some(tip) = hover_tooltip {
@@ -1356,6 +1388,7 @@ fn station_tooltip(st: &StationLayout) -> String {
         StationKind::ToolGit => "Git / Version Control Bay".to_string(),
         StationKind::ThinkingDesk => "Thinking & Planning Desk".to_string(),
         StationKind::IdleLounge => "Idle Lounge Pad".to_string(),
+        StationKind::Command => "Overseer Console\nThe overseer waits here between turns".to_string(),
     }
 }
 
@@ -1518,6 +1551,8 @@ fn draw_station(
         Stroke::new(1.0_f32, pal.color_handoff.linear_multiply(0.55))
     } else if matches!(station.kind, StationKind::Folder(_)) && station.sublabel == "root" {
         Stroke::new(1.0_f32, lab_accent.linear_multiply(0.65))
+    } else if station.kind == StationKind::Command {
+        Stroke::new(1.3_f32, theme::rgb(crate::model::COMMAND_LAB_ACCENT))
     } else {
         Stroke::new(1.0_f32, pal.border_subtle)
     };
@@ -1923,6 +1958,7 @@ fn eval_cubic(p0: Pos2, p1: Pos2, p2: Pos2, p3: Pos2, t: f32) -> Pos2 {
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_conduit(
     painter: &egui::Painter,
     rect: Rect,
@@ -1931,9 +1967,20 @@ fn draw_conduit(
     to_lab: &Lab,
     conduit: &crate::sim::EffectiveConduit,
     elapsed: f32,
+    in_flight: bool,
 ) {
     let (p0, p1, p2, p3) = conduit_bezier_points(rect, camera, from_lab, to_lab);
-    let color = theme::link_color(conduit.kind);
+    let base_color = theme::link_color(conduit.kind);
+    // Overseer conduits stay faint until a task or report travels on them.
+    let is_overseer = conduit.kind == LinkKind::Overseer;
+    let color = if is_overseer && !in_flight {
+        base_color.linear_multiply(0.35)
+    } else if is_overseer {
+        let pulse = 0.75 + 0.25 * (elapsed * 6.0).sin();
+        base_color.linear_multiply(pulse)
+    } else {
+        base_color
+    };
 
     let steps = 28;
     let mut pts = Vec::with_capacity(steps + 1);
@@ -1975,8 +2022,8 @@ fn draw_conduit(
         painter.circle_filled(dot, 3.0 * camera.zoom, pal.text_primary);
     }
 
-    // Midpoint label badge
-    if camera.zoom >= 0.55 {
+    // Midpoint label badge (Overseer conduits only while busy, to keep the canvas calm)
+    if camera.zoom >= 0.55 && (!is_overseer || in_flight) {
         let mid = eval_cubic(p0, p1, p2, p3, 0.5);
         let label = crate::runtime::protocol::truncate_str(&conduit.label, 24);
         let pill_w = ((label.len() as f32) * 5.8 + 14.0) * camera.zoom;

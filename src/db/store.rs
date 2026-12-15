@@ -362,12 +362,21 @@ impl Store {
 
         let mut links = Vec::new();
         for row in rows {
-            links.push(row?);
+            let link = row?;
+            // Overseer conduits are derived on the canvas and never stored.
+            if link.kind != LinkKind::Overseer {
+                links.push(link);
+            }
         }
         Ok(links)
     }
 
     pub fn upsert_link(&self, link: &LabLink) -> Result<(), DbError> {
+        if link.kind == LinkKind::Overseer {
+            return Err(DbError::Protected(
+                "Overseer conduits are derived and never stored".to_string(),
+            ));
+        }
         let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
         conn.execute(
             "INSERT INTO lab_links (id, from_lab_id, to_lab_id, kind, label, share_workspace_dir)

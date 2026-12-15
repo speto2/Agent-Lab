@@ -1050,3 +1050,177 @@ fn saving_a_lab_keeps_live_kind_geometry_and_auto_watch_changed_elsewhere() {
     fresh.kind = LabKind::Command;
     assert_eq!(merge_saved_lab(None, fresh, None).kind, LabKind::Standard);
 }
+
+// --- Phase 5: Command Lab visuals and Overseer conduits ---
+
+fn overseer_world() -> (Lab, Lab, Lab, AgentConfig, AgentConfig, AgentConfig) {
+    let cmd = Lab::new_command_lab(PathBuf::from("/tmp/cmd"), [-700.0, 40.0]);
+    let a = Lab::new("Alpha", PathBuf::from("/tmp/alpha"), [40.0, 40.0]);
+    let b = Lab::new("Beta", PathBuf::from("/tmp/beta"), [40.0, 520.0]);
+    let eo = AgentConfig::new_env_overseer(cmd.id, Provider::Claude);
+    let lo = AgentConfig::new_lab_overseer(a.id, Provider::Claude);
+    let w = AgentConfig::new(a.id, "Worker", "Engineer", Provider::Agy);
+    (cmd, a, b, eo, lo, w)
+}
+
+#[test]
+fn every_standard_lab_gets_exactly_one_derived_overseer_conduit() {
+    use agent_lab::model::{LabLink, LinkKind};
+    use agent_lab::sim::derive_effective_conduits;
+
+    let (cmd, a, b, eo, lo, w) = overseer_world();
+    let labs = vec![cmd.clone(), a.clone(), b.clone()];
+    let agents = vec![eo, lo, w];
+    let links = vec![LabLink::new(a.id, b.id, LinkKind::Manual, "", false)];
+    let conduits = derive_effective_conduits(&labs, &agents, &links, &[]);
+    let overseer: Vec<_> = conduits
+        .iter()
+        .filter(|c| c.kind == LinkKind::Overseer)
+        .collect();
+    assert_eq!(overseer.len(), 2);
+    for lab in [&a, &b] {
+        let hits: Vec<_> = overseer.iter().filter(|c| c.to_lab_id == lab.id).collect();
+        assert_eq!(hits.len(), 1, "one conduit to {}", lab.name);
+        assert_eq!(hits[0].from_lab_id, cmd.id);
+        assert!(hits[0].is_auto);
+        assert!(hits[0].id.is_none(), "derived, never a stored link");
+        assert!(!hits[0].share_workspace_dir);
+    }
+    // The explicit link is still there, untouched.
+    assert_eq!(conduits.iter().filter(|c| c.kind == LinkKind::Manual).count(), 1);
+
+    // No Command Lab, no Overseer conduits.
+    let conduits = derive_effective_conduits(&labs[1..], &[], &links, &[]);
+    assert!(conduits.iter().all(|c| c.kind != LinkKind::Overseer));
+}
+
+#[test]
+fn overseer_link_kind_round_trips_and_is_never_stored() {
+    use agent_lab::db::DbError;
+    use agent_lab::model::{LabLink, LinkKind};
+
+    for (kind, json) in [
+        (LinkKind::Manual, "\"Manual\""),
+        (LinkKind::SharedFolder, "\"SharedFolder\""),
+        (LinkKind::WorkflowHandoff, "\"WorkflowHandoff\""),
+        (LinkKind::Overseer, "\"Overseer\""),
+    ] {
+        assert_eq!(serde_json::to_string(&kind).unwrap(), json);
+        assert_eq!(serde_json::from_str::<LinkKind>(json).unwrap(), kind);
+    }
+    let store = Store::open_in_memory().unwrap();
+    let a = Lab::new("A", PathBuf::from("/tmp/a"), [0.0, 0.0]);
+    let b = Lab::new("B", PathBuf::from("/tmp/b"), [0.0, 0.0]);
+    store.upsert_lab(&a).unwrap();
+    store.upsert_lab(&b).unwrap();
+    let link = LabLink::new(a.id, b.id, LinkKind::Overseer, "", false);
+    assert!(matches!(store.upsert_link(&link), Err(DbError::Protected(_))));
+    assert!(store.load_all_links().unwrap().is_empty());
+}
+
+#[test]
+fn packets_from_the_command_lab_advance_and_expire() {
+    let (cmd, a, b, eo, lo, w) = overseer_world();
+    let labs = vec![cmd.clone(), a.clone(), b];
+    let agents = vec![eo.clone(), lo.clone(), w];
+    let statuses = HashMap::new();
+    let mut sim = WorldSim::default();
+    sim.fire_packet(cmd.id, a.id, eo.id, lo.id, "Fix the build".into());
+    sim.step(0.1, &labs, &agents, &statuses, &[], &[]);
+    let p = sim.packets[0].progress;
+    assert!(p > 0.0 && p < 1.0, "progress {p}");
+    sim.step(0.1, &labs, &agents, &statuses, &[], &[]);
+    assert!(sim.packets[0].progress > p);
+    for _ in 0..40 {
+        sim.step(0.1, &labs, &agents, &statuses, &[], &[]);
+    }
+    assert!(sim.packets.is_empty());
+}
+
+#[test]
+fn command_lab_has_a_console_and_its_idle_overseer_stays_there() {
+    use agent_lab::model::StationKind;
+    use agent_lab::sim::compute_lab_stations;
+    use agent_lab::sim::world::find_station_anchor;
+
+    let (cmd, a, b, eo, lo, w) = overseer_world();
+    let eo_ref = [&eo];
+    let stations = compute_lab_stations(&cmd, &eo_ref, &[], &[], &[]);
+    let kinds: Vec<_> = stations.iter().map(|s| s.kind.clone()).collect();
+    assert!(kinds.contains(&StationKind::Command));
+    assert!(kinds.contains(&StationKind::ThinkingDesk));
+    assert!(kinds.contains(&StationKind::IdleLounge));
+    assert!(
+        !kinds.iter().any(|k| matches!(k, StationKind::Mcp(_))),
+        "no MCP rack in the Command Lab"
+    );
+    assert_eq!(StationKind::Command.short_label(), "Console");
+    assert_eq!(
+        agent_lab::sim::world::station_heat_key(&StationKind::Command),
+        "command"
+    );
+    let console = find_station_anchor(&stations, &StationKind::Command, cmd.canvas_size);
+
+    let labs = vec![cmd.clone(), a, b];
+    let agents = vec![eo.clone(), lo, w];
+    let statuses = HashMap::new();
+    let mut sim = WorldSim::default();
+    for _ in 0..200 {
+        sim.step(0.1, &labs, &agents, &statuses, &[], &[]);
+    }
+    let pos = sim.agents[&eo.id].local_pos;
+    let d = ((pos[0] - console[0]).powi(2) + (pos[1] - console[1]).powi(2)).sqrt();
+    assert!(d < 70.0, "idle EO near the console, distance {d}");
+}
+
+#[test]
+fn canvas_renders_the_command_lab_badge_and_conduits() {
+    use agent_lab::model::{LabLink, LinkKind};
+    use agent_lab::ui::lab_dialog::{show_connect_labs_dialog, ConnectLabsDialogState};
+
+    let (cmd, a, b, eo, lo, w) = overseer_world();
+    let mut labs = vec![cmd.clone(), a.clone(), b.clone()];
+    let agents = vec![eo.clone(), lo, w];
+    let statuses = HashMap::new();
+    let mut sim = WorldSim::default();
+    sim.fire_packet(cmd.id, a.id, eo.id, eo.id, "Review".into());
+    sim.step(0.1, &labs, &agents, &statuses, &[], &[]);
+    let mut camera = CanvasCamera::default();
+    let mut interaction = CanvasInteraction::default();
+    let ctx = egui::Context::default();
+    let texts = frame_texts(&ctx, |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            let _ = show_world_canvas(
+                ui,
+                &mut camera,
+                &mut interaction,
+                &mut labs,
+                &agents,
+                &statuses,
+                &[],
+                &[],
+                &[],
+                &sim,
+                &[],
+                CanvasTelemetry {
+                    pending_approvals: 1,
+                    ..Default::default()
+                },
+            );
+        });
+    })
+    .join("\n");
+    assert!(texts.contains("COMMAND"), "{texts}");
+    assert!(texts.contains("1 to approve"), "{texts}");
+
+    // The Connect Labs list only shows links the user can manage.
+    let links = vec![LabLink::new(a.id, b.id, LinkKind::Manual, "", false)];
+    let mut st = ConnectLabsDialogState::new(&labs);
+    let ctx = egui::Context::default();
+    let texts = frame_texts(&ctx, |ctx| {
+        let _ = show_connect_labs_dialog(ctx, &mut st, &labs, &agents, &links, &[]);
+    })
+    .join("\n");
+    assert!(texts.contains("Manual Link"), "{texts}");
+    assert!(!texts.contains("Overseer"), "{texts}");
+}

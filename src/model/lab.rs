@@ -107,6 +107,8 @@ pub enum LinkKind {
     Manual,
     SharedFolder,
     WorkflowHandoff,
+    /// Command Lab to a Standard Lab. Derived on the canvas only, never stored.
+    Overseer,
 }
 
 impl LinkKind {
@@ -115,6 +117,7 @@ impl LinkKind {
             LinkKind::Manual => "Manual Link",
             LinkKind::SharedFolder => "Shared Folder",
             LinkKind::WorkflowHandoff => "Workflow Handoff",
+            LinkKind::Overseer => "Overseer",
         }
     }
 }
@@ -195,6 +198,9 @@ pub enum StationKind {
     ToolTerminal,
     ToolWeb,
     ToolGit,
+    /// Overseer station: the console in the Command Lab, the overseer desk in
+    /// a Standard Lab. Overseers idle here.
+    Command,
 }
 
 impl StationKind {
@@ -212,6 +218,7 @@ impl StationKind {
             StationKind::ToolTerminal => "Terminal".to_string(),
             StationKind::ToolWeb => "Web/Net".to_string(),
             StationKind::ToolGit => "Git Bay".to_string(),
+            StationKind::Command => "Console".to_string(),
         }
     }
 }

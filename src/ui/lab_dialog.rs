@@ -847,7 +847,11 @@ pub fn show_connect_labs_dialog(
             );
             ui.add_space(4.0);
 
-            let conduits = derive_effective_conduits(labs, agents, links, workflows);
+            // Overseer conduits are derived and cannot be managed here.
+            let conduits: Vec<_> = derive_effective_conduits(labs, agents, links, workflows)
+                .into_iter()
+                .filter(|c| c.kind != LinkKind::Overseer)
+                .collect();
             egui::ScrollArea::vertical()
                 .max_height(180.0)
                 .show(ui, |ui| {
