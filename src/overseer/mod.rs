@@ -9,3 +9,4 @@ pub mod guard;
 pub mod knowledge;
 pub mod log;
 pub mod snapshot;
+pub mod watch;

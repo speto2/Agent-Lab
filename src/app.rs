@@ -218,6 +218,8 @@ pub struct AgentLabApp {
     pending_feedback: HashMap<Uuid, Vec<String>>,
     /// Task origin, chain depth and rate limit of overseer dispatches.
     dispatch_guard: crate::overseer::guard::DispatchGuard,
+    /// Worker events queued for each Lab's overseer (auto-watch).
+    auto_watch: crate::overseer::watch::AutoWatch,
     /// Per overseer: length of its streaming reply when its last tool call
     /// started. Actions are read only from the text after it.
     reply_offsets: HashMap<Uuid, usize>,
@@ -314,6 +316,7 @@ impl AgentLabApp {
             auto_watch_default,
             pending_feedback: HashMap::new(),
             dispatch_guard: Default::default(),
+            auto_watch: Default::default(),
             reply_offsets: HashMap::new(),
             action_log: Vec::new(),
             theme_reapply: false,
@@ -548,6 +551,7 @@ impl AgentLabApp {
                     }
                 }
                 RuntimeEvent::StatusChanged { agent_id, status } => {
+                    self.note_entering_approval(agent_id, &status);
                     self.sim.record_status_changed(agent_id, &status);
                     self.push_activity(
                         agent_id,
@@ -669,13 +673,12 @@ impl AgentLabApp {
                         }
                     }
                     self.push_activity(agent_id, "APPROVAL", reason.clone(), None);
-                    self.statuses.insert(
-                        agent_id,
-                        AgentStatus::NeedsApproval {
-                            reason,
-                            pending_prompt,
-                        },
-                    );
+                    let status = AgentStatus::NeedsApproval {
+                        reason,
+                        pending_prompt,
+                    };
+                    self.note_entering_approval(agent_id, &status);
+                    self.statuses.insert(agent_id, status);
                 }
                 RuntimeEvent::TurnCompleted {
                     agent_id,
@@ -710,7 +713,29 @@ impl AgentLabApp {
                         let reply = crate::overseer::actions::final_reply(&msg_clone.content, offset);
                         self.handle_overseer_reply(agent_id, reply);
                     }
-                    self.dispatch_guard.take_origin(agent_id);
+                    let origin = self.dispatch_guard.take_origin(agent_id);
+                    // A worker finished a task its Lab Overseer sent: tell the LO.
+                    if let Some(origin) = origin {
+                        let sender_is_lab_lo = origin.sender.is_some_and(|s| {
+                            self.agents.iter().any(|a| {
+                                a.id == s
+                                    && a.kind == crate::model::AgentKind::LabOverseer
+                                    && self
+                                        .agents
+                                        .iter()
+                                        .any(|w| w.id == agent_id && w.lab_id == a.lab_id)
+                            })
+                        });
+                        if sender_is_lab_lo {
+                            self.note_watch_event(
+                                agent_id,
+                                crate::overseer::watch::WatchKind::TaskDone(
+                                    msg_clone.content.clone(),
+                                ),
+                                origin.depth,
+                            );
+                        }
+                    }
 
                     let stats = self
                         .usage_stats
@@ -732,7 +757,10 @@ impl AgentLabApp {
                 }
                 RuntimeEvent::TurnFailed { agent_id, error } => {
                     self.reply_offsets.remove(&agent_id);
-                    self.dispatch_guard.take_origin(agent_id);
+                    let origin = self.dispatch_guard.take_origin(agent_id);
+                    if let Some(kind) = crate::overseer::watch::WatchKind::from_turn_error(&error) {
+                        self.note_watch_event(agent_id, kind, origin.map_or(0, |o| o.depth));
+                    }
                     self.sim.record_status_changed(agent_id, &AgentStatus::Idle);
                     // Close any open streaming message first
                     if let Some(msgs) = self.messages.get_mut(&agent_id) {
@@ -890,6 +918,104 @@ impl AgentLabApp {
         self.pending_feedback.remove(&agent_id);
         self.reply_offsets.remove(&agent_id);
         self.action_log.retain(|e| e.actor != agent_id);
+        self.auto_watch.forget_agent(agent_id);
+    }
+
+    /// Queues an auto-watch event when a worker starts waiting for approval
+    /// (not again while it already waits).
+    fn note_entering_approval(&mut self, agent_id: Uuid, status: &AgentStatus) {
+        let AgentStatus::NeedsApproval { reason, .. } = status else {
+            return;
+        };
+        let already = matches!(
+            self.statuses.get(&agent_id),
+            Some(AgentStatus::NeedsApproval { .. })
+        );
+        if !already {
+            let depth = self.dispatch_guard.depth(agent_id);
+            self.note_watch_event(
+                agent_id,
+                crate::overseer::watch::WatchKind::NeedsApproval(reason.clone()),
+                depth,
+            );
+        }
+    }
+
+    /// Queues a worker event for its Lab's overseer when that Lab watches.
+    fn note_watch_event(&mut self, agent_id: Uuid, kind: crate::overseer::watch::WatchKind, depth: u8) {
+        use crate::overseer::watch::{should_watch, WatchEvent};
+        let Some(agent) = self.agents.iter().find(|a| a.id == agent_id) else {
+            return;
+        };
+        let Some(lab) = self.labs.iter().find(|l| l.id == agent.lab_id) else {
+            return;
+        };
+        if !should_watch(lab, agent, self.auto_watch_default) {
+            return;
+        }
+        let has_lo = self
+            .agents
+            .iter()
+            .any(|a| a.lab_id == lab.id && a.kind == crate::model::AgentKind::LabOverseer);
+        if !has_lo {
+            return;
+        }
+        let event = WatchEvent {
+            agent_id,
+            agent_name: agent.name.clone(),
+            kind,
+            depth,
+        };
+        self.auto_watch.record(lab.id, event, Instant::now());
+    }
+
+    /// Starts one overseer turn for each Lab whose auto-watch window closed.
+    fn poll_auto_watch(&mut self, now: Instant) {
+        use crate::overseer::watch::{compose_watch_prompt, Readiness};
+        if self.auto_watch.is_empty() {
+            return;
+        }
+        let mut watch = std::mem::take(&mut self.auto_watch);
+        let batches = watch.take_due(now, |lab_id| {
+            let Some(lab) = self.labs.iter().find(|l| l.id == lab_id) else {
+                return Readiness::Drop;
+            };
+            if !lab.effective_auto_watch(self.auto_watch_default) {
+                return Readiness::Drop;
+            }
+            let Some(lo) = self
+                .agents
+                .iter()
+                .find(|a| a.lab_id == lab_id && a.kind == crate::model::AgentKind::LabOverseer)
+            else {
+                return Readiness::Drop;
+            };
+            let busy = self.statuses.get(&lo.id).is_some_and(|s| {
+                s.is_busy() || matches!(s, AgentStatus::NeedsApproval { .. })
+            });
+            let terminal_open = self.terminals.get(&lo.id).is_some_and(|t| !t.has_exited());
+            if busy || terminal_open {
+                Readiness::Wait
+            } else {
+                Readiness::Ready
+            }
+        });
+        self.auto_watch = watch;
+        for batch in batches {
+            let Some(lo_id) = self
+                .agents
+                .iter()
+                .find(|a| a.lab_id == batch.lab_id && a.kind == crate::model::AgentKind::LabOverseer)
+                .map(|a| a.id)
+            else {
+                continue;
+            };
+            let origin = crate::overseer::guard::TaskOrigin {
+                sender: None,
+                depth: batch.depth.max(1),
+            };
+            self.start_turn(lo_id, compose_watch_prompt(&batch), None, origin);
+        }
     }
 
     /// A user prompt from the chat: a fresh chain (depth 0, no sender).
@@ -1119,6 +1245,7 @@ impl AgentLabApp {
     /// Drops a deleted Lab from memory: its agents, links, git status, and
     /// references held by workflows and open dialogs. The caller deletes the row.
     fn forget_lab(&mut self, lab_id: Uuid) {
+        self.auto_watch.forget_lab(lab_id);
         self.labs.retain(|l| l.id != lab_id);
         self.git_statuses.remove(&lab_id);
         self.links
@@ -1206,6 +1333,7 @@ impl eframe::App for AgentLabApp {
             self.theme_reapply = false;
             theme::apply_theme(ctx, &self.theme_config);
         }
+        self.poll_auto_watch(Instant::now());
 
         // 2. Step 2D simulation
         let now = Instant::now();

@@ -697,3 +697,152 @@ fn lab_overseer_reports_and_remembers_in_its_own_note_file() {
     assert!(std::fs::read_to_string(path).unwrap().contains("flaky test"));
     let _ = std::fs::remove_dir_all(fx.root.parent().unwrap());
 }
+
+// --- Phase 7: Lab Overseer auto-watch loop ---
+
+mod auto_watch {
+    use agent_lab::model::{AgentConfig, Lab, Provider};
+    use agent_lab::overseer::watch::{
+        compose_watch_prompt, should_watch, AutoWatch, Readiness, WatchEvent, WatchKind,
+        AUTO_WATCH_DEBOUNCE, MAX_EVENTS_PER_BATCH,
+    };
+    use std::path::PathBuf;
+    use std::time::{Duration, Instant};
+    use uuid::Uuid;
+
+    fn ev(agent: Uuid, kind: WatchKind, depth: u8) -> WatchEvent {
+        WatchEvent {
+            agent_id: agent,
+            agent_name: "Worker".into(),
+            kind,
+            depth,
+        }
+    }
+
+    #[test]
+    fn a_worker_failure_fires_one_lo_turn_after_the_debounce() {
+        let lab = Uuid::new_v4();
+        let worker = Uuid::new_v4();
+        let t0 = Instant::now();
+        let mut w = AutoWatch::default();
+        assert!(w.is_empty());
+        w.record(lab, ev(worker, WatchKind::Failed("exit 1".into()), 0), t0);
+        assert!(!w.is_empty());
+        // Not yet due.
+        let early = w.take_due(t0 + Duration::from_secs(5), |_| Readiness::Ready);
+        assert!(early.is_empty());
+        let due = w.take_due(t0 + AUTO_WATCH_DEBOUNCE, |_| Readiness::Ready);
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].lab_id, lab);
+        assert_eq!(due[0].events.len(), 1);
+        assert!(w.is_empty(), "a fired batch is consumed");
+        let prompt = compose_watch_prompt(&due[0]);
+        assert!(prompt.starts_with("[Auto-watch]"), "{prompt}");
+        assert!(prompt.contains("Worker") && prompt.contains("failed") && prompt.contains("exit 1"));
+    }
+
+    #[test]
+    fn events_inside_the_window_coalesce_into_one_batch() {
+        let lab = Uuid::new_v4();
+        let other_lab = Uuid::new_v4();
+        let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+        let t0 = Instant::now();
+        let mut w = AutoWatch::default();
+        w.record(lab, ev(a, WatchKind::Failed("boom".into()), 0), t0);
+        w.record(
+            lab,
+            ev(b, WatchKind::NeedsApproval("Bash rm".into()), 2),
+            t0 + Duration::from_secs(10),
+        );
+        w.record(
+            lab,
+            ev(a, WatchKind::TaskDone("all green".into()), 1),
+            t0 + Duration::from_secs(19),
+        );
+        w.record(other_lab, ev(a, WatchKind::Failed("x".into()), 0), t0 + Duration::from_secs(15));
+        // The window runs from the first event, so a steady stream cannot starve the LO.
+        let due = w.take_due(t0 + AUTO_WATCH_DEBOUNCE, |_| Readiness::Ready);
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].events.len(), 3);
+        assert_eq!(due[0].depth, 2, "batch depth is the deepest event's");
+        let prompt = compose_watch_prompt(&due[0]);
+        for needle in ["boom", "Bash rm", "all green"] {
+            assert!(prompt.contains(needle), "{prompt}");
+        }
+        // The other Lab's window is still open.
+        assert!(!w.is_empty());
+        let later = w.take_due(t0 + Duration::from_secs(35), |_| Readiness::Ready);
+        assert_eq!(later.len(), 1);
+        assert_eq!(later[0].lab_id, other_lab);
+    }
+
+    #[test]
+    fn a_busy_lo_defers_the_batch_and_a_disabled_lab_drops_it() {
+        let lab = Uuid::new_v4();
+        let worker = Uuid::new_v4();
+        let t0 = Instant::now();
+        let mut w = AutoWatch::default();
+        w.record(lab, ev(worker, WatchKind::Failed("e".into()), 0), t0);
+        let t1 = t0 + AUTO_WATCH_DEBOUNCE;
+        assert!(w.take_due(t1, |_| Readiness::Wait).is_empty());
+        assert!(!w.is_empty(), "kept while the LO is busy");
+        assert_eq!(w.take_due(t1 + Duration::from_secs(1), |_| Readiness::Ready).len(), 1);
+
+        w.record(lab, ev(worker, WatchKind::Failed("e".into()), 0), t1);
+        assert!(w.take_due(t1 + AUTO_WATCH_DEBOUNCE, |_| Readiness::Drop).is_empty());
+        assert!(w.is_empty(), "dropped once auto-watch is off");
+    }
+
+    #[test]
+    fn batches_are_capped_and_forgetting_clears_queues() {
+        let lab = Uuid::new_v4();
+        let gone = Uuid::new_v4();
+        let keep = Uuid::new_v4();
+        let t0 = Instant::now();
+        let mut w = AutoWatch::default();
+        w.record(lab, ev(gone, WatchKind::Failed("gone".into()), 0), t0);
+        w.forget_agent(gone);
+        assert!(w.is_empty(), "an emptied queue is removed");
+        w.record(lab, ev(gone, WatchKind::Failed("gone".into()), 0), t0);
+        for i in 0..(MAX_EVENTS_PER_BATCH + 5) {
+            w.record(lab, ev(keep, WatchKind::Failed(format!("e{i}")), 0), t0);
+        }
+        let due = w.take_due(t0 + AUTO_WATCH_DEBOUNCE, |_| Readiness::Ready);
+        assert_eq!(due[0].events.len(), MAX_EVENTS_PER_BATCH, "oldest dropped");
+        assert!(due[0].events.iter().all(|e| e.agent_id == keep));
+        assert!(
+            compose_watch_prompt(&due[0]).contains(&format!("e{}", MAX_EVENTS_PER_BATCH + 4)),
+            "newest kept"
+        );
+
+        w.record(lab, ev(keep, WatchKind::Failed("x".into()), 0), t0);
+        w.forget_lab(lab);
+        assert!(w.is_empty());
+    }
+
+    #[test]
+    fn only_workers_in_watching_standard_labs_are_watched() {
+        let mut lab = Lab::new("A", PathBuf::from("/tmp/a"), [0.0, 0.0]);
+        let worker = AgentConfig::new(lab.id, "W", "r", Provider::Agy);
+        let lo = AgentConfig::new_lab_overseer(lab.id, Provider::Claude);
+        assert!(should_watch(&lab, &worker, true));
+        assert!(!should_watch(&lab, &lo, true), "the LO's own events never trigger");
+        assert!(!should_watch(&lab, &worker, false), "global default off");
+        lab.auto_watch = Some(true);
+        assert!(should_watch(&lab, &worker, false), "per-Lab override on");
+        lab.auto_watch = Some(false);
+        assert!(!should_watch(&lab, &worker, true), "per-Lab override off");
+        let cmd = Lab::new_command_lab(PathBuf::from("/tmp"), [0.0, 0.0]);
+        let eo = AgentConfig::new_env_overseer(cmd.id, Provider::Claude);
+        assert!(!should_watch(&cmd, &eo, true));
+    }
+
+    #[test]
+    fn user_cancellations_are_not_failures() {
+        assert!(WatchKind::from_turn_error("Turn cancelled by user").is_none());
+        assert_eq!(
+            WatchKind::from_turn_error("claude exited with code 1"),
+            Some(WatchKind::Failed("claude exited with code 1".into()))
+        );
+    }
+}
