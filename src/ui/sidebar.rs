@@ -211,7 +211,12 @@ pub fn show_sidebar(
                     for run in runs.iter().take(5) {
                         ui.horizontal(|ui| {
                             let col = theme::run_status_color(run.status);
-                            ui.label(RichText::new(run.status.label()).size(10.5).color(col).strong());
+                            ui.label(
+                                RichText::new(run.status.label())
+                                    .size(10.5)
+                                    .color(col)
+                                    .strong(),
+                            );
                             ui.label(
                                 RichText::new(crate::runtime::protocol::truncate_str(
                                     &run.workflow_name,

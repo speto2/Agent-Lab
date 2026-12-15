@@ -157,7 +157,15 @@ pub fn show_world_canvas(
             labs_snapshot.get(&conduit.from_lab_id),
             labs_snapshot.get(&conduit.to_lab_id),
         ) {
-            draw_conduit(&painter, rect, camera, from_lab, to_lab, conduit, sim.elapsed);
+            draw_conduit(
+                &painter,
+                rect,
+                camera,
+                from_lab,
+                to_lab,
+                conduit,
+                sim.elapsed,
+            );
         }
     }
 
@@ -224,9 +232,17 @@ pub fn show_world_canvas(
                 Pos2::new(lab_rect.min.x + 4.0, lab_rect.min.y + 1.0),
                 Pos2::new(lab_rect.max.x - 4.0, lab_rect.min.y + 1.0),
             ],
-            Stroke::new((2.2 * camera.zoom).clamp(1.2, 3.0), accent.linear_multiply(0.85)),
+            Stroke::new(
+                (2.2 * camera.zoom).clamp(1.2, 3.0),
+                accent.linear_multiply(0.85),
+            ),
         );
-        draw_corner_brackets(&painter, lab_rect, (7.0 * camera.zoom).clamp(4.0, 10.0), pal.border_strong);
+        draw_corner_brackets(
+            &painter,
+            lab_rect,
+            (7.0 * camera.zoom).clamp(4.0, 10.0),
+            pal.border_strong,
+        );
 
         // Lab title & root folder path
         if camera.zoom >= 0.45 {
@@ -270,7 +286,15 @@ pub fn show_world_canvas(
         );
 
         if camera.zoom >= 0.55 {
-            draw_canvas_button(&painter, add_btn, "+ Agent", accent, pointer_pos, camera.zoom, &pal);
+            draw_canvas_button(
+                &painter,
+                add_btn,
+                "+ Agent",
+                accent,
+                pointer_pos,
+                camera.zoom,
+                &pal,
+            );
             draw_canvas_button(
                 &painter,
                 edit_btn,
@@ -358,9 +382,19 @@ pub fn show_world_canvas(
                 ),
             );
             let srect = Rect::from_min_max(smin, smax);
-            let is_active = active_stations.iter().any(|k| station_matches(k, &station.kind));
+            let is_active = active_stations
+                .iter()
+                .any(|k| station_matches(k, &station.kind));
 
-            draw_station(&painter, srect, station, is_active, accent, camera.zoom, &pal);
+            draw_station(
+                &painter,
+                srect,
+                station,
+                is_active,
+                accent,
+                camera.zoom,
+                &pal,
+            );
 
             if let Some(p) = pointer_pos {
                 if srect.contains(p) {
@@ -372,10 +406,9 @@ pub fn show_world_canvas(
         // Draw Agent Avatars inside this Lab
         for agent in &lab_agents {
             let sim_state = sim.agents.get(&agent.id);
-            let local_pos = sim_state.map(|s| s.local_pos).unwrap_or([
-                lab.canvas_size[0] * 0.5,
-                lab.canvas_size[1] * 0.5,
-            ]);
+            let local_pos = sim_state
+                .map(|s| s.local_pos)
+                .unwrap_or([lab.canvas_size[0] * 0.5, lab.canvas_size[1] * 0.5]);
             let bob = sim_state
                 .map(|s| s.bob_phase.sin() * 2.4 * camera.zoom)
                 .unwrap_or(0.0);
@@ -529,13 +562,22 @@ pub fn show_world_canvas(
                     .unwrap_or([260.0, 180.0]);
                 let s0 = camera.world_to_screen(
                     rect,
-                    Pos2::new(from_lab.canvas_pos[0] + a_pos[0], from_lab.canvas_pos[1] + a_pos[1]),
+                    Pos2::new(
+                        from_lab.canvas_pos[0] + a_pos[0],
+                        from_lab.canvas_pos[1] + a_pos[1],
+                    ),
                 );
                 let s3 = camera.world_to_screen(
                     rect,
-                    Pos2::new(to_lab.canvas_pos[0] + b_pos[0], to_lab.canvas_pos[1] + b_pos[1]),
+                    Pos2::new(
+                        to_lab.canvas_pos[0] + b_pos[0],
+                        to_lab.canvas_pos[1] + b_pos[1],
+                    ),
                 );
-                let mid = Pos2::new((s0.x + s3.x) * 0.5, (s0.y + s3.y) * 0.5 - 35.0 * camera.zoom);
+                let mid = Pos2::new(
+                    (s0.x + s3.x) * 0.5,
+                    (s0.y + s3.y) * 0.5 - 35.0 * camera.zoom,
+                );
                 (s0, mid, mid, s3)
             } else {
                 conduit_bezier_points(rect, camera, from_lab, to_lab)
@@ -565,7 +607,9 @@ pub fn show_world_canvas(
     }
 
     // 5. Minimap overlay in bottom-right corner
-    draw_minimap(ui, &painter, rect, camera, labs, agents, statuses, &conduits, &pal);
+    draw_minimap(
+        ui, &painter, rect, camera, labs, agents, statuses, &conduits, &pal,
+    );
 
     // 6. Floating canvas legend & zoom badge in bottom-left
     draw_canvas_hud(&painter, rect, camera, labs.len(), conduits.len(), &pal);
@@ -597,7 +641,10 @@ fn station_tooltip(st: &StationLayout) -> String {
         StationKind::Folder(p) => format!("Connected Folder ({})\n{}", st.sublabel, p.display()),
         StationKind::Mcp(name) => {
             let status_s = st.status_dot.map(|s| s.label()).unwrap_or("Configured");
-            format!("MCP / Service: {}\nProvider: {} · {}", name, st.sublabel, status_s)
+            format!(
+                "MCP / Service: {}\nProvider: {} · {}",
+                name, st.sublabel, status_s
+            )
         }
         StationKind::ToolCode => "Code & File Editing Workbench".to_string(),
         StationKind::ToolTerminal => "Terminal / Shell Command Workbench".to_string(),
@@ -714,7 +761,10 @@ fn draw_canvas_button(
     painter.rect_stroke(
         rect,
         CornerRadius::same(3),
-        Stroke::new(1.0_f32, accent.linear_multiply(if hovered { 0.9 } else { 0.48 })),
+        Stroke::new(
+            1.0_f32,
+            accent.linear_multiply(if hovered { 0.9 } else { 0.48 }),
+        ),
         egui::StrokeKind::Inside,
     );
     painter.text(
@@ -761,7 +811,12 @@ fn draw_station(
 
     let rad = (3.5 * zoom).clamp(2.0, 5.0) as u8;
     painter.rect_filled(rect, CornerRadius::same(rad), fill);
-    painter.rect_stroke(rect, CornerRadius::same(rad), border, egui::StrokeKind::Inside);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(rad),
+        border,
+        egui::StrokeKind::Inside,
+    );
 
     if zoom < 0.48 {
         return;
@@ -779,7 +834,11 @@ fn draw_station(
                 Pos2::new(gx + 3.0 * zoom, gy + 1.0 * zoom),
                 Vec2::new(9.0 * zoom, 7.0 * zoom),
             );
-            painter.rect_filled(icon_rect, CornerRadius::same(1), lab_accent.linear_multiply(0.8));
+            painter.rect_filled(
+                icon_rect,
+                CornerRadius::same(1),
+                lab_accent.linear_multiply(0.8),
+            );
             let label = crate::runtime::protocol::truncate_str(&station.label, 12);
             painter.text(
                 Pos2::new(rect.min.x + 19.0 * zoom, rect.center().y),
@@ -897,7 +956,10 @@ fn draw_agent_avatar(
             let pts: Vec<Pos2> = (0..6)
                 .map(|i| {
                     let a = (i as f32) * std::f32::consts::TAU / 6.0 - std::f32::consts::FRAC_PI_6;
-                    Pos2::new(center.x + a.cos() * radius * 1.08, center.y + a.sin() * radius * 1.08)
+                    Pos2::new(
+                        center.x + a.cos() * radius * 1.08,
+                        center.y + a.sin() * radius * 1.08,
+                    )
                 })
                 .collect();
             painter.add(egui::Shape::convex_polygon(pts, body_col, stroke));
@@ -963,7 +1025,12 @@ fn draw_agent_avatar(
         painter.rect_filled(
             pill_rect,
             CornerRadius::same(4),
-            Color32::from_rgba_unmultiplied(pal.bg_panel.r(), pal.bg_panel.g(), pal.bg_panel.b(), 238),
+            Color32::from_rgba_unmultiplied(
+                pal.bg_panel.r(),
+                pal.bg_panel.g(),
+                pal.bg_panel.b(),
+                238,
+            ),
         );
         painter.rect_stroke(
             pill_rect,
@@ -1002,7 +1069,10 @@ fn conduit_bezier_points(
     let (w0, dir0, w3, dir3) = if dx.abs() >= dy.abs() {
         if dx >= 0.0 {
             (
-                Pos2::new(from_lab.canvas_pos[0] + from_lab.canvas_size[0], from_center.y),
+                Pos2::new(
+                    from_lab.canvas_pos[0] + from_lab.canvas_size[0],
+                    from_center.y,
+                ),
                 Vec2::new(1.0, 0.0),
                 Pos2::new(to_lab.canvas_pos[0], to_center.y),
                 Vec2::new(-1.0, 0.0),
@@ -1017,7 +1087,10 @@ fn conduit_bezier_points(
         }
     } else if dy >= 0.0 {
         (
-            Pos2::new(from_center.x, from_lab.canvas_pos[1] + from_lab.canvas_size[1]),
+            Pos2::new(
+                from_center.x,
+                from_lab.canvas_pos[1] + from_lab.canvas_size[1],
+            ),
             Vec2::new(0.0, 1.0),
             Pos2::new(to_center.x, to_lab.canvas_pos[1]),
             Vec2::new(0.0, -1.0),
@@ -1109,7 +1182,10 @@ fn draw_conduit(
         let mid = eval_cubic(p0, p1, p2, p3, 0.5);
         let label = crate::runtime::protocol::truncate_str(&conduit.label, 24);
         let pill_w = ((label.len() as f32) * 5.8 + 14.0) * camera.zoom;
-        let pill_rect = Rect::from_center_size(mid, Vec2::new(pill_w.max(60.0 * camera.zoom), 18.0 * camera.zoom));
+        let pill_rect = Rect::from_center_size(
+            mid,
+            Vec2::new(pill_w.max(60.0 * camera.zoom), 18.0 * camera.zoom),
+        );
         painter.rect_filled(pill_rect, CornerRadius::same(4), pal.bg_panel);
         painter.rect_stroke(
             pill_rect,
@@ -1168,7 +1244,10 @@ fn draw_minimap(
 ) {
     let mm_size = Vec2::new(172.0, 112.0);
     let mm_rect = Rect::from_min_size(
-        Pos2::new(viewport.max.x - mm_size.x - 14.0, viewport.max.y - mm_size.y - 14.0),
+        Pos2::new(
+            viewport.max.x - mm_size.x - 14.0,
+            viewport.max.y - mm_size.y - 14.0,
+        ),
         mm_size,
     );
 
@@ -1211,7 +1290,10 @@ fn draw_minimap(
     let scale = (inner.width() / world_w).min(inner.height() / world_h);
 
     let to_mm = |wx: f32, wy: f32| -> Pos2 {
-        Pos2::new(inner.min.x + (wx - min_x) * scale, inner.min.y + (wy - min_y) * scale)
+        Pos2::new(
+            inner.min.x + (wx - min_x) * scale,
+            inner.min.y + (wy - min_y) * scale,
+        )
     };
 
     // Draw conduits on minimap
@@ -1253,7 +1335,9 @@ fn draw_minimap(
 
         let busy_count = agents
             .iter()
-            .filter(|a| a.lab_id == lab.id && statuses.get(&a.id).map(|s| s.is_busy()).unwrap_or(false))
+            .filter(|a| {
+                a.lab_id == lab.id && statuses.get(&a.id).map(|s| s.is_busy()).unwrap_or(false)
+            })
             .count();
         if busy_count > 0 {
             painter.circle_filled(r.center(), 2.8, pal.color_running);
@@ -1263,8 +1347,8 @@ fn draw_minimap(
     // Draw current viewport rect on minimap
     let vp_w0 = camera.screen_to_world(viewport, viewport.min);
     let vp_w1 = camera.screen_to_world(viewport, viewport.max);
-    let vp_mm = Rect::from_min_max(to_mm(vp_w0.x, vp_w0.y), to_mm(vp_w1.x, vp_w1.y))
-        .intersect(mm_rect);
+    let vp_mm =
+        Rect::from_min_max(to_mm(vp_w0.x, vp_w0.y), to_mm(vp_w1.x, vp_w1.y)).intersect(mm_rect);
     painter.rect_stroke(
         vp_mm,
         CornerRadius::same(2),
@@ -1273,7 +1357,11 @@ fn draw_minimap(
     );
 
     // Click minimap to jump camera
-    let mm_resp = ui.interact(mm_rect, egui::Id::new("world_minimap"), Sense::click_and_drag());
+    let mm_resp = ui.interact(
+        mm_rect,
+        egui::Id::new("world_minimap"),
+        Sense::click_and_drag(),
+    );
     if (mm_resp.clicked() || mm_resp.dragged()) && mm_resp.interact_pointer_pos().is_some() {
         let p = mm_resp.interact_pointer_pos().unwrap();
         let wx = min_x + (p.x - inner.min.x) / scale;

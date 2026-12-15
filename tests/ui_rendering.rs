@@ -189,8 +189,16 @@ fn contrast_ratio(a: egui::Color32, b: egui::Color32) -> f64 {
 #[test]
 fn default_observatory_void_theme_meets_brief_and_wcag_aa_without_glare() {
     let cfg = ThemeConfig::default();
-    assert_eq!(cfg.canvas_bg, [0, 0, 0], "main window background must default to void black");
-    assert_eq!(cfg.pane_bg, [0, 0, 0], "pane background must default to void black");
+    assert_eq!(
+        cfg.canvas_bg,
+        [0, 0, 0],
+        "main window background must default to void black"
+    );
+    assert_eq!(
+        cfg.pane_bg,
+        [0, 0, 0],
+        "pane background must default to void black"
+    );
     assert!(
         cfg.grid_color[1] > cfg.grid_color[0] * 2 && cfg.grid_color[1] > cfg.grid_color[2],
         "canvas grid must default to terminal green"
@@ -227,7 +235,11 @@ fn theme_config_persists_in_sqlite_and_renders_canvas_sidebar_and_dialog() {
     let mut theme_cfg = ThemeConfig::default();
     theme::apply_theme(&ctx, &theme_cfg);
 
-    let mut labs = vec![Lab::new("Observatory Lab", PathBuf::from("/tmp"), [40.0, 40.0])];
+    let mut labs = vec![Lab::new(
+        "Observatory Lab",
+        PathBuf::from("/tmp"),
+        [40.0, 40.0],
+    )];
     let agent = AgentConfig::new(labs[0].id, "Nova", "Engineer", Provider::Agy);
     let agents = vec![agent.clone()];
     let mut statuses = HashMap::new();
@@ -267,7 +279,10 @@ fn theme_config_persists_in_sqlite_and_renders_canvas_sidebar_and_dialog() {
     });
 
     let clipped = ctx.tessellate(full_output.shapes, full_output.pixels_per_point);
-    assert!(!clipped.is_empty(), "redesigned workspace should emit render primitives");
+    assert!(
+        !clipped.is_empty(),
+        "redesigned workspace should emit render primitives"
+    );
     for prim in clipped {
         assert!(prim.clip_rect.is_finite());
         if let egui::epaint::Primitive::Mesh(mesh) = prim.primitive {

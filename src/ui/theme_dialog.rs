@@ -111,7 +111,10 @@ pub fn show_theme_dialog(
 
                     ui.label("Grid Reticles (+):");
                     if ui
-                        .checkbox(&mut config.show_grid_reticles, "Show at major intersections")
+                        .checkbox(
+                            &mut config.show_grid_reticles,
+                            "Show at major intersections",
+                        )
                         .changed()
                     {
                         config.preset_name = "Custom".to_string();

@@ -525,8 +525,10 @@ fn show_history_view(
     egui::ScrollArea::vertical().show(ui, |ui| {
         if runs.is_empty() {
             ui.label(
-                RichText::new("No workflow runs yet. Trigger a workflow from the Builder or Sidebar.")
-                    .color(pal.text_muted),
+                RichText::new(
+                    "No workflow runs yet. Trigger a workflow from the Builder or Sidebar.",
+                )
+                .color(pal.text_muted),
             );
             return;
         }
@@ -560,10 +562,7 @@ fn show_history_view(
                                 &format!("Step {} · {}", sr.order, sr.status.label()),
                                 theme::run_status_color(sr.status),
                             );
-                            if ui
-                                .link(agent_label(sr.agent_id, agents, labs))
-                                .clicked()
-                            {
+                            if ui.link(agent_label(sr.agent_id, agents, labs)).clicked() {
                                 actions.push(WorkflowPanelAction::OpenAgent(sr.agent_id));
                             }
                             if sr.tokens_used > 0 {

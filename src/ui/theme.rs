@@ -303,8 +303,12 @@ pub fn apply_theme(ctx: &egui::Context, config: &ThemeConfig) {
     visuals.widgets.open.fg_stroke = Stroke::new(1.0_f32, p.text_primary);
     visuals.widgets.open.corner_radius = CornerRadius::same(4);
 
-    visuals.selection.bg_fill =
-        Color32::from_rgba_unmultiplied(p.accent_brand.r(), p.accent_brand.g(), p.accent_brand.b(), 48);
+    visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(
+        p.accent_brand.r(),
+        p.accent_brand.g(),
+        p.accent_brand.b(),
+        48,
+    );
     visuals.selection.stroke = Stroke::new(1.0_f32, p.accent_brand);
     visuals.hyperlink_color = p.color_thinking;
     visuals.warn_fg_color = p.color_warn;
@@ -322,9 +326,15 @@ pub fn blend(a: Color32, b: Color32, t: f32) -> Color32 {
     let t = t.clamp(0.0, 1.0);
     let inv = 1.0 - t;
     Color32::from_rgb(
-        (a.r() as f32 * inv + b.r() as f32 * t).round().clamp(0.0, 255.0) as u8,
-        (a.g() as f32 * inv + b.g() as f32 * t).round().clamp(0.0, 255.0) as u8,
-        (a.b() as f32 * inv + b.b() as f32 * t).round().clamp(0.0, 255.0) as u8,
+        (a.r() as f32 * inv + b.r() as f32 * t)
+            .round()
+            .clamp(0.0, 255.0) as u8,
+        (a.g() as f32 * inv + b.g() as f32 * t)
+            .round()
+            .clamp(0.0, 255.0) as u8,
+        (a.b() as f32 * inv + b.b() as f32 * t)
+            .round()
+            .clamp(0.0, 255.0) as u8,
     )
 }
 

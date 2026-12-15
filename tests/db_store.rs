@@ -10,7 +10,11 @@ fn sqlite_store_round_trip_crud() {
     let store = Store::open_in_memory().expect("open in-memory db");
 
     let lab_a = Lab::new("Backend Lab", PathBuf::from("/tmp/backend"), [100.0, 100.0]);
-    let lab_b = Lab::new("Frontend Lab", PathBuf::from("/tmp/frontend"), [700.0, 100.0]);
+    let lab_b = Lab::new(
+        "Frontend Lab",
+        PathBuf::from("/tmp/frontend"),
+        [700.0, 100.0],
+    );
     store.upsert_lab(&lab_a).unwrap();
     store.upsert_lab(&lab_b).unwrap();
 
@@ -100,7 +104,13 @@ fn delete_lab_removes_agent_messages_and_usage_stats() {
             .unwrap();
     }
     store
-        .upsert_link(&LabLink::new(lab.id, other.id, LinkKind::Manual, "x", false))
+        .upsert_link(&LabLink::new(
+            lab.id,
+            other.id,
+            LinkKind::Manual,
+            "x",
+            false,
+        ))
         .unwrap();
 
     store.delete_lab(lab.id).unwrap();
@@ -174,7 +184,8 @@ fn migrations_add_columns_once_and_skip_already_applied_steps() {
     let conn = Connection::open_in_memory().unwrap();
     conn.execute_batch("CREATE TABLE agents (id TEXT PRIMARY KEY);")
         .unwrap();
-    conn.execute("INSERT INTO agents (id) VALUES ('a1')", []).unwrap();
+    conn.execute("INSERT INTO agents (id) VALUES ('a1')", [])
+        .unwrap();
 
     let migrations: &[Migration] = &[
         |_c| Ok(()),
@@ -222,5 +233,8 @@ fn failed_migration_rolls_back_and_keeps_last_good_version() {
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(half_done, 0, "failed migration must roll back its partial changes");
+    assert_eq!(
+        half_done, 0,
+        "failed migration must roll back its partial changes"
+    );
 }

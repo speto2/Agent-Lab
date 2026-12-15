@@ -245,7 +245,10 @@ pub enum AgentStatus {
 
 impl AgentStatus {
     pub fn is_busy(&self) -> bool {
-        matches!(self, AgentStatus::Thinking | AgentStatus::RunningTool { .. })
+        matches!(
+            self,
+            AgentStatus::Thinking | AgentStatus::RunningTool { .. }
+        )
     }
 
     pub fn short_text(&self) -> String {

@@ -460,7 +460,10 @@ impl AgentLabApp {
 
     fn suggested_new_lab_pos(&self) -> [f32; 2] {
         if let Some(last) = self.labs.last() {
-            [last.canvas_pos[0] + last.canvas_size[0] + 90.0, last.canvas_pos[1]]
+            [
+                last.canvas_pos[0] + last.canvas_size[0] + 90.0,
+                last.canvas_pos[1],
+            ]
         } else {
             [80.0, 90.0]
         }
@@ -492,7 +495,8 @@ impl eframe::App for AgentLabApp {
         );
 
         // Request smooth animation repaints (60fps when active/animating, ~30fps calm idle breathing)
-        let any_active = self.statuses.values().any(|s| s.is_busy()) || !self.sim.packets.is_empty();
+        let any_active =
+            self.statuses.values().any(|s| s.is_busy()) || !self.sim.packets.is_empty();
         if any_active {
             ctx.request_repaint_after(Duration::from_millis(16));
         } else {
@@ -513,7 +517,8 @@ impl eframe::App for AgentLabApp {
         for act in top_actions {
             match act {
                 TopBarAction::NewLab => {
-                    let default_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+                    let default_dir =
+                        std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
                     self.lab_dialog = Some(LabDialogState::new_lab(
                         self.suggested_new_lab_pos(),
                         default_dir,
@@ -631,7 +636,8 @@ impl eframe::App for AgentLabApp {
                             }
                         }
                         CanvasAction::OpenConnectLabs => {
-                            self.connect_labs_dialog = Some(ConnectLabsDialogState::new(&self.labs));
+                            self.connect_labs_dialog =
+                                Some(ConnectLabsDialogState::new(&self.labs));
                         }
                     }
                 }

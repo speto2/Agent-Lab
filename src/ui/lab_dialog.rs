@@ -333,16 +333,17 @@ pub fn show_lab_dialog(
                     .max_height(260.0)
                     .show(ui, |ui| {
                         if subdirs.is_empty() {
-                            ui.label(
-                                RichText::new("(No subdirectories)").color(pal.text_muted),
-                            );
+                            ui.label(RichText::new("(No subdirectories)").color(pal.text_muted));
                         }
                         for dir in subdirs {
                             let name = dir
                                 .file_name()
                                 .map(|n| n.to_string_lossy().to_string())
                                 .unwrap_or_else(|| dir.display().to_string());
-                            if ui.selectable_label(false, format!("[DIR] {}", name)).clicked() {
+                            if ui
+                                .selectable_label(false, format!("[DIR] {}", name))
+                                .clicked()
+                            {
                                 picker.current_dir = dir;
                             }
                         }
@@ -543,10 +544,8 @@ pub fn show_add_agent_dialog(
                         for c in theme::AVATAR_COLOR_PALETTE {
                             let col = theme::rgb(c);
                             let selected = state.agent.avatar_color == c;
-                            let (r, resp) = ui.allocate_exact_size(
-                                egui::vec2(18.0, 18.0),
-                                egui::Sense::click(),
-                            );
+                            let (r, resp) = ui
+                                .allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::click());
                             ui.painter().circle_filled(r.center(), 7.5, col);
                             if selected {
                                 ui.painter().circle_stroke(
@@ -575,7 +574,10 @@ pub fn show_add_agent_dialog(
             ui.horizontal(|ui| {
                 let valid = !state.agent.name.trim().is_empty();
                 if ui
-                    .add_enabled(valid, egui::Button::new(RichText::new("Create Agent").strong()))
+                    .add_enabled(
+                        valid,
+                        egui::Button::new(RichText::new("Create Agent").strong()),
+                    )
                     .clicked()
                 {
                     action = Some(AddAgentAction::Create(state.agent.clone()));
@@ -644,7 +646,12 @@ pub fn show_connect_labs_dialog(
                         .color(pal.text_muted),
                 );
             } else {
-                ui.label(RichText::new("CREATE NEW CONNECTION").size(11.0).strong().color(pal.text_muted));
+                ui.label(
+                    RichText::new("CREATE NEW CONNECTION")
+                        .size(11.0)
+                        .strong()
+                        .color(pal.text_muted),
+                );
                 ui.add_space(4.0);
                 egui::Grid::new("connect_labs_grid")
                     .num_columns(2)
@@ -660,7 +667,11 @@ pub fn show_connect_labs_dialog(
                             .selected_text(from_name)
                             .show_ui(ui, |ui| {
                                 for l in labs {
-                                    ui.selectable_value(&mut state.from_lab_id, Some(l.id), &l.name);
+                                    ui.selectable_value(
+                                        &mut state.from_lab_id,
+                                        Some(l.id),
+                                        &l.name,
+                                    );
                                 }
                             });
                         ui.end_row();
@@ -732,37 +743,39 @@ pub fn show_connect_labs_dialog(
             ui.add_space(4.0);
 
             let conduits = derive_effective_conduits(labs, agents, links, workflows);
-            egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
-                if conduits.is_empty() {
-                    ui.label(
-                        RichText::new("No cross-Lab connections yet.").color(pal.text_muted),
-                    );
-                }
-                for c in conduits {
-                    let from_name = labs
-                        .iter()
-                        .find(|l| l.id == c.from_lab_id)
-                        .map(|l| l.name.as_str())
-                        .unwrap_or("?");
-                    let to_name = labs
-                        .iter()
-                        .find(|l| l.id == c.to_lab_id)
-                        .map(|l| l.name.as_str())
-                        .unwrap_or("?");
+            egui::ScrollArea::vertical()
+                .max_height(180.0)
+                .show(ui, |ui| {
+                    if conduits.is_empty() {
+                        ui.label(
+                            RichText::new("No cross-Lab connections yet.").color(pal.text_muted),
+                        );
+                    }
+                    for c in conduits {
+                        let from_name = labs
+                            .iter()
+                            .find(|l| l.id == c.from_lab_id)
+                            .map(|l| l.name.as_str())
+                            .unwrap_or("?");
+                        let to_name = labs
+                            .iter()
+                            .find(|l| l.id == c.to_lab_id)
+                            .map(|l| l.name.as_str())
+                            .unwrap_or("?");
 
-                    ui.horizontal(|ui| {
-                        theme::pill(ui, c.kind.label(), theme::link_color(c.kind));
-                        ui.label(format!("{} -> {} ({})", from_name, to_name, c.label));
-                        if let Some(id) = c.id {
-                            if ui.small_button("Remove").clicked() {
-                                action = Some(ConnectLabsAction::DeleteLink(id));
+                        ui.horizontal(|ui| {
+                            theme::pill(ui, c.kind.label(), theme::link_color(c.kind));
+                            ui.label(format!("{} -> {} ({})", from_name, to_name, c.label));
+                            if let Some(id) = c.id {
+                                if ui.small_button("Remove").clicked() {
+                                    action = Some(ConnectLabsAction::DeleteLink(id));
+                                }
+                            } else {
+                                ui.label(RichText::new("auto").size(10.0).color(pal.text_muted));
                             }
-                        } else {
-                            ui.label(RichText::new("auto").size(10.0).color(pal.text_muted));
-                        }
-                    });
-                }
-            });
+                        });
+                    }
+                });
         });
 
     if !open && action.is_none() {

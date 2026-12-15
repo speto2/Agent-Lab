@@ -23,7 +23,8 @@ pub struct TurnRequest {
 
 impl TurnRequest {
     pub fn effective_permission_mode(&self) -> PermissionMode {
-        self.permission_override.unwrap_or(self.agent.permission_mode)
+        self.permission_override
+            .unwrap_or(self.agent.permission_mode)
     }
 
     /// Deduplicated `--add-dir` paths that exist on disk and are distinct from `lab.root_path`.
@@ -193,7 +194,10 @@ pub fn classify_tool_station(
     let args_lower = args_text.to_lowercase();
     if lower.contains("git")
         || ((lower.contains("bash") || lower.contains("command") || lower.contains("shell"))
-            && (args_lower.contains("\"git ") || args_lower.contains("git status") || args_lower.contains("git diff") || args_lower.contains("git commit")))
+            && (args_lower.contains("\"git ")
+                || args_lower.contains("git status")
+                || args_lower.contains("git diff")
+                || args_lower.contains("git commit")))
     {
         return StationKind::ToolGit;
     }
@@ -295,10 +299,7 @@ fn collect_path_strings(val: &Value, out: &mut Vec<String>) {
         Value::Object(map) => {
             for (k, v) in map {
                 let kl = k.to_lowercase();
-                if (kl.contains("path")
-                    || kl.contains("file")
-                    || kl.contains("dir")
-                    || kl == "cwd")
+                if (kl.contains("path") || kl.contains("file") || kl.contains("dir") || kl == "cwd")
                     && v.is_string()
                 {
                     if let Some(s) = v.as_str() {
@@ -508,10 +509,7 @@ pub fn parse_stream_json_line(line: &str) -> Vec<ParsedStreamItem> {
                 .and_then(|x| x.as_str())
                 .unwrap_or("call")
                 .to_string();
-            let is_err = v
-                .get("is_error")
-                .and_then(|x| x.as_bool())
-                .unwrap_or(false)
+            let is_err = v.get("is_error").and_then(|x| x.as_bool()).unwrap_or(false)
                 || v.get("status").and_then(|x| x.as_str()) == Some("error");
             let summary = extract_tool_result_text(v.get("output").or_else(|| v.get("content")));
             if is_err && looks_like_permission_block(&summary) {
@@ -622,10 +620,7 @@ fn parse_result_object(v: &Value) -> ParsedStreamItem {
         .and_then(|x| x.as_str())
         .filter(|s| !s.is_empty())
         .map(|s| s.to_string());
-    let is_error = v
-        .get("is_error")
-        .and_then(|x| x.as_bool())
-        .unwrap_or(false)
+    let is_error = v.get("is_error").and_then(|x| x.as_bool()).unwrap_or(false)
         || matches!(
             v.get("subtype").and_then(|x| x.as_str()),
             Some("error" | "error_during_execution" | "error_max_turns")
@@ -638,7 +633,11 @@ fn parse_result_object(v: &Value) -> ParsedStreamItem {
     let duration_secs = v
         .get("duration_seconds")
         .and_then(|x| x.as_f64())
-        .or_else(|| v.get("duration_ms").and_then(|x| x.as_f64()).map(|ms| ms / 1000.0))
+        .or_else(|| {
+            v.get("duration_ms")
+                .and_then(|x| x.as_f64())
+                .map(|ms| ms / 1000.0)
+        })
         .unwrap_or(0.0);
 
     let usage = parse_usage_obj(v.get("usage"));
@@ -719,7 +718,9 @@ pub fn looks_like_permission_block(text: &str) -> bool {
 }
 
 fn parse_rate_limit_event(v: &Value) -> Option<ClaudeRateLimitWindow> {
-    let info = v.get("rate_limit_info").or_else(|| v.get("rateLimitInfo"))?;
+    let info = v
+        .get("rate_limit_info")
+        .or_else(|| v.get("rateLimitInfo"))?;
     let window = info
         .get("rateLimitType")
         .or_else(|| info.get("rate_limit_type"))

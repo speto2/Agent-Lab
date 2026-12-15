@@ -139,7 +139,8 @@ impl WorldSim {
 
             let seed = (agent.id.as_u128() % 997) as f32;
             let state = self.agents.entry(agent.id).or_insert_with(|| {
-                let start = find_station_anchor(stations, &StationKind::IdleLounge, lab.canvas_size);
+                let start =
+                    find_station_anchor(stations, &StationKind::IdleLounge, lab.canvas_size);
                 let offset = slot_offset(idx);
                 AgentSimState {
                     local_pos: [start[0] + offset[0], start[1] + offset[1]],
@@ -167,10 +168,10 @@ impl WorldSim {
                 state.roam_timer -= dt;
                 if state.roam_timer <= 0.0 {
                     state.roam_timer = 3.5 + ((self.elapsed * 13.7 + seed).sin().abs() * 4.5);
-                    let rx = ((self.elapsed * 0.73 + seed * 1.17).sin() * 0.5 + 0.5)
-                        .clamp(0.12, 0.88);
-                    let ry = ((self.elapsed * 0.51 + seed * 2.31).cos() * 0.5 + 0.5)
-                        .clamp(0.18, 0.86);
+                    let rx =
+                        ((self.elapsed * 0.73 + seed * 1.17).sin() * 0.5 + 0.5).clamp(0.12, 0.88);
+                    let ry =
+                        ((self.elapsed * 0.51 + seed * 2.31).cos() * 0.5 + 0.5).clamp(0.18, 0.86);
                     state.target_pos = [
                         arena_min_x + rx * (arena_max_x - arena_min_x),
                         arena_min_y + ry * (arena_max_y - arena_min_y),

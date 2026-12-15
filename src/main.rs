@@ -46,6 +46,12 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "Agent Lab",
         native_options,
-        Box::new(move |_cc| Ok(Box::new(AgentLabApp::new(store, runtime, scheduler_enabled)))),
+        Box::new(move |_cc| {
+            Ok(Box::new(AgentLabApp::new(
+                store,
+                runtime,
+                scheduler_enabled,
+            )))
+        }),
     )
 }

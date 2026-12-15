@@ -77,8 +77,11 @@ async fn executes_cross_lab_two_step_handoff_workflow() {
     let mut wf = Workflow::new("Cross-Lab Pipeline");
     wf.steps
         .push(WorkflowStep::new(1, agent_a.id, "Analyze {{input}}"));
-    wf.steps
-        .push(WorkflowStep::new(2, agent_b.id, "Implement: {{prev.output}}"));
+    wf.steps.push(WorkflowStep::new(
+        2,
+        agent_b.id,
+        "Implement: {{prev.output}}",
+    ));
     store.upsert_workflow(&wf).unwrap();
 
     let (tx, mut rx) = mpsc::unbounded_channel();
@@ -94,7 +97,10 @@ async fn executes_cross_lab_two_step_handoff_workflow() {
 
     assert_eq!(run.status, RunStatus::Succeeded);
     assert_eq!(run.step_runs.len(), 2);
-    assert_eq!(run.step_runs[0].output, "[Planner processed]: Analyze auth module");
+    assert_eq!(
+        run.step_runs[0].output,
+        "[Planner processed]: Analyze auth module"
+    );
     assert_eq!(
         run.step_runs[1].output,
         "[Builder processed]: Implement: [Planner processed]: Analyze auth module"
@@ -170,13 +176,25 @@ async fn failed_step_aborts_run_and_cancels_remaining_steps() {
         }
     });
     let (tx, _rx) = mpsc::unbounded_channel();
-    let run = execute_workflow(wf, String::new(), "Test".into(), store.clone(), Arc::new(fail_second), tx).await;
+    let run = execute_workflow(
+        wf,
+        String::new(),
+        "Test".into(),
+        store.clone(),
+        Arc::new(fail_second),
+        tx,
+    )
+    .await;
 
     assert_eq!(run.status, RunStatus::Failed);
     let statuses: Vec<RunStatus> = run.step_runs.iter().map(|s| s.status).collect();
     assert_eq!(
         statuses,
-        vec![RunStatus::Succeeded, RunStatus::Failed, RunStatus::Cancelled]
+        vec![
+            RunStatus::Succeeded,
+            RunStatus::Failed,
+            RunStatus::Cancelled
+        ]
     );
     assert_eq!(run.step_runs[1].error.as_deref(), Some("boom"));
 
@@ -222,7 +240,15 @@ async fn step_for_deleted_agent_fails_with_clear_error() {
     store.delete_agent(agents[0].id).unwrap();
 
     let (tx, _rx) = mpsc::unbounded_channel();
-    let run = execute_workflow(wf, String::new(), "Test".into(), store, Arc::new(MockExecutor), tx).await;
+    let run = execute_workflow(
+        wf,
+        String::new(),
+        "Test".into(),
+        store,
+        Arc::new(MockExecutor),
+        tx,
+    )
+    .await;
 
     assert_eq!(run.status, RunStatus::Failed);
     assert!(run.step_runs[0]
@@ -259,7 +285,15 @@ async fn edits_made_during_a_run_are_not_overwritten() {
         Ok("done".to_string())
     });
     let (tx, _rx) = mpsc::unbounded_channel();
-    execute_workflow(wf, String::new(), "Test".into(), store.clone(), Arc::new(exec), tx).await;
+    execute_workflow(
+        wf,
+        String::new(),
+        "Test".into(),
+        store.clone(),
+        Arc::new(exec),
+        tx,
+    )
+    .await;
 
     let after = store.load_all_workflows().unwrap();
     assert_eq!(after.len(), 1);
@@ -283,7 +317,15 @@ async fn workflow_deleted_during_a_run_is_not_recreated() {
         Ok("done".to_string())
     });
     let (tx, _rx) = mpsc::unbounded_channel();
-    execute_workflow(wf, String::new(), "Test".into(), store.clone(), Arc::new(exec), tx).await;
+    execute_workflow(
+        wf,
+        String::new(),
+        "Test".into(),
+        store.clone(),
+        Arc::new(exec),
+        tx,
+    )
+    .await;
 
     assert!(store.load_all_workflows().unwrap().is_empty());
 }
@@ -334,10 +376,7 @@ fn night_shift_tick_claims_due_workflows_exactly_once() {
         .into_iter()
         .map(|w| (w.name.clone(), w))
         .collect();
-    assert_eq!(
-        stored["Due"].next_run_at,
-        Some(now + Duration::minutes(30))
-    );
+    assert_eq!(stored["Due"].next_run_at, Some(now + Duration::minutes(30)));
     assert_eq!(
         stored["Unscheduled"].next_run_at,
         Some(now + Duration::minutes(10)),

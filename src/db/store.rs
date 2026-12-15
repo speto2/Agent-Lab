@@ -170,7 +170,8 @@ impl Store {
         primary.notes = "Primary workspace lab".to_string();
         self.upsert_lab(&primary)?;
 
-        let mut nova = AgentConfig::new(primary.id, "Nova", "Architect & Researcher", Provider::Agy);
+        let mut nova =
+            AgentConfig::new(primary.id, "Nova", "Architect & Researcher", Provider::Agy);
         nova.permission_mode = PermissionMode::AcceptEdits;
         self.upsert_agent(&nova)?;
 

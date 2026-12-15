@@ -374,8 +374,7 @@ fn spawn_usage_refresh(
     repaint_ctx: Arc<Mutex<Option<eframe::egui::Context>>>,
 ) {
     tokio::spawn(async move {
-        let (agy_quota, claude_stats) =
-            tokio::join!(fetch_agy_usage(), read_claude_local_stats());
+        let (agy_quota, claude_stats) = tokio::join!(fetch_agy_usage(), read_claude_local_stats());
         let _ = event_tx.send(RuntimeEvent::DiscoveryUpdated {
             agy_quota,
             agy_models: Vec::new(),

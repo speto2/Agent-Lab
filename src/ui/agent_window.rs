@@ -135,11 +135,7 @@ pub fn show_agent_window(
                     AgentTab::Status,
                     "Status & Activity",
                 );
-                ui.selectable_value(
-                    &mut win_state.active_tab,
-                    AgentTab::Usage,
-                    "Usage & Stats",
-                );
+                ui.selectable_value(&mut win_state.active_tab, AgentTab::Usage, "Usage & Stats");
                 if ui
                     .selectable_value(&mut win_state.active_tab, AgentTab::Config, "Config")
                     .clicked()
@@ -365,8 +361,8 @@ fn show_chat_tab(
         .desired_width(f32::INFINITY)
         .hint_text("Message this agent... (Ctrl+Enter to send)");
     let resp = ui.add(text_edit);
-    let ctrl_enter = resp.has_focus()
-        && ui.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Enter));
+    let ctrl_enter =
+        resp.has_focus() && ui.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Enter));
 
     ui.horizontal(|ui| {
         let can_send = !win_state.prompt_draft.trim().is_empty() && !status.is_busy();
@@ -418,7 +414,11 @@ fn show_status_tab(
         .inner_margin(egui::Margin::same(10))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            ui.label(RichText::new("CURRENT STATE").size(10.5).color(pal.text_muted));
+            ui.label(
+                RichText::new("CURRENT STATE")
+                    .size(10.5)
+                    .color(pal.text_muted),
+            );
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 theme::pill(ui, &status.short_text(), theme::status_color(status));
@@ -731,208 +731,223 @@ fn show_config_tab(
     egui::ScrollArea::vertical()
         .id_salt(("config_scroll", agent.id))
         .show(ui, |ui| {
-        egui::Grid::new(("agent_cfg_grid", agent.id))
-            .num_columns(2)
-            .spacing([12.0, 8.0])
-            .show(ui, |ui| {
-                ui.label("Name:");
-                ui.text_edit_singleline(&mut draft.name);
-                ui.end_row();
+            egui::Grid::new(("agent_cfg_grid", agent.id))
+                .num_columns(2)
+                .spacing([12.0, 8.0])
+                .show(ui, |ui| {
+                    ui.label("Name:");
+                    ui.text_edit_singleline(&mut draft.name);
+                    ui.end_row();
 
-                ui.label("Role:");
-                ui.text_edit_singleline(&mut draft.role);
-                ui.end_row();
+                    ui.label("Role:");
+                    ui.text_edit_singleline(&mut draft.role);
+                    ui.end_row();
 
-                ui.label("Assigned Lab:");
-                let cur_lab_name = labs
-                    .iter()
-                    .find(|l| l.id == draft.lab_id)
-                    .map(|l| l.name.clone())
-                    .unwrap_or_else(|| "Select Lab".to_string());
-                egui::ComboBox::from_id_salt(("cfg_lab", agent.id))
-                    .selected_text(cur_lab_name)
-                    .show_ui(ui, |ui| {
-                        for lab in labs {
-                            ui.selectable_value(&mut draft.lab_id, lab.id, &lab.name);
-                        }
+                    ui.label("Assigned Lab:");
+                    let cur_lab_name = labs
+                        .iter()
+                        .find(|l| l.id == draft.lab_id)
+                        .map(|l| l.name.clone())
+                        .unwrap_or_else(|| "Select Lab".to_string());
+                    egui::ComboBox::from_id_salt(("cfg_lab", agent.id))
+                        .selected_text(cur_lab_name)
+                        .show_ui(ui, |ui| {
+                            for lab in labs {
+                                ui.selectable_value(&mut draft.lab_id, lab.id, &lab.name);
+                            }
+                        });
+                    ui.end_row();
+
+                    ui.label("Backend CLI:");
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(
+                            &mut draft.provider,
+                            Provider::Agy,
+                            "Antigravity (agy)",
+                        );
+                        ui.selectable_value(&mut draft.provider, Provider::Claude, "Claude Code");
                     });
-                ui.end_row();
+                    ui.end_row();
 
-                ui.label("Backend CLI:");
-                ui.horizontal(|ui| {
-                    ui.selectable_value(&mut draft.provider, Provider::Agy, "Antigravity (agy)");
-                    ui.selectable_value(&mut draft.provider, Provider::Claude, "Claude Code");
-                });
-                ui.end_row();
-
-                ui.label("Model:");
-                let selected_model_txt = draft
-                    .model
-                    .as_deref()
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("CLI Default")
-                    .to_string();
-                egui::ComboBox::from_id_salt(("cfg_model", agent.id))
-                    .selected_text(selected_model_txt)
-                    .show_ui(ui, |ui| {
-                        if ui.selectable_label(draft.model.is_none(), "CLI Default").clicked() {
-                            draft.model = None;
-                            win_state.custom_model_input.clear();
-                        }
-                        match draft.provider {
-                            Provider::Agy => {
-                                for m in agy_models {
-                                    let is_sel = draft.model.as_deref() == Some(m.id.as_str());
-                                    if ui
-                                        .selectable_label(is_sel, format!("{} ({})", m.label, m.id))
-                                        .clicked()
-                                    {
-                                        draft.model = Some(m.id.clone());
-                                        win_state.custom_model_input = m.id.clone();
+                    ui.label("Model:");
+                    let selected_model_txt = draft
+                        .model
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("CLI Default")
+                        .to_string();
+                    egui::ComboBox::from_id_salt(("cfg_model", agent.id))
+                        .selected_text(selected_model_txt)
+                        .show_ui(ui, |ui| {
+                            if ui
+                                .selectable_label(draft.model.is_none(), "CLI Default")
+                                .clicked()
+                            {
+                                draft.model = None;
+                                win_state.custom_model_input.clear();
+                            }
+                            match draft.provider {
+                                Provider::Agy => {
+                                    for m in agy_models {
+                                        let is_sel = draft.model.as_deref() == Some(m.id.as_str());
+                                        if ui
+                                            .selectable_label(
+                                                is_sel,
+                                                format!("{} ({})", m.label, m.id),
+                                            )
+                                            .clicked()
+                                        {
+                                            draft.model = Some(m.id.clone());
+                                            win_state.custom_model_input = m.id.clone();
+                                        }
+                                    }
+                                }
+                                Provider::Claude => {
+                                    for (id, label) in [
+                                        ("sonnet", "Claude Sonnet (latest)"),
+                                        ("opus", "Claude Opus (latest)"),
+                                        ("haiku", "Claude Haiku (latest)"),
+                                    ] {
+                                        let is_sel = draft.model.as_deref() == Some(id);
+                                        if ui.selectable_label(is_sel, label).clicked() {
+                                            draft.model = Some(id.to_string());
+                                            win_state.custom_model_input = id.to_string();
+                                        }
                                     }
                                 }
                             }
-                            Provider::Claude => {
-                                for (id, label) in [
-                                    ("sonnet", "Claude Sonnet (latest)"),
-                                    ("opus", "Claude Opus (latest)"),
-                                    ("haiku", "Claude Haiku (latest)"),
-                                ] {
-                                    let is_sel = draft.model.as_deref() == Some(id);
-                                    if ui.selectable_label(is_sel, label).clicked() {
-                                        draft.model = Some(id.to_string());
-                                        win_state.custom_model_input = id.to_string();
-                                    }
-                                }
+                        });
+                    ui.end_row();
+
+                    ui.label("Custom Model ID:");
+                    if ui
+                        .text_edit_singleline(&mut win_state.custom_model_input)
+                        .changed()
+                    {
+                        let trimmed = win_state.custom_model_input.trim();
+                        draft.model = if trimmed.is_empty() {
+                            None
+                        } else {
+                            Some(trimmed.to_string())
+                        };
+                    }
+                    ui.end_row();
+
+                    ui.label("Permission Mode:");
+                    egui::ComboBox::from_id_salt(("cfg_perm", agent.id))
+                        .selected_text(draft.permission_mode.label())
+                        .show_ui(ui, |ui| {
+                            for m in PermissionMode::ALL {
+                                ui.selectable_value(&mut draft.permission_mode, m, m.label())
+                                    .on_hover_text(m.description());
+                            }
+                        });
+                    ui.end_row();
+
+                    ui.label("Reasoning Effort:");
+                    let effort_txt = draft.effort.map(|e| e.label()).unwrap_or("Default");
+                    egui::ComboBox::from_id_salt(("cfg_effort", agent.id))
+                        .selected_text(effort_txt)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut draft.effort, None, "Default");
+                            for e in EffortLevel::ALL {
+                                ui.selectable_value(&mut draft.effort, Some(e), e.label());
+                            }
+                        });
+                    ui.end_row();
+
+                    ui.label("Avatar Shape:");
+                    ui.horizontal(|ui| {
+                        for shape in AvatarShape::ALL {
+                            ui.selectable_value(&mut draft.avatar_shape, shape, shape.label());
+                        }
+                    });
+                    ui.end_row();
+
+                    ui.label("Avatar Color:");
+                    ui.horizontal(|ui| {
+                        for c in theme::AVATAR_COLOR_PALETTE {
+                            let col = theme::rgb(c);
+                            let selected = draft.avatar_color == c;
+                            let (r, resp) = ui
+                                .allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::click());
+                            ui.painter().circle_filled(r.center(), 7.5, col);
+                            if selected {
+                                ui.painter().circle_stroke(
+                                    r.center(),
+                                    8.5,
+                                    Stroke::new(1.5_f32, pal.text_primary),
+                                );
+                            }
+                            if resp.clicked() {
+                                draft.avatar_color = c;
                             }
                         }
                     });
-                ui.end_row();
+                    ui.end_row();
+                });
 
-                ui.label("Custom Model ID:");
-                if ui.text_edit_singleline(&mut win_state.custom_model_input).changed() {
-                    let trimmed = win_state.custom_model_input.trim();
-                    draft.model = if trimmed.is_empty() {
-                        None
-                    } else {
-                        Some(trimmed.to_string())
-                    };
-                }
-                ui.end_row();
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(draft.permission_mode.description())
+                    .size(11.0)
+                    .color(theme::permission_color(draft.permission_mode)),
+            );
 
-                ui.label("Permission Mode:");
-                egui::ComboBox::from_id_salt(("cfg_perm", agent.id))
-                    .selected_text(draft.permission_mode.label())
-                    .show_ui(ui, |ui| {
-                        for m in PermissionMode::ALL {
-                            ui.selectable_value(&mut draft.permission_mode, m, m.label())
-                                .on_hover_text(m.description());
-                        }
-                    });
-                ui.end_row();
+            ui.add_space(8.0);
+            ui.label("System Persona / Instructions:");
+            ui.add(
+                egui::TextEdit::multiline(&mut draft.system_prompt)
+                    .desired_rows(3)
+                    .desired_width(f32::INFINITY)
+                    .hint_text("Optional custom instructions for this agent..."),
+            );
 
-                ui.label("Reasoning Effort:");
-                let effort_txt = draft
-                    .effort
-                    .map(|e| e.label())
-                    .unwrap_or("Default");
-                egui::ComboBox::from_id_salt(("cfg_effort", agent.id))
-                    .selected_text(effort_txt)
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut draft.effort, None, "Default");
-                        for e in EffortLevel::ALL {
-                            ui.selectable_value(&mut draft.effort, Some(e), e.label());
-                        }
-                    });
-                ui.end_row();
-
-                ui.label("Avatar Shape:");
+            ui.add_space(8.0);
+            ui.label("Agent Extra Folders (--add-dir):");
+            let mut remove_idx = None;
+            for (i, d) in draft.extra_dirs.iter().enumerate() {
                 ui.horizontal(|ui| {
-                    for shape in AvatarShape::ALL {
-                        ui.selectable_value(&mut draft.avatar_shape, shape, shape.label());
+                    ui.label(
+                        RichText::new(d.display().to_string())
+                            .monospace()
+                            .size(11.0),
+                    );
+                    if ui.small_button("x").clicked() {
+                        remove_idx = Some(i);
                     }
                 });
-                ui.end_row();
-
-                ui.label("Avatar Color:");
-                ui.horizontal(|ui| {
-                    for c in theme::AVATAR_COLOR_PALETTE {
-                        let col = theme::rgb(c);
-                        let selected = draft.avatar_color == c;
-                        let (r, resp) =
-                            ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::click());
-                        ui.painter().circle_filled(r.center(), 7.5, col);
-                        if selected {
-                            ui.painter().circle_stroke(
-                                r.center(),
-                                8.5,
-                                Stroke::new(1.5_f32, pal.text_primary),
-                            );
-                        }
-                        if resp.clicked() {
-                            draft.avatar_color = c;
-                        }
-                    }
-                });
-                ui.end_row();
-            });
-
-        ui.add_space(6.0);
-        ui.label(
-            RichText::new(draft.permission_mode.description())
-                .size(11.0)
-                .color(theme::permission_color(draft.permission_mode)),
-        );
-
-        ui.add_space(8.0);
-        ui.label("System Persona / Instructions:");
-        ui.add(
-            egui::TextEdit::multiline(&mut draft.system_prompt)
-                .desired_rows(3)
-                .desired_width(f32::INFINITY)
-                .hint_text("Optional custom instructions for this agent..."),
-        );
-
-        ui.add_space(8.0);
-        ui.label("Agent Extra Folders (--add-dir):");
-        let mut remove_idx = None;
-        for (i, d) in draft.extra_dirs.iter().enumerate() {
+            }
+            if let Some(idx) = remove_idx {
+                draft.extra_dirs.remove(idx);
+            }
             ui.horizontal(|ui| {
-                ui.label(RichText::new(d.display().to_string()).monospace().size(11.0));
-                if ui.small_button("x").clicked() {
-                    remove_idx = Some(i);
+                ui.text_edit_singleline(&mut win_state.new_extra_dir);
+                if ui.button("Add Dir").clicked() {
+                    let p = PathBuf::from(win_state.new_extra_dir.trim());
+                    if !win_state.new_extra_dir.trim().is_empty() && !draft.extra_dirs.contains(&p)
+                    {
+                        draft.extra_dirs.push(p);
+                        win_state.new_extra_dir.clear();
+                    }
                 }
             });
-        }
-        if let Some(idx) = remove_idx {
-            draft.extra_dirs.remove(idx);
-        }
-        ui.horizontal(|ui| {
-            ui.text_edit_singleline(&mut win_state.new_extra_dir);
-            if ui.button("Add Dir").clicked() {
-                let p = PathBuf::from(win_state.new_extra_dir.trim());
-                if !win_state.new_extra_dir.trim().is_empty() && !draft.extra_dirs.contains(&p) {
-                    draft.extra_dirs.push(p);
-                    win_state.new_extra_dir.clear();
-                }
-            }
-        });
 
-        ui.add_space(12.0);
-        ui.horizontal(|ui| {
-            if ui.button(RichText::new("Save Changes").strong()).clicked() {
-                actions.push(AgentWindowAction::SaveConfig(draft.clone()));
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .button(RichText::new("Delete Agent").color(pal.color_error))
-                    .clicked()
-                {
-                    actions.push(AgentWindowAction::DeleteAgent(agent.id));
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                if ui.button(RichText::new("Save Changes").strong()).clicked() {
+                    actions.push(AgentWindowAction::SaveConfig(draft.clone()));
                 }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .button(RichText::new("Delete Agent").color(pal.color_error))
+                        .clicked()
+                    {
+                        actions.push(AgentWindowAction::DeleteAgent(agent.id));
+                    }
+                });
             });
         });
-    });
 }
 
 fn format_num(n: u64) -> String {

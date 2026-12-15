@@ -56,7 +56,9 @@ impl AgentUsageStats {
         self.input_tokens = self.input_tokens.saturating_add(usage.input_tokens);
         self.output_tokens = self.output_tokens.saturating_add(usage.output_tokens);
         self.thinking_tokens = self.thinking_tokens.saturating_add(usage.thinking_tokens);
-        self.cache_read_tokens = self.cache_read_tokens.saturating_add(usage.cache_read_tokens);
+        self.cache_read_tokens = self
+            .cache_read_tokens
+            .saturating_add(usage.cache_read_tokens);
         self.total_turns = self.total_turns.saturating_add(1);
         self.total_tool_calls = self.total_tool_calls.saturating_add(usage.tool_calls);
         self.total_duration_secs += duration_secs.max(0.0);

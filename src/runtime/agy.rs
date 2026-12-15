@@ -55,16 +55,16 @@ pub fn build_agy_args(req: &TurnRequest) -> Vec<OsString> {
 
     // agy has no system-prompt flag, so the persona rides on the first prompt
     // of a conversation only.
-    let prompt_text = if req.agent.session_id.is_none() && !req.agent.system_prompt.trim().is_empty()
-    {
-        format!(
-            "[System Persona & Instructions]\n{}\n\n[User Request]\n{}",
-            req.agent.system_prompt.trim(),
-            req.prompt
-        )
-    } else {
-        req.prompt.clone()
-    };
+    let prompt_text =
+        if req.agent.session_id.is_none() && !req.agent.system_prompt.trim().is_empty() {
+            format!(
+                "[System Persona & Instructions]\n{}\n\n[User Request]\n{}",
+                req.agent.system_prompt.trim(),
+                req.prompt
+            )
+        } else {
+            req.prompt.clone()
+        };
     args.push(prompt_text.into());
     args
 }
@@ -336,10 +336,7 @@ pub async fn fetch_agy_mcps() -> Vec<DiscoveredMcp> {
             for entry in entries.flatten() {
                 if entry.path().is_dir() {
                     let name = entry.file_name().to_string_lossy().to_string();
-                    if !mcps
-                        .iter()
-                        .any(|m| m.name.eq_ignore_ascii_case(&name))
-                    {
+                    if !mcps.iter().any(|m| m.name.eq_ignore_ascii_case(&name)) {
                         mcps.push(DiscoveredMcp {
                             name,
                             provider: Provider::Agy,
