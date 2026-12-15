@@ -36,6 +36,9 @@ fn main() -> eframe::Result<()> {
     if let Err(e) = store.ensure_overseers(&overseer_root) {
         tracing::error!("Failed to set up the Command Lab and overseers: {e}");
     }
+    if let Err(e) = agent_lab::overseer::knowledge::write_command_lab_files(&overseer_root) {
+        tracing::error!("Failed to write the overseer knowledge pack: {e}");
+    }
 
     let scheduler_enabled = store
         .get_setting("scheduler_enabled")
@@ -62,6 +65,7 @@ fn main() -> eframe::Result<()> {
                 store,
                 runtime,
                 scheduler_enabled,
+                overseer_root,
             )))
         }),
     )

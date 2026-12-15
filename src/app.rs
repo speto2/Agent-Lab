@@ -179,10 +179,24 @@ pub struct AgentLabApp {
     add_agent_dialog: Option<AddAgentDialogState>,
     connect_labs_dialog: Option<ConnectLabsDialogState>,
     workflow_panel_state: WorkflowPanelState,
+
+    // Overseers
+    /// Command Lab folder: knowledge pack files and overseer memory.
+    overseer_root: PathBuf,
+    /// Global Lab Overseer auto-watch default (`app_settings`).
+    auto_watch_default: bool,
+    /// Per-overseer results of its last actions, prepended to its next turn.
+    pending_feedback: HashMap<Uuid, Vec<String>>,
 }
 
 impl AgentLabApp {
-    pub fn new(store: Store, runtime: RuntimeHandle, scheduler_enabled: bool) -> Self {
+    pub fn new(
+        store: Store,
+        runtime: RuntimeHandle,
+        scheduler_enabled: bool,
+        overseer_root: PathBuf,
+    ) -> Self {
+        let auto_watch_default = store.auto_watch_default();
         let labs = store.load_all_labs().unwrap_or_default();
         let links = store.load_all_links().unwrap_or_default();
         let agents = store.load_all_agents().unwrap_or_default();
@@ -258,6 +272,45 @@ impl AgentLabApp {
             add_agent_dialog: None,
             connect_labs_dialog: None,
             workflow_panel_state: WorkflowPanelState::default(),
+            overseer_root,
+            auto_watch_default,
+            pending_feedback: HashMap::new(),
+        }
+    }
+
+    /// The memory text shown to an overseer: `memory.md` for the EO, the Lab's
+    /// note file for an LO.
+    fn overseer_memory(&self, agent: &AgentConfig) -> String {
+        use crate::overseer::knowledge::{lab_memory_path, memory_path, read_memory};
+        match agent.kind {
+            crate::model::AgentKind::EnvOverseer => read_memory(&memory_path(&self.overseer_root)),
+            crate::model::AgentKind::LabOverseer => {
+                read_memory(&lab_memory_path(&self.overseer_root, agent.lab_id))
+            }
+            crate::model::AgentKind::Worker => String::new(),
+        }
+    }
+
+    /// Snapshot an overseer sees at the start of a turn.
+    fn overseer_snapshot(&self, agent: &AgentConfig) -> String {
+        use crate::overseer::snapshot::{build_env_snapshot, build_lab_snapshot, SnapshotInput};
+        let memory = self.overseer_memory(agent);
+        let input = SnapshotInput {
+            labs: &self.labs,
+            agents: &self.agents,
+            statuses: &self.statuses,
+            links: &self.links,
+            workflows: &self.workflows,
+            messages: &self.messages,
+            scheduler_enabled: self.scheduler_enabled,
+            theme_name: &self.theme_config.preset_name,
+            auto_watch_default: self.auto_watch_default,
+            memory: &memory,
+        };
+        if agent.kind == crate::model::AgentKind::EnvOverseer {
+            build_env_snapshot(&input)
+        } else {
+            build_lab_snapshot(agent.lab_id, &input)
         }
     }
 
@@ -625,6 +678,23 @@ impl AgentLabApp {
         let labs_map: HashMap<Uuid, Lab> = self.labs.iter().map(|l| (l.id, l.clone())).collect();
         let linked_dirs = resolve_linked_dirs(lab.id, &labs_map, &self.links);
 
+        // Overseers see feedback on their last actions and a fresh snapshot
+        // before the request; the stored chat message keeps the raw prompt.
+        // The knowledge pack rides on a per-turn copy of the system prompt.
+        let mut agent = agent;
+        let prompt = if agent.is_overseer() {
+            let feedback = self
+                .pending_feedback
+                .remove(&agent_id)
+                .unwrap_or_default()
+                .join("\n");
+            let snapshot = self.overseer_snapshot(&agent);
+            crate::overseer::knowledge::compose_overseer_prompt(&feedback, &snapshot, &prompt)
+        } else {
+            prompt
+        };
+        agent.system_prompt = crate::overseer::knowledge::effective_system_prompt(&agent);
+
         self.runtime.send(RuntimeCommand::SendPrompt {
             req: Box::new(TurnRequest {
                 agent,
@@ -664,8 +734,10 @@ impl AgentLabApp {
         let labs_map: HashMap<Uuid, Lab> = self.labs.iter().map(|l| (l.id, l.clone())).collect();
         let linked_dirs = resolve_linked_dirs(lab.id, &labs_map, &self.links);
         let cwd = lab.root_path.clone();
+        let mut turn_agent = agent.clone();
+        turn_agent.system_prompt = crate::overseer::knowledge::effective_system_prompt(&agent);
         let req = TurnRequest {
-            agent: agent.clone(),
+            agent: turn_agent,
             lab,
             linked_dirs,
             prompt: String::new(),
