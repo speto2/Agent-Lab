@@ -94,6 +94,8 @@ pub struct CanvasTelemetry<'a> {
     pub git_statuses: Option<&'a HashMap<Uuid, LabGitStatus>>,
     /// Overseer actions waiting for approval (badge on the Command Lab header).
     pub pending_approvals: usize,
+    /// Global Lab Overseer auto-watch default (a Lab may override it).
+    pub auto_watch_default: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -965,6 +967,41 @@ pub fn show_world_canvas(
                     ),
                 ) + Vec2::new(0.0, bob);
 
+                // Watch lines: an auto-watching Lab Overseer to each busy worker
+                if agent.kind == crate::model::AgentKind::LabOverseer
+                    && lab.effective_auto_watch(telemetry.auto_watch_default)
+                {
+                    for worker in lab_agents.iter().filter(|w| !w.is_overseer()) {
+                        let busy = statuses.get(&worker.id).is_some_and(|s| s.is_busy());
+                        let Some(ws) = sim.agents.get(&worker.id) else {
+                            continue;
+                        };
+                        if !busy {
+                            continue;
+                        }
+                        let wp = camera.world_to_screen(
+                            rect,
+                            Pos2::new(
+                                lab.canvas_pos[0] + ws.local_pos[0],
+                                lab.canvas_pos[1] + ws.local_pos[1],
+                            ),
+                        );
+                        let col = theme::link_color(LinkKind::Overseer);
+                        draw_dashed_line(
+                            &painter,
+                            center,
+                            wp,
+                            Stroke::new(
+                                (1.0 * camera.zoom).clamp(0.6, 1.4),
+                                col.linear_multiply(0.35),
+                            ),
+                            3.0 * camera.zoom,
+                            5.0 * camera.zoom,
+                            sim.elapsed * 8.0,
+                        );
+                    }
+                }
+
                 // Draw tether beam to active station when running a tool (Nebula Violet for skills)
                 if matches!(status, AgentStatus::RunningTool { .. }) {
                     let target_kind = status.target_station();
@@ -1811,6 +1848,33 @@ fn draw_agent_avatar(
             ];
             painter.add(egui::Shape::convex_polygon(pts, body_col, stroke));
         }
+    }
+
+    // Overseer marker: amber ring and a small crown above the head
+    if agent.is_overseer() {
+        let col = theme::rgb(crate::model::COMMAND_LAB_ACCENT);
+        painter.circle_stroke(
+            center,
+            radius + 2.6 * zoom,
+            Stroke::new((1.4 * zoom).clamp(0.8, 2.0), col),
+        );
+        let top = center.y - radius * 1.18;
+        let half = radius * 0.5;
+        let h = radius * 0.42;
+        let crown = vec![
+            Pos2::new(center.x - half, top),
+            Pos2::new(center.x - half * 0.55, top - h),
+            Pos2::new(center.x - half * 0.2, top - h * 0.45),
+            Pos2::new(center.x, top - h * 1.1),
+            Pos2::new(center.x + half * 0.2, top - h * 0.45),
+            Pos2::new(center.x + half * 0.55, top - h),
+            Pos2::new(center.x + half, top),
+        ];
+        // Not convex, so draw only the outline.
+        painter.add(egui::Shape::closed_line(
+            crown,
+            Stroke::new((1.4 * zoom).clamp(0.8, 2.0), col),
+        ));
     }
 
     // Minimalist expressive eyes inside avatar

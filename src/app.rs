@@ -1368,6 +1368,7 @@ impl eframe::App for AgentLabApp {
                             &self.action_log,
                             None,
                         ),
+                        auto_watch_default: self.auto_watch_default,
                     },
                 );
 

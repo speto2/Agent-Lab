@@ -825,6 +825,21 @@ pub fn compute_lab_stations(
     let center_bot_y = (h - 108.0).max(center_top_y + 44.0);
     push_center_pads(&mut stations, w, center_top_y, center_bot_y);
 
+    // 5. Overseer desk between the think desk and the lounge, when the Lab has one
+    if lab_agents.iter().any(|a| a.kind == crate::model::AgentKind::LabOverseer) {
+        let desk_h = 24.0;
+        let gap_top = center_top_y + 26.0;
+        let desk_y = ((gap_top + center_bot_y) * 0.5 - desk_h * 0.5).max(gap_top + 2.0);
+        stations.push(StationLayout {
+            kind: StationKind::Command,
+            label: "OVERSEER".to_string(),
+            sublabel: "desk".to_string(),
+            local_min: [w * 0.5 - 48.0, desk_y],
+            local_size: [96.0, desk_h],
+            status_dot: None,
+        });
+    }
+
     stations
 }
 

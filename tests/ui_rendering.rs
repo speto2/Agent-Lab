@@ -1224,3 +1224,121 @@ fn canvas_renders_the_command_lab_badge_and_conduits() {
     assert!(texts.contains("Manual Link"), "{texts}");
     assert!(!texts.contains("Overseer"), "{texts}");
 }
+
+// --- Phase 6: Lab Overseer visuals ---
+
+#[test]
+fn standard_lab_with_an_overseer_gets_a_desk_and_the_idle_lo_sits_there() {
+    use agent_lab::model::StationKind;
+    use agent_lab::sim::compute_lab_stations;
+    use agent_lab::sim::world::find_station_anchor;
+
+    let (cmd, a, b, eo, lo, w) = overseer_world();
+    let with_lo = [&lo, &w];
+    let stations = compute_lab_stations(&a, &with_lo, &[], &[], &[]);
+    let desk: Vec<_> = stations
+        .iter()
+        .filter(|s| s.kind == StationKind::Command)
+        .collect();
+    assert_eq!(desk.len(), 1, "one overseer desk");
+    assert_eq!(desk[0].label, "OVERSEER");
+    // Desk stays inside the Lab and clear of the think desk and lounge.
+    for s in &stations {
+        assert!(s.local_min[0] >= 0.0 && s.local_min[1] >= 0.0);
+        assert!(s.local_min[0] + s.local_size[0] <= a.canvas_size[0]);
+        if s.kind != StationKind::Command {
+            let overlap_x = s.local_min[0] < desk[0].local_min[0] + desk[0].local_size[0]
+                && desk[0].local_min[0] < s.local_min[0] + s.local_size[0];
+            let overlap_y = s.local_min[1] < desk[0].local_min[1] + desk[0].local_size[1]
+                && desk[0].local_min[1] < s.local_min[1] + s.local_size[1];
+            assert!(!(overlap_x && overlap_y), "desk overlaps {:?}", s.kind);
+        }
+    }
+    // No overseer, no desk.
+    let workers_only = [&w];
+    let stations_b = compute_lab_stations(&b, &workers_only, &[], &[], &[]);
+    assert!(stations_b.iter().all(|s| s.kind != StationKind::Command));
+
+    let desk_pos = find_station_anchor(&stations, &StationKind::Command, a.canvas_size);
+    let labs = vec![cmd, a, b];
+    let agents = vec![eo, lo.clone(), w];
+    let statuses = HashMap::new();
+    let mut sim = WorldSim::default();
+    for _ in 0..200 {
+        sim.step(0.1, &labs, &agents, &statuses, &[], &[]);
+    }
+    let pos = sim.agents[&lo.id].local_pos;
+    let d = ((pos[0] - desk_pos[0]).powi(2) + (pos[1] - desk_pos[1]).powi(2)).sqrt();
+    assert!(d < 70.0, "idle LO near its desk, distance {d}");
+}
+
+#[test]
+fn effective_auto_watch_falls_back_to_the_global_default() {
+    let mut lab = Lab::new("A", PathBuf::from("/tmp/a"), [0.0, 0.0]);
+    assert!(lab.effective_auto_watch(true));
+    assert!(!lab.effective_auto_watch(false));
+    lab.auto_watch = Some(false);
+    assert!(!lab.effective_auto_watch(true));
+    lab.auto_watch = Some(true);
+    assert!(lab.effective_auto_watch(false));
+    let cmd = Lab::new_command_lab(PathBuf::from("/tmp"), [0.0, 0.0]);
+    assert!(!cmd.effective_auto_watch(true), "the Command Lab has no LO to watch");
+}
+
+#[test]
+fn same_lab_packets_and_watch_lines_render_finite_geometry() {
+    let (cmd, a, b, eo, lo, w) = overseer_world();
+    let mut labs = vec![cmd, a.clone(), b];
+    let agents = vec![eo, lo.clone(), w.clone()];
+    let mut statuses = HashMap::new();
+    statuses.insert(w.id, AgentStatus::Thinking);
+    let mut sim = WorldSim::default();
+    sim.step(0.1, &labs, &agents, &statuses, &[], &[]);
+    sim.fire_packet(a.id, a.id, lo.id, w.id, "Run the tests".into());
+    sim.step(0.1, &labs, &agents, &statuses, &[], &[]);
+    // Also a packet to an agent with no sim state yet.
+    sim.fire_packet(a.id, a.id, lo.id, uuid::Uuid::new_v4(), "ghost".into());
+
+    let mut camera = CanvasCamera::default();
+    let mut interaction = CanvasInteraction::default();
+    let ctx = egui::Context::default();
+    for zoom in [0.4_f32, 1.0, 1.8] {
+        camera.zoom = zoom;
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1400.0, 900.0),
+            )),
+            ..Default::default()
+        };
+        let out = ctx.run(raw_input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = show_world_canvas(
+                    ui,
+                    &mut camera,
+                    &mut interaction,
+                    &mut labs,
+                    &agents,
+                    &statuses,
+                    &[],
+                    &[],
+                    &[],
+                    &sim,
+                    &[],
+                    CanvasTelemetry {
+                        auto_watch_default: true,
+                        ..Default::default()
+                    },
+                );
+            });
+        });
+        for prim in ctx.tessellate(out.shapes, out.pixels_per_point) {
+            assert!(prim.clip_rect.is_finite());
+            if let egui::epaint::Primitive::Mesh(mesh) = prim.primitive {
+                for v in &mesh.vertices {
+                    assert!(v.pos.x.is_finite() && v.pos.y.is_finite(), "zoom {zoom}");
+                }
+            }
+        }
+    }
+}

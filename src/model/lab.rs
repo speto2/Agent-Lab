@@ -91,6 +91,12 @@ impl Lab {
         self.kind == LabKind::Command
     }
 
+    /// Whether this Lab's overseer watches its workers on its own: the Lab's
+    /// override, else the global default. Never for the Command Lab.
+    pub fn effective_auto_watch(&self, global_default: bool) -> bool {
+        !self.is_command() && self.auto_watch.unwrap_or(global_default)
+    }
+
     pub fn all_folders(&self) -> Vec<PathBuf> {
         let mut folders = vec![self.root_path.clone()];
         for dir in &self.extra_dirs {
