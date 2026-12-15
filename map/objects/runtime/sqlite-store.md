@@ -21,6 +21,7 @@ Both the UI thread (`AgentLabApp`) and the background Tokio runtime (`TurnRunner
 
 - Constructors (`src/db/store.rs:30-49`): `Store::open(path)` (creates parent dirs, runs `init_schema`) and `Store::open_in_memory()`.
 - Migrations (`src/db/store.rs:839-908`): after the baseline tables, `run_migrations(conn, MIGRATIONS)` applies each not-yet-applied entry in its own transaction and bumps `PRAGMA user_version`; `schema_version()` reads it. `MIGRATIONS[0]` is the v1 baseline (no-op); `MIGRATIONS[1]` (v2) adds nullable `workflows.lab_id`. `add_column_if_missing` is the idempotent `ALTER TABLE ... ADD COLUMN` helper. A DB newer than the build is left untouched with a warning.
+- Overseer migrations (`src/db/store.rs:1043`): v4 `labs.kind TEXT NOT NULL DEFAULT 'standard'`, v5 `agents.kind TEXT NOT NULL DEFAULT 'worker'` + backfill-pending key, v6 `labs.auto_watch INTEGER` (NULL = global default). `tests/db_store.rs` asserts `schema_version() == MIGRATIONS.len()`.
 - Schema (`src/db/store.rs:51-154`): `PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;` and 8 tables:
   1. `labs` (room geometry + JSON `extra_dirs`, `accent_rgb`, `pinned_mcps`)
   2. `lab_links` (explicit `LabLink`s)
@@ -31,14 +32,16 @@ Both the UI thread (`AgentLabApp`) and the background Tokio runtime (`TurnRunner
   7. `workflow_runs` (indexed on `started_at DESC`; `step_runs_json`)
   8. `app_settings` (key/value: `scheduler_enabled`, `claude_rate_limits_json`, `theme_config_json`)
 - `bootstrap_if_empty(default_root)` (`src/db/store.rs:162-183`): seeds `"Main Lab"` with two starter agents (`Nova` on `Agy`, `Forge` on `Claude`) when `labs` is empty.
-- Note on deletion: `delete_agent()` (`src/db/store.rs:475-484`) deletes `messages`, `usage_stats`, and `agents`; `delete_lab()` (`src/db/store.rs:270-294`) deletes its agents' `messages` and `usage_stats`, then `lab_links`, sets attached `workflows.lab_id` to NULL (workflows survive, unassigned), then deletes `agents` and `labs`. Both run in one transaction (tables do not declare SQL `FOREIGN KEY ... ON DELETE CASCADE`).
+- `ensure_overseers(overseer_root)` (`src/db/store.rs:924`), called from `main()` after `bootstrap_if_empty` (`src/main.rs:36`) and never from `init_schema`: keeps exactly one Command Lab (oldest kept, extras demoted to Standard; name and root forced to `data_local_dir()/overseer`, folder created; new one placed left of the Labs' bounding box) and exactly one Environment Overseer in it (extras demoted to Worker; missing one created as `claude` + `Plan`); keeps at most one Lab Overseer per Lab. **LO backfill rule:** migration v5 inserts `app_settings['overseer.lo_backfill_pending']` (`LO_BACKFILL_PENDING_KEY`, `src/db/store.rs:32`); only while that key exists does `ensure_overseers` give each Standard Lab without an LO one, then deletes the key. So existing Labs (and the fresh-install Main Lab) get an LO once, and an LO the user deletes later stays deleted. Settings key `overseer.auto_watch_default` (`AUTO_WATCH_DEFAULT_KEY`, default ON) via `auto_watch_default()` / `set_auto_watch_default()`.
+- Guards: `delete_lab` refuses the Command Lab and `delete_agent` refuses the EO with `DbError::Protected` (`src/db/store.rs:302`, `523`); the app's delete arms skip all in-memory cleanup when the store refuses (`AgentLabApp::forget_lab`, `src/app.rs:1247`).
+- Note on deletion: `delete_agent()` (`src/db/store.rs:523-542`) deletes `messages`, `usage_stats`, and `agents`; `delete_lab()` (`src/db/store.rs:302-336`) deletes its agents' `messages` and `usage_stats`, then `lab_links`, sets attached `workflows.lab_id` to NULL (workflows survive, unassigned), then deletes `agents` and `labs`. Both run in one transaction (tables do not declare SQL `FOREIGN KEY ... ON DELETE CASCADE`).
 
 ## Connected to
 
 - **owns:** All 8 SQLite tables in `~/.local/share/agentlab/agent_lab.db`
 - **owned-by:** Created in `main()` (`src/main.rs:8`), passed into `AgentLabApp::new` and cloned into `spawn_runtime`
 - **joins:** Persists [lab.md](../workspace/lab.md), [lab-link-and-conduit.md](../workspace/lab-link-and-conduit.md), [agent.md](../agents/agent.md), [chat-and-activity.md](../agents/chat-and-activity.md), [usage-and-quotas.md](../agents/usage-and-quotas.md), [workflow.md](workflow.md)
-- **looks-like-but-is-not:** `AgyQuotaSnapshot`, `DiscoveredMcp`s, `ActivityEntry` logs, and `AgentSimState` are never stored here (note: `ClaudeRateLimitWindow`s *are* cached in `app_settings` under `claude_rate_limits_json`, `src/app.rs:95-104`, `320-331`).
+- **looks-like-but-is-not:** `AgyQuotaSnapshot`, `DiscoveredMcp`s, `ActivityEntry` logs, and `AgentSimState` are never stored here (note: `ClaudeRateLimitWindow`s *are* cached in `app_settings` under `claude_rate_limits_json`, `src/app.rs:260-268`, `320-331`).
 
 ## If you change this
 

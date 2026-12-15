@@ -4,10 +4,11 @@ use std::path::PathBuf;
 use uuid::Uuid;
 
 use crate::model::{
-    ActivityEntry, AgentConfig, AgentStatus, AgentUsageStats, AgyQuotaSnapshot, AvatarShape,
+    ActivityEntry, AgentConfig, AgentKind, AgentStatus, AgentUsageStats, AgyQuotaSnapshot, AvatarShape,
     ChatMessage, ClaudeUsageSnapshot, EffortLevel, Lab, MessageRole, ModelOption, PermissionMode,
     Provider, ToolCallStatus,
 };
+use crate::overseer::log::{pending_count, ActionLogEntry, ActionStatus, LogTarget};
 use crate::runtime::terminal::TerminalSession;
 use crate::ui::{terminal_view, theme};
 
@@ -19,6 +20,8 @@ pub enum AgentTab {
     Status,
     Usage,
     Config,
+    /// Overseers only: applied, pending and rejected actions.
+    Actions,
 }
 
 #[derive(Debug, Clone)]
@@ -69,6 +72,12 @@ pub enum AgentWindowAction {
     StopTerminal(Uuid),
     /// Drop an exited terminal session (back to the start screen).
     CloseTerminal(Uuid),
+    /// Approve a pending overseer action (action log entry id).
+    ApproveAction(Uuid),
+    /// Reject a pending overseer action (action log entry id).
+    RejectAction(Uuid),
+    /// Focus what an applied overseer action changed.
+    JumpToTarget(LogTarget),
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -85,6 +94,7 @@ pub fn show_agent_window(
     claude_stats: Option<&ClaudeUsageSnapshot>,
     win_state: &mut AgentWindowState,
     terminal: Option<&mut TerminalSession>,
+    action_log: &[ActionLogEntry],
 ) -> Vec<AgentWindowAction> {
     let mut actions = Vec::new();
     let mut is_open = true;
@@ -155,6 +165,16 @@ pub fn show_agent_window(
                     "Status & Activity",
                 );
                 ui.selectable_value(&mut win_state.active_tab, AgentTab::Usage, "Usage & Stats");
+                if agent.is_overseer() {
+                    let pending = pending_count(action_log, Some(agent.id));
+                    let label = if pending > 0 {
+                        format!("Actions ({pending})")
+                    } else {
+                        "Actions".to_string()
+                    };
+                    ui.selectable_value(&mut win_state.active_tab, AgentTab::Actions, label)
+                        .on_hover_text("Actions this overseer asked for, and approvals");
+                }
                 // `changed`, not `clicked`: re-clicking the active tab must not
                 // discard the unsaved draft.
                 if ui
@@ -192,6 +212,13 @@ pub fn show_agent_window(
                 }
                 AgentTab::Config => {
                     show_config_tab(ui, agent, labs, agy_models, win_state, &mut actions);
+                }
+                AgentTab::Actions => {
+                    if agent.is_overseer() {
+                        show_actions_tab(ui, agent, action_log, &mut actions);
+                    } else {
+                        win_state.active_tab = AgentTab::Chat;
+                    }
                 }
             }
         });
@@ -554,6 +581,79 @@ fn show_terminal_tab(
     terminal_view::show_terminal(ui, term, ("agent_term", agent.id));
 }
 
+fn show_actions_tab(
+    ui: &mut egui::Ui,
+    agent: &AgentConfig,
+    action_log: &[ActionLogEntry],
+    actions: &mut Vec<AgentWindowAction>,
+) {
+    let pal = theme::palette();
+    let mine: Vec<&ActionLogEntry> = action_log.iter().filter(|e| e.actor == agent.id).collect();
+    if mine.is_empty() {
+        ui.label(
+            RichText::new(
+                "No actions yet. Actions this overseer asks for in agentlab-actions \
+                 blocks appear here. Deletes, unlinks and bypass changes wait for your approval.",
+            )
+            .color(pal.text_muted),
+        );
+        return;
+    }
+    egui::ScrollArea::vertical()
+        .id_salt(("actions_scroll", agent.id))
+        .show(ui, |ui| {
+            // Pending first, then newest first.
+            let mut ordered = mine;
+            ordered.sort_by_key(|e| (!e.is_pending(), std::cmp::Reverse(e.at)));
+            for entry in ordered {
+                let (label, color, detail) = match &entry.status {
+                    ActionStatus::Applied(m) => ("APPLIED", pal.color_running, m),
+                    ActionStatus::Pending(m) => ("PENDING", pal.color_warn, m),
+                    ActionStatus::Rejected(m) => ("REJECTED", pal.color_error, m),
+                };
+                egui::Frame::NONE
+                    .stroke(Stroke::new(1.0_f32, pal.border_subtle))
+                    .corner_radius(CornerRadius::same(4))
+                    .inner_margin(egui::Margin::same(6))
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            theme::pill(ui, label, color);
+                            ui.label(
+                                RichText::new(entry.at.with_timezone(&Local).format("%H:%M:%S").to_string())
+                                    .size(10.5)
+                                    .color(pal.text_muted),
+                            );
+                            ui.label(RichText::new(entry.action.describe()).strong());
+                        });
+                        ui.label(RichText::new(detail.as_str()).size(11.0));
+                        ui.horizontal(|ui| {
+                            if entry.is_pending() {
+                                if ui
+                                    .button(RichText::new("Approve").color(pal.color_running).strong())
+                                    .clicked()
+                                {
+                                    actions.push(AgentWindowAction::ApproveAction(entry.id));
+                                }
+                                if ui
+                                    .button(RichText::new("Reject").color(pal.color_error))
+                                    .clicked()
+                                {
+                                    actions.push(AgentWindowAction::RejectAction(entry.id));
+                                }
+                            } else if let (ActionStatus::Applied(_), Some(target)) =
+                                (&entry.status, entry.target)
+                            {
+                                if ui.small_button("Go to").clicked() {
+                                    actions.push(AgentWindowAction::JumpToTarget(target));
+                                }
+                            }
+                        });
+                    });
+                ui.add_space(4.0);
+            }
+        });
+}
+
 fn show_status_tab(
     ui: &mut egui::Ui,
     agent: &AgentConfig,
@@ -907,13 +1007,18 @@ fn show_config_tab(
                         .find(|l| l.id == draft.lab_id)
                         .map(|l| l.name.clone())
                         .unwrap_or_else(|| "Select Lab".to_string());
-                    egui::ComboBox::from_id_salt(("cfg_lab", agent.id))
-                        .selected_text(cur_lab_name)
-                        .show_ui(ui, |ui| {
-                            for lab in labs {
-                                ui.selectable_value(&mut draft.lab_id, lab.id, &lab.name);
-                            }
-                        });
+                    if agent.is_overseer() {
+                        // Overseers belong to their Lab for good.
+                        ui.label(format!("{cur_lab_name} ({})", agent.kind.label()));
+                    } else {
+                        egui::ComboBox::from_id_salt(("cfg_lab", agent.id))
+                            .selected_text(cur_lab_name)
+                            .show_ui(ui, |ui| {
+                                for lab in labs.iter().filter(|l| !l.is_command()) {
+                                    ui.selectable_value(&mut draft.lab_id, lab.id, &lab.name);
+                                }
+                            });
+                    }
                     ui.end_row();
 
                     ui.label("Backend CLI:");
@@ -1097,11 +1202,28 @@ fn show_config_tab(
                     actions.push(AgentWindowAction::SaveConfig(draft.clone()));
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .button(RichText::new("Delete Agent").color(pal.color_error))
-                        .clicked()
-                    {
-                        actions.push(AgentWindowAction::DeleteAgent(agent.id));
+                    match agent.kind {
+                        // The Environment Overseer cannot be deleted.
+                        AgentKind::EnvOverseer => {}
+                        AgentKind::LabOverseer => {
+                            if ui
+                                .button(RichText::new("Delete Overseer").color(pal.color_error))
+                                .on_hover_text(
+                                    "This Lab will have no overseer. It is not re-created on restart.",
+                                )
+                                .clicked()
+                            {
+                                actions.push(AgentWindowAction::DeleteAgent(agent.id));
+                            }
+                        }
+                        AgentKind::Worker => {
+                            if ui
+                                .button(RichText::new("Delete Agent").color(pal.color_error))
+                                .clicked()
+                            {
+                                actions.push(AgentWindowAction::DeleteAgent(agent.id));
+                            }
+                        }
                     }
                 });
             });

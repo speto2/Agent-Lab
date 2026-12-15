@@ -109,6 +109,15 @@ pub fn merge_saved_agent(
     if !user_changed_permission {
         updated.permission_mode = existing.permission_mode;
     }
+    // The kind is never edited in the Config tab. Overseers stay in their Lab,
+    // and nothing moves into the Command Lab (it holds only the EO).
+    updated.kind = existing.kind;
+    let target_is_command = labs
+        .iter()
+        .any(|l| l.id == updated.lab_id && l.is_command());
+    if existing.is_overseer() || target_is_command {
+        updated.lab_id = existing.lab_id;
+    }
     let root_of = |id: Uuid| labs.iter().find(|l| l.id == id).map(|l| &l.root_path);
     updated.session_id = existing.session_id.clone();
     let provider_changed = existing.provider != updated.provider;
@@ -118,6 +127,35 @@ pub fn merge_saved_agent(
         updated.session_id = None;
     }
     updated
+}
+
+/// Applies a Lab saved in the Lab dialog on top of the live Lab.
+///
+/// The dialog is non-modal and edits a snapshot: canvas geometry and
+/// collapse state may have changed on the canvas meanwhile, and an overseer
+/// may have changed `auto_watch`. Those live values are kept unless the user
+/// edited them in the dialog (`auto_watch_baseline` is the value it opened
+/// with). The kind is never edited there, and the Command Lab keeps its
+/// generated name and folder. A new Lab (`existing` is `None`) is Standard.
+pub fn merge_saved_lab(existing: Option<&Lab>, mut draft: Lab, auto_watch_baseline: Option<bool>) -> Lab {
+    match existing {
+        Some(live) => {
+            draft.canvas_pos = live.canvas_pos;
+            draft.canvas_size = live.canvas_size;
+            draft.collapsed = live.collapsed;
+            draft.kind = live.kind;
+            if draft.auto_watch == auto_watch_baseline {
+                draft.auto_watch = live.auto_watch;
+            }
+            if live.is_command() {
+                draft.name = live.name.clone();
+                draft.root_path = live.root_path.clone();
+                draft.auto_watch = None;
+            }
+        }
+        None => draft.kind = crate::model::LabKind::Standard,
+    }
+    draft
 }
 
 pub struct AgentLabApp {
@@ -170,10 +208,35 @@ pub struct AgentLabApp {
     add_agent_dialog: Option<AddAgentDialogState>,
     connect_labs_dialog: Option<ConnectLabsDialogState>,
     workflow_panel_state: WorkflowPanelState,
+
+    // Overseers
+    /// Command Lab folder: knowledge pack files and overseer memory.
+    overseer_root: PathBuf,
+    /// Global Lab Overseer auto-watch default (`app_settings`).
+    auto_watch_default: bool,
+    /// Per-overseer results of its last actions, prepended to its next turn.
+    pending_feedback: HashMap<Uuid, Vec<String>>,
+    /// Task origin, chain depth and rate limit of overseer dispatches.
+    dispatch_guard: crate::overseer::guard::DispatchGuard,
+    /// Worker events queued for each Lab's overseer (auto-watch).
+    auto_watch: crate::overseer::watch::AutoWatch,
+    /// Per overseer: length of its streaming reply when its last tool call
+    /// started. Actions are read only from the text after it.
+    reply_offsets: HashMap<Uuid, usize>,
+    /// Applied, pending and rejected overseer actions (Actions tab).
+    action_log: Vec<crate::overseer::log::ActionLogEntry>,
+    /// The theme was changed outside the theme dialog; apply it next frame.
+    theme_reapply: bool,
 }
 
 impl AgentLabApp {
-    pub fn new(store: Store, runtime: RuntimeHandle, scheduler_enabled: bool) -> Self {
+    pub fn new(
+        store: Store,
+        runtime: RuntimeHandle,
+        scheduler_enabled: bool,
+        overseer_root: PathBuf,
+    ) -> Self {
+        let auto_watch_default = store.auto_watch_default();
         let labs = store.load_all_labs().unwrap_or_default();
         let links = store.load_all_links().unwrap_or_default();
         let agents = store.load_all_agents().unwrap_or_default();
@@ -249,6 +312,223 @@ impl AgentLabApp {
             add_agent_dialog: None,
             connect_labs_dialog: None,
             workflow_panel_state: WorkflowPanelState::default(),
+            overseer_root,
+            auto_watch_default,
+            pending_feedback: HashMap::new(),
+            dispatch_guard: Default::default(),
+            auto_watch: Default::default(),
+            reply_offsets: HashMap::new(),
+            action_log: Vec::new(),
+            theme_reapply: false,
+        }
+    }
+
+    fn agent_name(&self, agent_id: Uuid) -> String {
+        self.agents
+            .iter()
+            .find(|a| a.id == agent_id)
+            .map(|a| a.name.clone())
+            .unwrap_or_else(|| "?".to_string())
+    }
+
+    /// Runs `f` on the executor's view of the app state.
+    fn with_overseer_world<R>(
+        &mut self,
+        f: impl FnOnce(
+            &mut crate::overseer::executor::OverseerWorld<'_>,
+            &mut crate::overseer::guard::DispatchGuard,
+        ) -> R,
+    ) -> R {
+        let live_terminals: HashSet<Uuid> = self
+            .terminals
+            .iter()
+            .filter(|(_, t)| !t.has_exited())
+            .map(|(id, _)| *id)
+            .collect();
+        let mut world = crate::overseer::executor::OverseerWorld {
+            store: &self.store,
+            labs: &mut self.labs,
+            agents: &mut self.agents,
+            links: &mut self.links,
+            workflows: &mut self.workflows,
+            statuses: &self.statuses,
+            live_terminals: &live_terminals,
+            scheduler_enabled: &mut self.scheduler_enabled,
+            auto_watch_default: &mut self.auto_watch_default,
+            theme: &mut self.theme_config,
+            command_root: &self.overseer_root,
+        };
+        f(&mut world, &mut self.dispatch_guard)
+    }
+
+    /// Approves (re-validates and applies) or rejects a pending overseer action.
+    fn resolve_pending_action(&mut self, entry_id: Uuid, approve: bool) {
+        use crate::overseer::executor::{execute_action, ActionOutcome};
+        use crate::overseer::log::{target_of, ActionStatus};
+        let Some(idx) = self
+            .action_log
+            .iter()
+            .position(|e| e.id == entry_id && e.is_pending())
+        else {
+            return;
+        };
+        let entry = self.action_log[idx].clone();
+        let (outcome, effects) = if approve {
+            // The target may have changed or gone since the action was queued.
+            self.with_overseer_world(|world, guard| {
+                execute_action(world, guard, entry.actor, &entry.action, true, Instant::now())
+            })
+        } else {
+            (ActionOutcome::Rejected("rejected by the user".to_string()), Vec::new())
+        };
+        let line = match &outcome {
+            ActionOutcome::Applied(m) => format!("APPROVED AND APPLIED {}: {m}", entry.action.describe()),
+            ActionOutcome::Rejected(m) => format!("REJECTED {}: {m}", entry.action.describe()),
+            ActionOutcome::Pending(m) => format!("STILL PENDING {}: {m}", entry.action.describe()),
+        };
+        if let Some(e) = self.action_log.iter_mut().find(|e| e.id == entry_id) {
+            e.status = ActionStatus::from(outcome);
+            e.target = target_of(&effects);
+        }
+        if self.agents.iter().any(|a| a.id == entry.actor) {
+            self.push_system_message(entry.actor, line.clone());
+            self.pending_feedback.entry(entry.actor).or_default().push(line);
+        }
+        self.apply_overseer_effects(effects);
+    }
+
+    /// Parses and applies the actions in an overseer's final reply, logs them,
+    /// queues feedback for its next turn and carries out the effects.
+    fn handle_overseer_reply(&mut self, actor: Uuid, final_reply: &str) {
+        use crate::overseer::executor::process_reply;
+        use crate::overseer::log::{push_entries, ActionLogEntry};
+        let report = self.with_overseer_world(|world, guard| {
+            process_reply(world, guard, actor, final_reply, Instant::now())
+        });
+        if report.results.is_empty() && report.parse_errors.is_empty() {
+            return;
+        }
+        let lines = report.feedback_lines();
+        self.push_system_message(actor, format!("Overseer actions:\n- {}", lines.join("\n- ")));
+        self.pending_feedback.entry(actor).or_default().extend(lines);
+        let entries: Vec<ActionLogEntry> = report
+            .results
+            .iter()
+            .map(|(a, o)| ActionLogEntry::new(actor, a.clone(), o.clone().into(), &report.effects))
+            .collect();
+        push_entries(&mut self.action_log, entries);
+        self.apply_overseer_effects(report.effects);
+    }
+
+    /// Carries out executor effects that need the app (runtime, sim, memory).
+    fn apply_overseer_effects(&mut self, effects: Vec<crate::overseer::executor::Effect>) {
+        use crate::overseer::executor::Effect;
+        for effect in effects {
+            match effect {
+                Effect::Dispatch {
+                    from,
+                    to,
+                    prompt,
+                    depth,
+                } => {
+                    let from_name = self.agent_name(from);
+                    self.start_turn(
+                        to,
+                        format!("[Task from {from_name}]\n{prompt}"),
+                        None,
+                        crate::overseer::guard::TaskOrigin {
+                            sender: Some(from),
+                            depth,
+                        },
+                    );
+                }
+                Effect::Packet {
+                    from_lab,
+                    to_lab,
+                    from_agent,
+                    to_agent,
+                    label,
+                } => self
+                    .sim
+                    .fire_packet(from_lab, to_lab, from_agent, to_agent, label),
+                Effect::Report { from, to, summary } => {
+                    let from_name = self.agent_name(from);
+                    let lab_name = self
+                        .agents
+                        .iter()
+                        .find(|a| a.id == from)
+                        .and_then(|a| self.labs.iter().find(|l| l.id == a.lab_id))
+                        .map(|l| l.name.clone())
+                        .unwrap_or_default();
+                    let text = format!("REPORT from {from_name} (Lab {lab_name}): {summary}");
+                    self.push_system_message(to, text.clone());
+                    self.pending_feedback.entry(to).or_default().push(text);
+                }
+                Effect::TriggerWorkflow { workflow_id, input } => {
+                    self.runtime.send(RuntimeCommand::TriggerWorkflow {
+                        workflow_id,
+                        initial_input: input,
+                        trigger_source: "Overseer".to_string(),
+                    });
+                }
+                Effect::SchedulerChanged(v) => {
+                    self.runtime.send(RuntimeCommand::SetSchedulerEnabled(v));
+                }
+                Effect::ThemeChanged => {
+                    self.theme_dirty = true;
+                    self.theme_reapply = true;
+                }
+                Effect::LabCreated(_) => self.runtime.send(RuntimeCommand::RefreshGitStatuses),
+                Effect::LabRemoved(id) => self.forget_lab(id),
+                Effect::AgentCreated(id) => {
+                    self.statuses.insert(id, AgentStatus::Idle);
+                    self.messages.entry(id).or_default();
+                }
+                Effect::AgentEdited(id) => {
+                    // An open Config draft is now stale; re-take it on next open.
+                    if let Some(st) = self.agent_window_states.get_mut(&id) {
+                        st.config_draft = None;
+                        st.config_baseline = None;
+                    }
+                }
+                Effect::AgentRemoved(id) => self.forget_agent(id),
+            }
+        }
+    }
+
+    /// The memory text shown to an overseer: `memory.md` for the EO, the Lab's
+    /// note file for an LO.
+    fn overseer_memory(&self, agent: &AgentConfig) -> String {
+        use crate::overseer::knowledge::{lab_memory_path, memory_path, read_memory};
+        match agent.kind {
+            crate::model::AgentKind::EnvOverseer => read_memory(&memory_path(&self.overseer_root)),
+            crate::model::AgentKind::LabOverseer => {
+                read_memory(&lab_memory_path(&self.overseer_root, agent.lab_id))
+            }
+            crate::model::AgentKind::Worker => String::new(),
+        }
+    }
+
+    /// Snapshot an overseer sees at the start of a turn.
+    fn overseer_snapshot(&self, agent: &AgentConfig) -> String {
+        use crate::overseer::snapshot::{build_env_snapshot, build_lab_snapshot, SnapshotInput};
+        let memory = self.overseer_memory(agent);
+        let input = SnapshotInput {
+            labs: &self.labs,
+            agents: &self.agents,
+            statuses: &self.statuses,
+            links: &self.links,
+            workflows: &self.workflows,
+            messages: &self.messages,
+            scheduler_enabled: self.scheduler_enabled,
+            theme_name: &self.theme_config.preset_name,
+            auto_watch_default: self.auto_watch_default,
+            memory: &memory,
+        };
+        if agent.kind == crate::model::AgentKind::EnvOverseer {
+            build_env_snapshot(&input)
+        } else {
+            build_lab_snapshot(agent.lab_id, &input)
         }
     }
 
@@ -271,6 +551,7 @@ impl AgentLabApp {
                     }
                 }
                 RuntimeEvent::StatusChanged { agent_id, status } => {
+                    self.note_entering_approval(agent_id, &status);
                     self.sim.record_status_changed(agent_id, &status);
                     self.push_activity(
                         agent_id,
@@ -307,6 +588,15 @@ impl AgentLabApp {
                         );
                     }
                     let detail = format!("{} -> {}", summary, station.short_label());
+                    let is_overseer = self
+                        .agents
+                        .iter()
+                        .any(|a| a.id == agent_id && a.is_overseer());
+                    let msg = self.ensure_streaming_assistant_message(agent_id);
+                    let reply_len = msg.content.len();
+                    if is_overseer {
+                        self.reply_offsets.insert(agent_id, reply_len);
+                    }
                     let msg = self.ensure_streaming_assistant_message(agent_id);
                     // The runtime may re-report a call id with richer input; update
                     // the existing record instead of listing the tool twice.
@@ -383,20 +673,19 @@ impl AgentLabApp {
                         }
                     }
                     self.push_activity(agent_id, "APPROVAL", reason.clone(), None);
-                    self.statuses.insert(
-                        agent_id,
-                        AgentStatus::NeedsApproval {
-                            reason,
-                            pending_prompt,
-                        },
-                    );
+                    let status = AgentStatus::NeedsApproval {
+                        reason,
+                        pending_prompt,
+                    };
+                    self.note_entering_approval(agent_id, &status);
+                    self.statuses.insert(agent_id, status);
                 }
                 RuntimeEvent::TurnCompleted {
                     agent_id,
                     final_text,
                     usage,
                     duration_secs,
-                    is_workflow: _,
+                    is_workflow,
                 } => {
                     self.sim.record_status_changed(agent_id, &AgentStatus::Idle);
                     let msg = self.ensure_streaming_assistant_message(agent_id);
@@ -412,6 +701,41 @@ impl AgentLabApp {
                     }
                     let msg_clone = msg.clone();
                     let _ = self.store.upsert_message(&msg_clone);
+
+                    // Overseer actions: only from the text after the last tool
+                    // call, and never from workflow-step turns.
+                    let offset = self.reply_offsets.remove(&agent_id).unwrap_or(0);
+                    let is_overseer = self
+                        .agents
+                        .iter()
+                        .any(|a| a.id == agent_id && a.is_overseer());
+                    if is_overseer && !is_workflow {
+                        let reply = crate::overseer::actions::final_reply(&msg_clone.content, offset);
+                        self.handle_overseer_reply(agent_id, reply);
+                    }
+                    let origin = self.dispatch_guard.take_origin(agent_id);
+                    // A worker finished a task its Lab Overseer sent: tell the LO.
+                    if let Some(origin) = origin {
+                        let sender_is_lab_lo = origin.sender.is_some_and(|s| {
+                            self.agents.iter().any(|a| {
+                                a.id == s
+                                    && a.kind == crate::model::AgentKind::LabOverseer
+                                    && self
+                                        .agents
+                                        .iter()
+                                        .any(|w| w.id == agent_id && w.lab_id == a.lab_id)
+                            })
+                        });
+                        if sender_is_lab_lo {
+                            self.note_watch_event(
+                                agent_id,
+                                crate::overseer::watch::WatchKind::TaskDone(
+                                    msg_clone.content.clone(),
+                                ),
+                                origin.depth,
+                            );
+                        }
+                    }
 
                     let stats = self
                         .usage_stats
@@ -432,6 +756,11 @@ impl AgentLabApp {
                     );
                 }
                 RuntimeEvent::TurnFailed { agent_id, error } => {
+                    self.reply_offsets.remove(&agent_id);
+                    let origin = self.dispatch_guard.take_origin(agent_id);
+                    if let Some(kind) = crate::overseer::watch::WatchKind::from_turn_error(&error) {
+                        self.note_watch_event(agent_id, kind, origin.map_or(0, |o| o.depth));
+                    }
                     self.sim.record_status_changed(agent_id, &AgentStatus::Idle);
                     // Close any open streaming message first
                     if let Some(msgs) = self.messages.get_mut(&agent_id) {
@@ -585,13 +914,136 @@ impl AgentLabApp {
         self.sim.agents.remove(&agent_id);
         self.sim.agent_chips.remove(&agent_id);
         self.sim.turn_started_at.remove(&agent_id);
+        self.dispatch_guard.forget(agent_id);
+        self.pending_feedback.remove(&agent_id);
+        self.reply_offsets.remove(&agent_id);
+        self.action_log.retain(|e| e.actor != agent_id);
+        self.auto_watch.forget_agent(agent_id);
     }
 
+    /// Queues an auto-watch event when a worker starts waiting for approval
+    /// (not again while it already waits).
+    fn note_entering_approval(&mut self, agent_id: Uuid, status: &AgentStatus) {
+        let AgentStatus::NeedsApproval { reason, .. } = status else {
+            return;
+        };
+        let already = matches!(
+            self.statuses.get(&agent_id),
+            Some(AgentStatus::NeedsApproval { .. })
+        );
+        if !already {
+            let depth = self.dispatch_guard.depth(agent_id);
+            self.note_watch_event(
+                agent_id,
+                crate::overseer::watch::WatchKind::NeedsApproval(reason.clone()),
+                depth,
+            );
+        }
+    }
+
+    /// Queues a worker event for its Lab's overseer when that Lab watches.
+    fn note_watch_event(&mut self, agent_id: Uuid, kind: crate::overseer::watch::WatchKind, depth: u8) {
+        use crate::overseer::watch::{should_watch, WatchEvent};
+        let Some(agent) = self.agents.iter().find(|a| a.id == agent_id) else {
+            return;
+        };
+        let Some(lab) = self.labs.iter().find(|l| l.id == agent.lab_id) else {
+            return;
+        };
+        if !should_watch(lab, agent, self.auto_watch_default) {
+            return;
+        }
+        let has_lo = self
+            .agents
+            .iter()
+            .any(|a| a.lab_id == lab.id && a.kind == crate::model::AgentKind::LabOverseer);
+        if !has_lo {
+            return;
+        }
+        let event = WatchEvent {
+            agent_id,
+            agent_name: agent.name.clone(),
+            kind,
+            depth,
+        };
+        self.auto_watch.record(lab.id, event, Instant::now());
+    }
+
+    /// Starts one overseer turn for each Lab whose auto-watch window closed.
+    fn poll_auto_watch(&mut self, now: Instant) {
+        use crate::overseer::watch::{compose_watch_prompt, Readiness};
+        if self.auto_watch.is_empty() {
+            return;
+        }
+        let mut watch = std::mem::take(&mut self.auto_watch);
+        let batches = watch.take_due(now, |lab_id| {
+            let Some(lab) = self.labs.iter().find(|l| l.id == lab_id) else {
+                return Readiness::Drop;
+            };
+            if !lab.effective_auto_watch(self.auto_watch_default) {
+                return Readiness::Drop;
+            }
+            let Some(lo) = self
+                .agents
+                .iter()
+                .find(|a| a.lab_id == lab_id && a.kind == crate::model::AgentKind::LabOverseer)
+            else {
+                return Readiness::Drop;
+            };
+            let busy = self.statuses.get(&lo.id).is_some_and(|s| {
+                s.is_busy() || matches!(s, AgentStatus::NeedsApproval { .. })
+            });
+            let terminal_open = self.terminals.get(&lo.id).is_some_and(|t| !t.has_exited());
+            if busy || terminal_open {
+                Readiness::Wait
+            } else {
+                Readiness::Ready
+            }
+        });
+        self.auto_watch = watch;
+        for batch in batches {
+            let Some(lo_id) = self
+                .agents
+                .iter()
+                .find(|a| a.lab_id == batch.lab_id && a.kind == crate::model::AgentKind::LabOverseer)
+                .map(|a| a.id)
+            else {
+                continue;
+            };
+            let origin = crate::overseer::guard::TaskOrigin {
+                sender: None,
+                depth: batch.depth.max(1),
+            };
+            self.start_turn(lo_id, compose_watch_prompt(&batch), None, origin);
+        }
+    }
+
+    /// A user prompt from the chat: a fresh chain (depth 0, no sender).
     fn send_prompt_to_agent(
         &mut self,
         agent_id: Uuid,
         prompt: String,
         permission_override: Option<PermissionMode>,
+    ) {
+        self.start_turn(
+            agent_id,
+            prompt,
+            permission_override,
+            crate::overseer::guard::TaskOrigin {
+                sender: None,
+                depth: 0,
+            },
+        );
+    }
+
+    /// Records the user message and sends a headless turn. `origin` says who
+    /// started it (user, overseer dispatch, auto-watch) for the loop guard.
+    fn start_turn(
+        &mut self,
+        agent_id: Uuid,
+        prompt: String,
+        permission_override: Option<PermissionMode>,
+        origin: crate::overseer::guard::TaskOrigin,
     ) {
         let Some(agent) = self.agents.iter().find(|a| a.id == agent_id).cloned() else {
             return;
@@ -612,9 +1064,27 @@ impl AgentLabApp {
         let user_msg = ChatMessage::new(agent_id, MessageRole::User, prompt.clone());
         let _ = self.store.upsert_message(&user_msg);
         self.messages.entry(agent_id).or_default().push(user_msg);
+        self.dispatch_guard.set_origin(agent_id, origin);
 
         let labs_map: HashMap<Uuid, Lab> = self.labs.iter().map(|l| (l.id, l.clone())).collect();
         let linked_dirs = resolve_linked_dirs(lab.id, &labs_map, &self.links);
+
+        // Overseers see feedback on their last actions and a fresh snapshot
+        // before the request; the stored chat message keeps the raw prompt.
+        // The knowledge pack rides on a per-turn copy of the system prompt.
+        let mut agent = agent;
+        let prompt = if agent.is_overseer() {
+            let feedback = self
+                .pending_feedback
+                .remove(&agent_id)
+                .unwrap_or_default()
+                .join("\n");
+            let snapshot = self.overseer_snapshot(&agent);
+            crate::overseer::knowledge::compose_overseer_prompt(&feedback, &snapshot, &prompt)
+        } else {
+            prompt
+        };
+        agent.system_prompt = crate::overseer::knowledge::effective_system_prompt(&agent);
 
         self.runtime.send(RuntimeCommand::SendPrompt {
             req: Box::new(TurnRequest {
@@ -655,8 +1125,10 @@ impl AgentLabApp {
         let labs_map: HashMap<Uuid, Lab> = self.labs.iter().map(|l| (l.id, l.clone())).collect();
         let linked_dirs = resolve_linked_dirs(lab.id, &labs_map, &self.links);
         let cwd = lab.root_path.clone();
+        let mut turn_agent = agent.clone();
+        turn_agent.system_prompt = crate::overseer::knowledge::effective_system_prompt(&agent);
         let req = TurnRequest {
-            agent: agent.clone(),
+            agent: turn_agent,
             lab,
             linked_dirs,
             prompt: String::new(),
@@ -770,8 +1242,71 @@ impl AgentLabApp {
         }
     }
 
+    /// Drops a deleted Lab from memory: its agents, links, git status, and
+    /// references held by workflows and open dialogs. The caller deletes the row.
+    fn forget_lab(&mut self, lab_id: Uuid) {
+        self.auto_watch.forget_lab(lab_id);
+        self.labs.retain(|l| l.id != lab_id);
+        self.git_statuses.remove(&lab_id);
+        self.links
+            .retain(|lk| lk.from_lab_id != lab_id && lk.to_lab_id != lab_id);
+        let removed_agents: Vec<Uuid> = self
+            .agents
+            .iter()
+            .filter(|a| a.lab_id == lab_id)
+            .map(|a| a.id)
+            .collect();
+        for aid in removed_agents {
+            self.forget_agent(aid);
+        }
+        for wf in self.workflows.iter_mut() {
+            if wf.lab_id == Some(lab_id) {
+                wf.lab_id = None;
+            }
+        }
+        if let Some(draft) = self.workflow_panel_state.draft.as_mut() {
+            if draft.lab_id == Some(lab_id) {
+                draft.lab_id = None;
+            }
+        }
+        // Non-modal dialogs may still point at the deleted lab.
+        if let Some(d) = self.add_agent_dialog.as_mut() {
+            if d.agent.lab_id == lab_id {
+                match self.labs.iter().find(|l| !l.is_command()) {
+                    Some(l) => d.agent.lab_id = l.id,
+                    None => self.add_agent_dialog = None,
+                }
+            }
+        }
+        if let Some(d) = self.connect_labs_dialog.as_mut() {
+            if d.from_lab_id == Some(lab_id) {
+                d.from_lab_id = None;
+            }
+            if d.to_lab_id == Some(lab_id) {
+                d.to_lab_id = None;
+            }
+        }
+    }
+
+    fn is_command_lab(&self, lab_id: Uuid) -> bool {
+        self.labs.iter().any(|l| l.id == lab_id && l.is_command())
+    }
+
+    /// Creates the default Lab Overseer of a newly created Lab.
+    fn create_lab_overseer(&mut self, lab_id: Uuid, provider: crate::model::Provider) {
+        let lo = AgentConfig::new_lab_overseer(lab_id, provider);
+        match self.store.upsert_agent(&lo) {
+            Ok(()) => {
+                self.statuses.insert(lo.id, AgentStatus::Idle);
+                self.messages.insert(lo.id, Vec::new());
+                self.agents.push(lo);
+            }
+            Err(e) => tracing::error!(%lab_id, "Failed to create Lab Overseer: {e}"),
+        }
+    }
+
     fn suggested_new_lab_pos(&self) -> [f32; 2] {
-        if let Some(last) = self.labs.last() {
+        if let Some(last) = self.labs.iter().rev().find(|l| !l.is_command()) {
             [
                 last.canvas_pos[0] + last.canvas_size[0] + 90.0,
                 last.canvas_pos[1],
@@ -793,6 +1328,12 @@ impl eframe::App for AgentLabApp {
         // 1. Drain background CLI / workflow / discovery events
         self.drain_runtime_events();
         self.poll_terminal_exits();
+        if self.theme_reapply {
+            // Set by an overseer SetTheme action (no egui context in the drain).
+            self.theme_reapply = false;
+            theme::apply_theme(ctx, &self.theme_config);
+        }
+        self.poll_auto_watch(Instant::now());
 
         // 2. Step 2D simulation
         let now = Instant::now();
@@ -826,6 +1367,7 @@ impl eframe::App for AgentLabApp {
             self.agy_quota.as_ref(),
             self.claude_stats.as_ref(),
             &self.runs,
+            crate::overseer::log::pending_count(&self.action_log, None),
         );
         for act in top_actions {
             match act {
@@ -856,6 +1398,19 @@ impl eframe::App for AgentLabApp {
                 }
                 TopBarAction::ToggleThemeSettings => {
                     self.theme_settings_open = !self.theme_settings_open;
+                }
+                TopBarAction::OpenApprovals => {
+                    let target = self
+                        .action_log
+                        .iter()
+                        .find(|e| e.is_pending())
+                        .map(|e| e.actor);
+                    if let Some(actor) = target {
+                        self.open_agent_window(actor);
+                        if let Some(st) = self.agent_window_states.get_mut(&actor) {
+                            st.active_tab = crate::ui::agent_window::AgentTab::Actions;
+                        }
+                    }
                 }
                 TopBarAction::SetSchedulerEnabled(val) => {
                     self.scheduler_enabled = val;
@@ -893,7 +1448,9 @@ impl eframe::App for AgentLabApp {
                         self.open_agent_window(agent_id);
                     }
                     SidebarAction::OpenAddAgent(lab_id) => {
-                        self.add_agent_dialog = Some(AddAgentDialogState::new(lab_id));
+                        if !self.is_command_lab(lab_id) {
+                            self.add_agent_dialog = Some(AddAgentDialogState::new(lab_id));
+                        }
                     }
                     SidebarAction::RunWorkflow(wf_id) => {
                         self.runtime.send(RuntimeCommand::TriggerWorkflow {
@@ -935,6 +1492,11 @@ impl eframe::App for AgentLabApp {
                     CanvasTelemetry {
                         usage_stats: Some(&self.usage_stats),
                         git_statuses: Some(&self.git_statuses),
+                        pending_approvals: crate::overseer::log::pending_count(
+                            &self.action_log,
+                            None,
+                        ),
+                        auto_watch_default: self.auto_watch_default,
                     },
                 );
 
@@ -949,7 +1511,9 @@ impl eframe::App for AgentLabApp {
                     match act {
                         CanvasAction::OpenAgent(agent_id) => self.open_agent_window(agent_id),
                         CanvasAction::OpenAddAgent(lab_id) => {
-                            self.add_agent_dialog = Some(AddAgentDialogState::new(lab_id));
+                            if !self.is_command_lab(lab_id) {
+                                self.add_agent_dialog = Some(AddAgentDialogState::new(lab_id));
+                            }
                         }
                         CanvasAction::OpenEditLab(lab_id) => {
                             if let Some(lab) = self.labs.iter().find(|l| l.id == lab_id).cloned() {
@@ -1017,6 +1581,7 @@ impl eframe::App for AgentLabApp {
                 self.claude_stats.as_ref(),
                 win_state,
                 self.terminals.get_mut(&agent_id),
+                &self.action_log,
             );
             collected_agent_actions.extend(a_acts);
         }
@@ -1073,10 +1638,15 @@ impl eframe::App for AgentLabApp {
                     self.statuses.insert(agent_id, AgentStatus::Idle);
                 }
                 AgentWindowAction::DeleteAgent(agent_id) => {
-                    if let Err(e) = self.store.delete_agent(agent_id) {
-                        tracing::error!(%agent_id, "Failed to delete agent: {e}");
+                    // A refused delete (e.g. the Environment Overseer) must not
+                    // drop the agent from memory either.
+                    match self.store.delete_agent(agent_id) {
+                        Ok(()) => self.forget_agent(agent_id),
+                        Err(e) => {
+                            tracing::error!(%agent_id, "Failed to delete agent: {e}");
+                            self.push_system_message(agent_id, format!("Not deleted: {e}"));
+                        }
                     }
-                    self.forget_agent(agent_id);
                 }
                 AgentWindowAction::CloseWindow(agent_id) => {
                     // A running terminal keeps going; reopening the window reattaches.
@@ -1093,72 +1663,63 @@ impl eframe::App for AgentLabApp {
                 AgentWindowAction::CloseTerminal(agent_id) => {
                     self.close_terminal(agent_id);
                 }
+                AgentWindowAction::ApproveAction(entry_id) => {
+                    self.resolve_pending_action(entry_id, true);
+                }
+                AgentWindowAction::RejectAction(entry_id) => {
+                    self.resolve_pending_action(entry_id, false);
+                }
+                AgentWindowAction::JumpToTarget(target) => match target {
+                    crate::overseer::log::LogTarget::Agent(id) => {
+                        if self.agents.iter().any(|a| a.id == id) {
+                            self.open_agent_window(id);
+                        }
+                    }
+                    crate::overseer::log::LogTarget::Lab(id) => {
+                        if let (Some(vp), Some(lab)) = (
+                            self.canvas_interaction.last_viewport,
+                            self.labs.iter().find(|l| l.id == id),
+                        ) {
+                            self.camera.focus_lab(vp, lab);
+                        }
+                    }
+                },
             }
         }
 
         // 7. Create/Edit Lab Dialog
         if let Some(mut dialog) = self.lab_dialog.take() {
-            match show_lab_dialog(ctx, &mut dialog, &self.mcps) {
-                Some(LabDialogAction::SaveLab(mut lab)) => {
-                    // The dialog is non-modal, so the lab may have been moved or
-                    // resized on the canvas since it was opened; keep that layout.
-                    if let Some(existing) = self.labs.iter().find(|l| l.id == lab.id) {
-                        lab.canvas_pos = existing.canvas_pos;
-                        lab.canvas_size = existing.canvas_size;
-                        lab.collapsed = existing.collapsed;
-                    }
+            match show_lab_dialog(ctx, &mut dialog, &self.mcps, self.auto_watch_default) {
+                Some(LabDialogAction::SaveLab(draft)) => {
+                    let existing = self.labs.iter().find(|l| l.id == draft.id);
+                    let is_new = existing.is_none();
+                    let lab = merge_saved_lab(existing, draft, dialog.auto_watch_baseline);
                     log_db("save lab", self.store.upsert_lab(&lab));
+                    let lab_id = lab.id;
                     if let Some(existing) = self.labs.iter_mut().find(|l| l.id == lab.id) {
                         *existing = lab;
                     } else {
                         self.labs.push(lab);
                     }
+                    if is_new {
+                        self.create_lab_overseer(lab_id, dialog.lo_provider);
+                    }
                     self.runtime.send(RuntimeCommand::RefreshGitStatuses);
                 }
                 Some(LabDialogAction::DeleteLab(lab_id)) => {
-                    if let Err(e) = self.store.delete_lab(lab_id) {
-                        tracing::error!(%lab_id, "Failed to delete lab: {e}");
+                    // A refused delete (the Command Lab) must leave memory as is.
+                    match self.store.delete_lab(lab_id) {
+                        Ok(()) => self.forget_lab(lab_id),
+                        Err(e) => tracing::error!(%lab_id, "Failed to delete lab: {e}"),
                     }
-                    self.labs.retain(|l| l.id != lab_id);
-                    self.git_statuses.remove(&lab_id);
-                    self.links
-                        .retain(|lk| lk.from_lab_id != lab_id && lk.to_lab_id != lab_id);
-                    let removed_agents: Vec<Uuid> = self
-                        .agents
-                        .iter()
-                        .filter(|a| a.lab_id == lab_id)
-                        .map(|a| a.id)
-                        .collect();
-                    for aid in removed_agents {
-                        self.forget_agent(aid);
-                    }
-                    for wf in self.workflows.iter_mut() {
-                        if wf.lab_id == Some(lab_id) {
-                            wf.lab_id = None;
-                        }
-                    }
-                    if let Some(draft) = self.workflow_panel_state.draft.as_mut() {
-                        if draft.lab_id == Some(lab_id) {
-                            draft.lab_id = None;
-                        }
-                    }
-                    // Non-modal dialogs may still point at the deleted lab.
-                    if let Some(d) = self.add_agent_dialog.as_mut() {
-                        if d.agent.lab_id == lab_id {
-                            match self.labs.first() {
-                                Some(l) => d.agent.lab_id = l.id,
-                                None => self.add_agent_dialog = None,
-                            }
-                        }
-                    }
-                    if let Some(d) = self.connect_labs_dialog.as_mut() {
-                        if d.from_lab_id == Some(lab_id) {
-                            d.from_lab_id = None;
-                        }
-                        if d.to_lab_id == Some(lab_id) {
-                            d.to_lab_id = None;
-                        }
-                    }
+                }
+                Some(LabDialogAction::SetGlobalAutoWatch(on)) => {
+                    self.auto_watch_default = on;
+                    log_db(
+                        "save auto-watch default",
+                        self.store.set_auto_watch_default(on),
+                    );
+                    self.lab_dialog = Some(dialog);
                 }
                 Some(LabDialogAction::Close) => {}
                 None => {
@@ -1170,9 +1731,15 @@ impl eframe::App for AgentLabApp {
         // 8. Add Agent Dialog
         if let Some(mut dialog) = self.add_agent_dialog.take() {
             match show_add_agent_dialog(ctx, &mut dialog, &self.labs, &self.agy_models) {
-                Some(AddAgentAction::Create(agent)) => {
+                Some(AddAgentAction::Create(mut agent)) => {
                     let aid = agent.id;
-                    if !self.labs.iter().any(|l| l.id == agent.lab_id) {
+                    // Agents added here are always workers, never in the Command Lab.
+                    agent.kind = crate::model::AgentKind::Worker;
+                    if !self
+                        .labs
+                        .iter()
+                        .any(|l| l.id == agent.lab_id && !l.is_command())
+                    {
                         // Lab was deleted while the dialog was open; keep it open
                         // so another lab can be picked.
                         self.add_agent_dialog = Some(dialog);
@@ -1204,8 +1771,8 @@ impl eframe::App for AgentLabApp {
                 &self.workflows,
             ) {
                 Some(ConnectLabsAction::AddLink(link)) => {
-                    let labs_exist = self.labs.iter().any(|l| l.id == link.from_lab_id)
-                        && self.labs.iter().any(|l| l.id == link.to_lab_id);
+                    let standard = |id: Uuid| self.labs.iter().any(|l| l.id == id && !l.is_command());
+                    let labs_exist = standard(link.from_lab_id) && standard(link.to_lab_id);
                     if labs_exist {
                         match self.store.upsert_link(&link) {
                             Ok(()) => self.links.push(link),

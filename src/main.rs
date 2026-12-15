@@ -13,9 +13,16 @@ fn main() -> eframe::Result<()> {
         )
         .init();
 
-    let db_path = ProjectDirs::from("dev", "agent-lab", "AgentLab")
-        .map(|d| d.data_local_dir().join("agent_lab.db"))
+    let data_dir = ProjectDirs::from("dev", "agent-lab", "AgentLab")
+        .map(|d| d.data_local_dir().to_path_buf());
+    let db_path = data_dir
+        .as_ref()
+        .map(|d| d.join("agent_lab.db"))
         .unwrap_or_else(|| PathBuf::from(".agent_lab.db"));
+    // Command Lab folder: generated knowledge pack and the overseer's memory.
+    let overseer_root = data_dir
+        .map(|d| d.join("overseer"))
+        .unwrap_or_else(|| PathBuf::from(".agent_lab_overseer"));
 
     let store = Store::open(&db_path).expect("Failed to open Agent Lab SQLite database");
 
@@ -25,6 +32,13 @@ fn main() -> eframe::Result<()> {
             .unwrap_or_else(|| PathBuf::from("/"))
     });
     let _ = store.bootstrap_if_empty(default_root);
+    // After the first-run seed, so a fresh install still gets "Main Lab".
+    if let Err(e) = store.ensure_overseers(&overseer_root) {
+        tracing::error!("Failed to set up the Command Lab and overseers: {e}");
+    }
+    if let Err(e) = agent_lab::overseer::knowledge::write_command_lab_files(&overseer_root) {
+        tracing::error!("Failed to write the overseer knowledge pack: {e}");
+    }
 
     let scheduler_enabled = store
         .get_setting("scheduler_enabled")
@@ -51,6 +65,7 @@ fn main() -> eframe::Result<()> {
                 store,
                 runtime,
                 scheduler_enabled,
+                overseer_root,
             )))
         }),
     )

@@ -65,6 +65,7 @@ pub fn station_heat_key(kind: &StationKind) -> String {
         StationKind::ToolTerminal => "shell".to_string(),
         StationKind::ToolWeb => "web".to_string(),
         StationKind::ToolGit => "git".to_string(),
+        StationKind::Command => "command".to_string(),
     }
 }
 
@@ -382,7 +383,23 @@ impl WorldSim {
             let arena_min_y = 64.0 + notes_offset;
             let arena_max_y = (h - 102.0).max(arena_min_y + 52.0);
 
-            if matches!(status, AgentStatus::Idle) {
+            let command_post = if agent.is_overseer() && matches!(status, AgentStatus::Idle) {
+                stations
+                    .iter()
+                    .find(|s| s.kind == StationKind::Command)
+                    .map(|s| s.center())
+            } else {
+                None
+            };
+            if let Some(anchor) = command_post {
+                // Overseers wait at their console or desk instead of roaming.
+                state.active_station = StationKind::Command;
+                let stand_pos = approach_point(anchor, lab.canvas_size, idx);
+                state.target_pos = [
+                    stand_pos[0].clamp(arena_min_x - 8.0, arena_max_x + 8.0),
+                    stand_pos[1].clamp(arena_min_y - 4.0, arena_max_y + 12.0),
+                ];
+            } else if matches!(status, AgentStatus::Idle) {
                 state.roam_timer -= dt;
                 if state.roam_timer <= 0.0 {
                     state.roam_timer = 3.5 + ((self.elapsed * 13.7 + seed).sin().abs() * 4.5);
@@ -519,7 +536,7 @@ pub fn collect_linked_dirs_for_lab(
     let mut out = Vec::new();
     for link in links {
         if link.share_workspace_dir && link.from_lab_id == lab_id {
-            if let Some(target) = labs_map.get(&link.to_lab_id) {
+            if let Some(target) = labs_map.get(&link.to_lab_id).filter(|l| !l.is_command()) {
                 if !out.contains(&target.root_path) {
                     out.push(target.root_path.clone());
                 }
@@ -596,6 +613,74 @@ pub fn compute_lab_auto_fit_size(
 }
 
 /// Computes the visual positions of all stations (Folders, MCPs/Services, Skills, Tools, Desk, Lounge) inside a Lab.
+/// Stations of the Command Lab: its folder column (already in `stations`),
+/// the overseer console in the middle, the think desk, the lounge and the
+/// tool bay (the Environment Overseer's own tool calls still need a
+/// destination). There is no MCP or skill rack: no workers live here.
+fn command_lab_stations(lab: &Lab, mut stations: Vec<StationLayout>, notes_offset: f32) -> Vec<StationLayout> {
+    let w = lab.canvas_size[0];
+    let h = lab.canvas_size[1];
+    push_tool_bay(&mut stations, w, h);
+    let cx = w * 0.5;
+    let center_top_y = 66.0 + notes_offset;
+    let center_bot_y = (h - 108.0).max(center_top_y + 44.0);
+    let console_y = ((center_top_y + center_bot_y) * 0.5 - 15.0).max(center_top_y + 32.0);
+    stations.push(StationLayout {
+        kind: StationKind::Command,
+        label: "CONSOLE".to_string(),
+        sublabel: "overseer".to_string(),
+        local_min: [cx - 62.0, console_y],
+        local_size: [124.0, 30.0],
+        status_dot: None,
+    });
+    push_center_pads(&mut stations, w, center_top_y, center_bot_y);
+    stations
+}
+
+fn push_tool_bay(stations: &mut Vec<StationLayout>, w: f32, h: f32) {
+    let tools = [
+        (StationKind::ToolCode, "CODE", "files"),
+        (StationKind::ToolTerminal, "SHELL", "bash"),
+        (StationKind::ToolWeb, "WEB", "net"),
+        (StationKind::ToolGit, "GIT", "vcs"),
+    ];
+    let bay_left = 14.0;
+    let bay_right = w - 14.0;
+    let gap = 8.0;
+    let tool_w = ((bay_right - bay_left - gap * 3.0) / 4.0).max(58.0);
+    let tool_y = h - 42.0;
+    for (i, (kind, label, sub)) in tools.into_iter().enumerate() {
+        stations.push(StationLayout {
+            kind,
+            label: label.to_string(),
+            sublabel: sub.to_string(),
+            local_min: [bay_left + (i as f32) * (tool_w + gap), tool_y],
+            local_size: [tool_w, 30.0],
+            status_dot: None,
+        });
+    }
+}
+
+fn push_center_pads(stations: &mut Vec<StationLayout>, w: f32, center_top_y: f32, center_bot_y: f32) {
+    let cx = w * 0.5;
+    stations.push(StationLayout {
+        kind: StationKind::ThinkingDesk,
+        label: "THINK DESK".to_string(),
+        sublabel: "plan".to_string(),
+        local_min: [cx - 44.0, center_top_y],
+        local_size: [88.0, 26.0],
+        status_dot: None,
+    });
+    stations.push(StationLayout {
+        kind: StationKind::IdleLounge,
+        label: "LOUNGE".to_string(),
+        sublabel: "idle".to_string(),
+        local_min: [cx - 40.0, center_bot_y],
+        local_size: [80.0, 24.0],
+        status_dot: None,
+    });
+}
+
 pub fn compute_lab_stations(
     lab: &Lab,
     lab_agents: &[&AgentConfig],
@@ -641,8 +726,17 @@ pub fn compute_lab_stations(
         });
     }
 
+    if lab.is_command() {
+        return command_lab_stations(lab, stations, notes_offset);
+    }
+
     // 2. Right column: Connected Services & MCPs + Active Skills mini-rack
-    let active_providers: HashSet<_> = lab_agents.iter().map(|a| a.provider).collect();
+    // Only workers decide which CLI's MCPs show; an overseer uses no MCPs here.
+    let active_providers: HashSet<_> = lab_agents
+        .iter()
+        .filter(|a| !a.is_overseer())
+        .map(|a| a.provider)
+        .collect();
     let mut filtered_mcps: Vec<&DiscoveredMcp> = all_mcps
         .iter()
         .filter(|m| {
@@ -724,48 +818,27 @@ pub fn compute_lab_stations(
     }
 
     // 3. Bottom bay: Core Tool Workbenches
-    let tools = [
-        (StationKind::ToolCode, "CODE", "files"),
-        (StationKind::ToolTerminal, "SHELL", "bash"),
-        (StationKind::ToolWeb, "WEB", "net"),
-        (StationKind::ToolGit, "GIT", "vcs"),
-    ];
-    let bay_left = 14.0;
-    let bay_right = w - 14.0;
-    let gap = 8.0;
-    let tool_w = ((bay_right - bay_left - gap * 3.0) / 4.0).max(58.0);
-    let tool_y = h - 42.0;
-    for (i, (kind, label, sub)) in tools.into_iter().enumerate() {
+    push_tool_bay(&mut stations, w, h);
+
+    // 4. Center arena pads: Thinking Desk & Idle Lounge
+    let center_top_y = 66.0 + notes_offset;
+    let center_bot_y = (h - 108.0).max(center_top_y + 44.0);
+    push_center_pads(&mut stations, w, center_top_y, center_bot_y);
+
+    // 5. Overseer desk between the think desk and the lounge, when the Lab has one
+    if lab_agents.iter().any(|a| a.kind == crate::model::AgentKind::LabOverseer) {
+        let desk_h = 24.0;
+        let gap_top = center_top_y + 26.0;
+        let desk_y = ((gap_top + center_bot_y) * 0.5 - desk_h * 0.5).max(gap_top + 2.0);
         stations.push(StationLayout {
-            kind,
-            label: label.to_string(),
-            sublabel: sub.to_string(),
-            local_min: [bay_left + (i as f32) * (tool_w + gap), tool_y],
-            local_size: [tool_w, 30.0],
+            kind: StationKind::Command,
+            label: "OVERSEER".to_string(),
+            sublabel: "desk".to_string(),
+            local_min: [w * 0.5 - 48.0, desk_y],
+            local_size: [96.0, desk_h],
             status_dot: None,
         });
     }
-
-    // 4. Center arena pads: Thinking Desk & Idle Lounge
-    let cx = w * 0.5;
-    let center_top_y = 66.0 + notes_offset;
-    let center_bot_y = (h - 108.0).max(center_top_y + 44.0);
-    stations.push(StationLayout {
-        kind: StationKind::ThinkingDesk,
-        label: "THINK DESK".to_string(),
-        sublabel: "plan".to_string(),
-        local_min: [cx - 44.0, center_top_y],
-        local_size: [88.0, 26.0],
-        status_dot: None,
-    });
-    stations.push(StationLayout {
-        kind: StationKind::IdleLounge,
-        label: "LOUNGE".to_string(),
-        sublabel: "idle".to_string(),
-        local_min: [cx - 40.0, center_bot_y],
-        local_size: [80.0, 24.0],
-        status_dot: None,
-    });
 
     stations
 }
@@ -805,6 +878,21 @@ pub fn derive_effective_conduits(
         seen_auto.insert((link.from_lab_id, link.to_lab_id, link.kind));
     }
 
+    // 1b. One derived Overseer conduit from the Command Lab to each Standard Lab
+    if let Some(cmd) = labs.iter().find(|l| l.is_command()) {
+        for lab in labs.iter().filter(|l| !l.is_command()) {
+            conduits.push(EffectiveConduit {
+                id: None,
+                from_lab_id: cmd.id,
+                to_lab_id: lab.id,
+                kind: LinkKind::Overseer,
+                label: "Overseer".to_string(),
+                share_workspace_dir: false,
+                is_auto: true,
+            });
+        }
+    }
+
     // 2. Auto-detected cross-Lab workflow handoffs
     let agent_lab: HashMap<Uuid, Uuid> = agents.iter().map(|a| (a.id, a.lab_id)).collect();
     for wf in workflows {
@@ -835,6 +923,10 @@ pub fn derive_effective_conduits(
         for j in (i + 1)..labs.len() {
             let a = &labs[i];
             let b = &labs[j];
+            // The Command Lab's folder is the overseer's own, never a shared workspace.
+            if a.is_command() || b.is_command() {
+                continue;
+            }
             let a_folders = a.all_folders();
             let b_folders = b.all_folders();
             let shared = a_folders.iter().find(|fa| b_folders.contains(fa));

@@ -1,0 +1,104 @@
+## Action blocks
+
+You change Agent Lab by ending your final reply with one or more fenced blocks
+tagged `agentlab-actions`. Each block holds one JSON object or a JSON array of
+objects. Every object has an `"action"` field. Agent Lab reads only the blocks
+in your **final reply** (text after your last tool call). Blocks you write
+earlier in a turn, or inside other code fences, are ignored.
+
+Names or ids: wherever a field names a Lab, agent or workflow, give its exact
+name or its id from the snapshot. A name that matches nothing, or more than
+one thing, is rejected. Prefer ids when names repeat.
+
+Field values: `provider` is `"claude"` or `"agy"`. `permission_mode` is one of
+`"plan"`, `"accept_edits"`, `"auto"`, `"sandbox"`, `"bypass"`. `effort` is one
+of `"low"`, `"medium"`, `"high"`, `"xhigh"`, `"max"`. Optional fields can be
+left out.
+
+| Action | Fields | Who |
+|---|---|---|
+| `CreateLab` | `name`, `root_path` (existing absolute folder), `lo_provider`? | EO |
+| `EditLab` | `lab`, `name`?, `notes`?, `accent_color`? (`[r,g,b]`) | EO |
+| `DeleteLab` | `lab` | EO, needs user approval |
+| `CreateAgent` | `lab`, `name`, `role`?, `provider`?, `model`?, `permission_mode`?, `effort`?, `system_prompt`? | EO |
+| `EditAgent` | `agent`, `name`?, `role`?, `provider`?, `model`?, `permission_mode`?, `effort`?, `system_prompt`? | EO; LO for its own workers, no `permission_mode` |
+| `DeleteAgent` | `agent` | EO, needs user approval |
+| `LinkLabs` | `from`, `to`, `label`?, `share_workspace_dir`? | EO |
+| `UnlinkLabs` | `from`, `to` | EO, needs user approval |
+| `SendTask` | `target` (agent, or a Lab meaning its Lab Overseer), `prompt` | EO; LO to its own workers |
+| `CreateWorkflow` | `name`, `lab`?, `trigger`? (`{"type":"manual"}`, `{"type":"interval","minutes":30}`, `{"type":"cron","expression":"0 0 2 * * *"}`), `steps` (`[{"agent":..,"prompt":..}]`), `enabled`? | EO |
+| `TriggerWorkflow` | `workflow`, `input`? | EO |
+| `SetScheduler` | `enabled` | EO |
+| `SetTheme` | `preset` (`"Observatory Void"`, `"Phosphor CRT"`, `"Classic Blueprint"`) | EO |
+| `SetAutoWatch` | `lab`? (omit for the global default), `value` (`true`, `false`, or `null` = follow the global default) | EO |
+| `Remember` | `note` | EO, LO |
+| `ReportToOverseer` | `summary` | LO |
+
+Any change of a `permission_mode` to `"bypass"`, and every `DeleteLab`,
+`DeleteAgent` and `UnlinkLabs`, waits for the user to approve it in your
+Actions tab. Never assume such an action ran until a result says so.
+
+Example (one block, two actions):
+
+```agentlab-actions
+[
+  {"action": "CreateAgent", "lab": "Backend", "name": "Tester", "role": "Writes tests", "provider": "claude"},
+  {"action": "SendTask", "target": "Tester", "prompt": "Add unit tests for the parser module."}
+]
+```
+
+More examples, one per action:
+
+```agentlab-actions
+{"action": "CreateLab", "name": "Docs", "root_path": "/home/me/projects/docs", "lo_provider": "agy"}
+```
+```agentlab-actions
+{"action": "EditLab", "lab": "Docs", "notes": "User manual", "accent_color": [52, 211, 153]}
+```
+```agentlab-actions
+{"action": "DeleteLab", "lab": "Old Experiments"}
+```
+```agentlab-actions
+{"action": "EditAgent", "agent": "Tester", "effort": "high", "model": "sonnet"}
+```
+```agentlab-actions
+{"action": "DeleteAgent", "agent": "Tester"}
+```
+```agentlab-actions
+{"action": "LinkLabs", "from": "Web", "to": "Backend", "label": "API contract", "share_workspace_dir": true}
+```
+```agentlab-actions
+{"action": "UnlinkLabs", "from": "Web", "to": "Backend"}
+```
+```agentlab-actions
+{"action": "SendTask", "target": "Backend", "prompt": "Check why CI fails and fix it."}
+```
+```agentlab-actions
+{"action": "CreateWorkflow", "name": "Nightly review", "lab": "Backend", "trigger": {"type": "cron", "expression": "0 0 2 * * *"}, "steps": [{"agent": "Tester", "prompt": "Run the test suite and summarize failures."}], "enabled": true}
+```
+```agentlab-actions
+{"action": "TriggerWorkflow", "workflow": "Nightly review", "input": "focus on the parser"}
+```
+```agentlab-actions
+{"action": "SetScheduler", "enabled": true}
+```
+```agentlab-actions
+{"action": "SetTheme", "preset": "Classic Blueprint"}
+```
+```agentlab-actions
+{"action": "SetAutoWatch", "lab": "Backend", "value": false}
+```
+```agentlab-actions
+{"action": "Remember", "note": "The user prefers claude for code review agents."}
+```
+```agentlab-actions
+{"action": "ReportToOverseer", "summary": "Backend CI is green again; Tester fixed two flaky tests."}
+```
+
+## How results come back
+
+Agent Lab applies your actions after your turn ends. Your next turn starts with
+an `[Agent Lab feedback]` section listing each action as applied, waiting for
+approval, or rejected (with the reason), plus parse errors. Read it before you
+act again. A task you send runs as a separate turn of the target agent; you are
+not told when it finishes unless a Lab Overseer reports back.

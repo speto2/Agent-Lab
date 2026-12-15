@@ -16,6 +16,8 @@ pub enum TopBarAction {
     ToggleSidebar,
     ToggleThemeSettings,
     SetSchedulerEnabled(bool),
+    /// Open the Environment Overseer's Actions tab (pending approvals).
+    OpenApprovals,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -28,6 +30,7 @@ pub fn show_top_bar(
     agy_quota: Option<&AgyQuotaSnapshot>,
     claude_stats: Option<&ClaudeUsageSnapshot>,
     runs: &[WorkflowRun],
+    pending_approvals: usize,
 ) -> Vec<TopBarAction> {
     let mut actions = Vec::new();
     let pal = theme::palette();
@@ -69,6 +72,18 @@ pub fn show_top_bar(
                 );
                 ui.separator();
 
+                if pending_approvals > 0
+                    && ui
+                        .button(
+                            RichText::new(format!("{pending_approvals} to approve"))
+                                .strong()
+                                .color(pal.color_warn),
+                        )
+                        .on_hover_text("Overseer actions waiting for your approval")
+                        .clicked()
+                {
+                    actions.push(TopBarAction::OpenApprovals);
+                }
                 if ui.button("+ New Lab").clicked() {
                     actions.push(TopBarAction::NewLab);
                 }

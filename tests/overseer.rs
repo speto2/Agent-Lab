@@ -1,0 +1,848 @@
+//! Overseer: knowledge pack, snapshots, action protocol, executor and auto-watch.
+
+use agent_lab::model::{
+    AgentConfig, AgentStatus, ChatMessage, Lab, LabLink, LinkKind, MessageRole, Provider, Workflow,
+};
+use agent_lab::overseer::knowledge::{
+    compose_overseer_prompt, effective_system_prompt, write_command_lab_files, ENV_OVERSEER_PACK,
+    LAB_OVERSEER_PACK, MEMORY_FILE,
+};
+use agent_lab::overseer::snapshot::{
+    build_env_snapshot, build_lab_snapshot, SnapshotInput, SNAPSHOT_MAX_BYTES, TRUNCATION_MARKER,
+};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use uuid::Uuid;
+
+struct World {
+    labs: Vec<Lab>,
+    agents: Vec<AgentConfig>,
+    statuses: HashMap<Uuid, AgentStatus>,
+    links: Vec<LabLink>,
+    workflows: Vec<Workflow>,
+    messages: HashMap<Uuid, Vec<ChatMessage>>,
+}
+
+impl World {
+    fn input(&self) -> SnapshotInput<'_> {
+        SnapshotInput {
+            labs: &self.labs,
+            agents: &self.agents,
+            statuses: &self.statuses,
+            links: &self.links,
+            workflows: &self.workflows,
+            messages: &self.messages,
+            scheduler_enabled: true,
+            theme_name: "Phosphor CRT",
+            auto_watch_default: true,
+            memory: "- user likes short answers",
+        }
+    }
+}
+
+fn world() -> World {
+    let cmd = Lab::new_command_lab(PathBuf::from("/tmp/cmd"), [0.0, 0.0]);
+    let a = Lab::new("Backend", PathBuf::from("/tmp/backend"), [600.0, 0.0]);
+    let mut b = Lab::new("Frontend", PathBuf::from("/tmp/frontend"), [1200.0, 0.0]);
+    b.auto_watch = Some(false);
+    let eo = AgentConfig::new_env_overseer(cmd.id, Provider::Claude);
+    let lo_a = AgentConfig::new_lab_overseer(a.id, Provider::Claude);
+    let builder = AgentConfig::new(a.id, "Builder", "Code", Provider::Claude);
+    let designer = AgentConfig::new(b.id, "Designer", "UI", Provider::Agy);
+    let mut statuses = HashMap::new();
+    statuses.insert(builder.id, AgentStatus::Thinking);
+    statuses.insert(designer.id, AgentStatus::Error("boom".into()));
+    let mut messages = HashMap::new();
+    messages.insert(
+        builder.id,
+        vec![ChatMessage::new(
+            builder.id,
+            MessageRole::Assistant,
+            "Refactored the parser module",
+        )],
+    );
+    let link = LabLink::new(b.id, a.id, LinkKind::Manual, "API", true);
+    let mut wf = Workflow::new("Nightly");
+    wf.lab_id = Some(a.id);
+    World {
+        labs: vec![cmd, a, b],
+        agents: vec![eo, lo_a, builder, designer],
+        statuses,
+        links: vec![link],
+        workflows: vec![wf],
+        messages,
+    }
+}
+
+// --- Phase 2: knowledge pack and snapshots ---
+
+#[test]
+fn env_snapshot_lists_labs_agents_links_workflows_and_settings() {
+    let w = world();
+    let s = build_env_snapshot(&w.input());
+    for needle in [
+        "Command Lab",
+        "Backend",
+        "Frontend",
+        "Builder",
+        "Designer",
+        "lab_overseer",
+        "env_overseer",
+        "claude",
+        "agy",
+        "Thinking",
+        "Error",
+        "Frontend -> Backend",
+        "Nightly",
+        "Scheduler: on",
+        "Theme: Phosphor CRT",
+        "Auto-watch default: on",
+        "auto-watch off",
+        "user likes short answers",
+    ] {
+        assert!(s.contains(needle), "snapshot is missing {needle:?}:\n{s}");
+    }
+    assert!(s.contains(&w.agents[2].id.to_string()), "ids are listed");
+}
+
+#[test]
+fn lab_snapshot_shows_only_its_own_lab_with_worker_status_and_last_message() {
+    let w = world();
+    let backend = w.labs[1].id;
+    let s = build_lab_snapshot(backend, &w.input());
+    assert!(s.contains("Backend"));
+    assert!(s.contains("Builder"));
+    assert!(s.contains("Thinking"));
+    assert!(s.contains("Refactored the parser module"));
+    for other in ["Frontend", "Designer", "Command Lab", "Nightly"] {
+        assert!(!s.contains(other), "LO snapshot leaks {other:?}:\n{s}");
+    }
+}
+
+#[test]
+fn snapshots_are_capped_with_a_truncation_marker() {
+    let mut w = world();
+    let backend = w.labs[1].id;
+    for i in 0..400 {
+        w.agents.push(AgentConfig::new(
+            backend,
+            format!("Worker number {i} with a long name"),
+            "role",
+            Provider::Agy,
+        ));
+    }
+    for s in [
+        build_env_snapshot(&w.input()),
+        build_lab_snapshot(backend, &w.input()),
+    ] {
+        assert!(s.len() <= SNAPSHOT_MAX_BYTES, "len {}", s.len());
+        assert!(s.ends_with(TRUNCATION_MARKER));
+    }
+    // Multi-byte text is cut on a char boundary (would panic otherwise).
+    let mut w = world();
+    w.messages.insert(
+        w.agents[2].id,
+        vec![ChatMessage::new(w.agents[2].id, MessageRole::Assistant, "é".repeat(9000))],
+    );
+    let _ = build_lab_snapshot(backend, &w.input());
+}
+
+#[test]
+fn command_lab_files_are_written_and_memory_is_never_overwritten() {
+    let root = std::env::temp_dir().join(format!("agent-lab-pack-{}", Uuid::new_v4()));
+    write_command_lab_files(&root).unwrap();
+    let claude_md = std::fs::read_to_string(root.join("CLAUDE.md")).unwrap();
+    assert!(claude_md.contains("Environment Overseer"));
+    assert!(claude_md.contains("agentlab-actions"));
+    let skill = std::fs::read_to_string(root.join(".claude/skills/agent-lab/SKILL.md")).unwrap();
+    assert!(skill.starts_with("---\nname: agent-lab\n"));
+    assert!(skill.contains("SendTask"));
+    assert_eq!(std::fs::read_to_string(root.join(MEMORY_FILE)).unwrap(), "");
+
+    // Generated files are refreshed; memory is kept.
+    std::fs::write(root.join("CLAUDE.md"), "stale").unwrap();
+    std::fs::write(root.join(MEMORY_FILE), "- keep me\n").unwrap();
+    write_command_lab_files(&root).unwrap();
+    assert_ne!(std::fs::read_to_string(root.join("CLAUDE.md")).unwrap(), "stale");
+    assert_eq!(
+        std::fs::read_to_string(root.join(MEMORY_FILE)).unwrap(),
+        "- keep me\n"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn system_prompt_carries_the_pack_by_kind_and_provider() {
+    let lab = Uuid::new_v4();
+    let mut worker = AgentConfig::new(lab, "W", "r", Provider::Claude);
+    worker.system_prompt = "Be terse.".into();
+    assert_eq!(effective_system_prompt(&worker), "Be terse.");
+
+    let mut lo = AgentConfig::new_lab_overseer(lab, Provider::Agy);
+    lo.system_prompt = "Be terse.".into();
+    let p = effective_system_prompt(&lo);
+    assert!(p.starts_with(LAB_OVERSEER_PACK.trim()));
+    assert!(p.contains("agentlab-actions"));
+    assert!(p.ends_with("Be terse."));
+
+    // A claude EO reads the pack from CLAUDE.md / SKILL.md in its folder.
+    let eo_claude = AgentConfig::new_env_overseer(lab, Provider::Claude);
+    assert_eq!(effective_system_prompt(&eo_claude), "");
+    // agy has no project memory file: the pack rides on the system prompt.
+    let eo_agy = AgentConfig::new_env_overseer(lab, Provider::Agy);
+    assert!(effective_system_prompt(&eo_agy).starts_with(ENV_OVERSEER_PACK.trim()));
+}
+
+#[test]
+fn overseer_prompt_puts_feedback_and_snapshot_before_the_request() {
+    let p = compose_overseer_prompt("SendTask applied", "Labs: ...", "Build it");
+    let f = p.find("[Agent Lab feedback]").unwrap();
+    let s = p.find("[Agent Lab snapshot]").unwrap();
+    let r = p.find("[Request]").unwrap();
+    assert!(f < s && s < r);
+    assert!(p.ends_with("Build it"));
+    let no_feedback = compose_overseer_prompt("", "Labs", "Hi");
+    assert!(!no_feedback.contains("[Agent Lab feedback]"));
+}
+
+// --- Phase 3: action protocol, validation and executor ---
+
+use agent_lab::db::Store;
+use agent_lab::model::AgentKind;
+use agent_lab::overseer::actions::{final_reply, parse_actions, OverseerAction};
+use agent_lab::overseer::executor::{
+    execute_action, process_reply, ActionOutcome, Effect, OverseerWorld,
+};
+use agent_lab::overseer::guard::{DispatchGuard, TaskOrigin, MAX_CHAIN_DEPTH, MAX_TASKS_PER_MINUTE};
+use agent_lab::ui::theme::ThemeConfig;
+use std::collections::HashSet;
+use std::time::{Duration, Instant};
+
+struct Fx {
+    store: Store,
+    labs: Vec<Lab>,
+    agents: Vec<AgentConfig>,
+    links: Vec<LabLink>,
+    workflows: Vec<Workflow>,
+    statuses: HashMap<Uuid, AgentStatus>,
+    terminals: HashSet<Uuid>,
+    scheduler: bool,
+    auto_watch: bool,
+    theme: ThemeConfig,
+    root: PathBuf,
+    guard: DispatchGuard,
+}
+
+impl Fx {
+    fn new() -> Self {
+        let store = Store::open_in_memory().unwrap();
+        let root = std::env::temp_dir().join(format!("agent-lab-exec-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let backend_dir = root.join("backend");
+        let frontend_dir = root.join("frontend");
+        std::fs::create_dir_all(&backend_dir).unwrap();
+        std::fs::create_dir_all(&frontend_dir).unwrap();
+        let a = Lab::new("Backend", backend_dir, [600.0, 0.0]);
+        let b = Lab::new("Frontend", frontend_dir, [1200.0, 0.0]);
+        store.upsert_lab(&a).unwrap();
+        store.upsert_lab(&b).unwrap();
+        let builder = AgentConfig::new(a.id, "Builder", "Code", Provider::Claude);
+        let designer = AgentConfig::new(b.id, "Designer", "UI", Provider::Agy);
+        store.upsert_agent(&builder).unwrap();
+        store.upsert_agent(&designer).unwrap();
+        store.ensure_overseers(&root.join("overseer")).unwrap();
+        Fx {
+            labs: store.load_all_labs().unwrap(),
+            agents: store.load_all_agents().unwrap(),
+            links: Vec::new(),
+            workflows: Vec::new(),
+            statuses: HashMap::new(),
+            terminals: HashSet::new(),
+            scheduler: false,
+            auto_watch: true,
+            theme: ThemeConfig::default(),
+            root: root.join("overseer"),
+            guard: DispatchGuard::default(),
+            store,
+        }
+    }
+
+    fn world(&mut self) -> (OverseerWorld<'_>, &mut DispatchGuard) {
+        (
+            OverseerWorld {
+                store: &self.store,
+                labs: &mut self.labs,
+                agents: &mut self.agents,
+                links: &mut self.links,
+                workflows: &mut self.workflows,
+                statuses: &self.statuses,
+                live_terminals: &self.terminals,
+                scheduler_enabled: &mut self.scheduler,
+                auto_watch_default: &mut self.auto_watch,
+                theme: &mut self.theme,
+                command_root: &self.root,
+            },
+            &mut self.guard,
+        )
+    }
+
+    fn id(&self, name: &str) -> Uuid {
+        self.agents.iter().find(|a| a.name == name).unwrap().id
+    }
+    fn eo(&self) -> Uuid {
+        self.agents.iter().find(|a| a.kind == AgentKind::EnvOverseer).unwrap().id
+    }
+    fn lab(&self, name: &str) -> Uuid {
+        self.labs.iter().find(|l| l.name == name).unwrap().id
+    }
+    fn lo(&self, lab: &str) -> Uuid {
+        let lab = self.lab(lab);
+        self.agents
+            .iter()
+            .find(|a| a.kind == AgentKind::LabOverseer && a.lab_id == lab)
+            .unwrap()
+            .id
+    }
+
+    fn run(&mut self, actor: Uuid, json: &str) -> (ActionOutcome, Vec<Effect>) {
+        let action: OverseerAction = serde_json::from_str(json).unwrap();
+        let (mut w, g) = self.world();
+        execute_action(&mut w, g, actor, &action, false, Instant::now())
+    }
+}
+
+fn rejected(o: &ActionOutcome) -> bool {
+    matches!(o, ActionOutcome::Rejected(_))
+}
+
+#[test]
+fn parse_reads_objects_arrays_and_multiple_blocks() {
+    let text = "Plan done.\n```agentlab-actions\n{\"action\":\"SetScheduler\",\"enabled\":true}\n```\nand\n\
+                ```agentlab-actions\n[{\"action\":\"Remember\",\"note\":\"a\"},{\"action\":\"SendTask\",\"target\":\"Builder\",\"prompt\":\"go\"}]\n```\n";
+    let (actions, errors) = parse_actions(text);
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(actions.len(), 3);
+    assert_eq!(actions[0], OverseerAction::SetScheduler { enabled: true });
+    assert!(matches!(&actions[2], OverseerAction::SendTask { target, .. } if target == "Builder"));
+}
+
+#[test]
+fn parse_reports_malformed_and_unknown_actions_without_panicking() {
+    for bad in [
+        "```agentlab-actions\n{not json\n```",
+        "```agentlab-actions\n{\"action\":\"Explode\"}\n```",
+        "```agentlab-actions\n{\"action\":\"SendTask\"}\n```",
+        "```agentlab-actions\n{\"action\":\"SetScheduler\",\"enabled\":true}\n",
+        "```agentlab-actions\n42\n```",
+    ] {
+        let (actions, errors) = parse_actions(bad);
+        assert!(actions.is_empty(), "{bad}");
+        assert_eq!(errors.len(), 1, "{bad}: {errors:?}");
+    }
+    // One bad item does not drop the good ones in the same array.
+    let (actions, errors) = parse_actions(
+        "```agentlab-actions\n[{\"action\":\"Remember\",\"note\":\"x\"},{\"action\":\"Nope\"}]\n```",
+    );
+    assert_eq!(actions.len(), 1);
+    assert_eq!(errors.len(), 1);
+}
+
+#[test]
+fn parse_ignores_text_without_blocks_and_other_fences() {
+    assert_eq!(parse_actions("no actions here").0.len(), 0);
+    let (a, e) = parse_actions("```json\n{\"action\":\"SetScheduler\",\"enabled\":true}\n```");
+    assert!(a.is_empty() && e.is_empty());
+}
+
+#[test]
+fn only_the_final_reply_after_the_last_tool_call_is_parsed() {
+    let early = "Example from the skill:\n```agentlab-actions\n{\"action\":\"SetScheduler\",\"enabled\":true}\n```\n";
+    let late = "Done.\n```agentlab-actions\n{\"action\":\"Remember\",\"note\":\"x\"}\n```\n";
+    let text = format!("{early}{late}");
+    let (actions, _) = parse_actions(final_reply(&text, early.len()));
+    assert_eq!(actions.len(), 1);
+    assert!(matches!(actions[0], OverseerAction::Remember { .. }));
+    // Offsets past the end or inside a multi-byte char never panic.
+    assert_eq!(final_reply("é", 1), "");
+    assert_eq!(final_reply("abc", 99), "");
+}
+
+#[test]
+fn worker_blocks_are_ignored() {
+    let mut fx = Fx::new();
+    let builder = fx.id("Builder");
+    let (mut w, g) = fx.world();
+    let report = process_reply(
+        &mut w,
+        g,
+        builder,
+        "```agentlab-actions\n{\"action\":\"SetScheduler\",\"enabled\":true}\n```",
+        Instant::now(),
+    );
+    assert!(report.results.is_empty() && report.effects.is_empty());
+    assert!(!fx.scheduler);
+}
+
+#[test]
+fn lab_overseer_scope_is_enforced() {
+    let mut fx = Fx::new();
+    let lo = fx.lo("Backend");
+    for json in [
+        r#"{"action":"CreateLab","name":"X","root_path":"/tmp"}"#,
+        r#"{"action":"SetScheduler","enabled":true}"#,
+        r#"{"action":"SendTask","target":"Designer","prompt":"hi"}"#,
+        r#"{"action":"EditAgent","agent":"Designer","name":"Y"}"#,
+        r#"{"action":"EditAgent","agent":"Builder","permission_mode":"auto"}"#,
+        r#"{"action":"DeleteAgent","agent":"Builder"}"#,
+    ] {
+        let (o, e) = fx.run(lo, json);
+        assert!(rejected(&o), "{json} -> {o:?}");
+        assert!(e.is_empty());
+    }
+    let (o, _) = fx.run(lo, r#"{"action":"EditAgent","agent":"Builder","role":"Tests"}"#);
+    assert!(matches!(o, ActionOutcome::Applied(_)), "{o:?}");
+    assert_eq!(
+        fx.agents.iter().find(|a| a.name == "Builder").unwrap().role,
+        "Tests"
+    );
+    let (o, e) = fx.run(lo, r#"{"action":"SendTask","target":"Builder","prompt":"fix"}"#);
+    assert!(matches!(o, ActionOutcome::Applied(_)), "{o:?}");
+    assert!(e.iter().any(|x| matches!(x, Effect::Dispatch { depth: 1, .. })));
+    assert!(e.iter().any(|x| matches!(x, Effect::Packet { from_lab, to_lab, .. } if from_lab == to_lab)));
+}
+
+#[test]
+fn environment_overseer_cannot_touch_the_command_lab_or_itself() {
+    let mut fx = Fx::new();
+    let eo = fx.eo();
+    for json in [
+        r#"{"action":"EditLab","lab":"Command Lab","name":"Mine"}"#,
+        r#"{"action":"DeleteLab","lab":"Command Lab"}"#,
+        r#"{"action":"CreateAgent","lab":"Command Lab","name":"Helper"}"#,
+        r#"{"action":"EditAgent","agent":"Environment Overseer","permission_mode":"bypass"}"#,
+        r#"{"action":"DeleteAgent","agent":"Environment Overseer"}"#,
+        r#"{"action":"SendTask","target":"Environment Overseer","prompt":"loop"}"#,
+        r#"{"action":"LinkLabs","from":"Backend","to":"Command Lab"}"#,
+        r#"{"action":"ReportToOverseer","summary":"x"}"#,
+    ] {
+        let (o, _) = fx.run(eo, json);
+        assert!(rejected(&o), "{json} -> {o:?}");
+    }
+}
+
+#[test]
+fn destructive_actions_are_queued_and_only_apply_when_approved() {
+    let mut fx = Fx::new();
+    let eo = fx.eo();
+    let frontend = fx.lab("Frontend");
+    let a: OverseerAction =
+        serde_json::from_str(r#"{"action":"DeleteLab","lab":"Frontend"}"#).unwrap();
+    let (o, e) = {
+        let (mut w, g) = fx.world();
+        execute_action(&mut w, g, eo, &a, false, Instant::now())
+    };
+    assert!(matches!(o, ActionOutcome::Pending(_)), "{o:?}");
+    assert!(e.is_empty());
+    assert!(fx.store.load_all_labs().unwrap().iter().any(|l| l.id == frontend));
+
+    let (o, _) = fx.run(eo, r#"{"action":"LinkLabs","from":"Frontend","to":"Backend"}"#);
+    assert!(matches!(o, ActionOutcome::Applied(_)), "{o:?}");
+    assert!(rejected(
+        &fx.run(eo, r#"{"action":"UnlinkLabs","from":"Frontend","to":"Builder"}"#).0
+    ));
+    for json in [
+        r#"{"action":"DeleteAgent","agent":"Builder"}"#,
+        r#"{"action":"UnlinkLabs","from":"Frontend","to":"Backend"}"#,
+        r#"{"action":"EditAgent","agent":"Builder","permission_mode":"bypass"}"#,
+        r#"{"action":"CreateAgent","lab":"Backend","name":"Risky","permission_mode":"bypass"}"#,
+    ] {
+        let (o, _) = fx.run(eo, json);
+        assert!(matches!(o, ActionOutcome::Pending(_)), "{json} -> {o:?}");
+    }
+    assert_eq!(
+        fx.agents.iter().find(|a| a.name == "Builder").unwrap().permission_mode,
+        agent_lab::model::PermissionMode::AcceptEdits
+    );
+    assert!(!fx.agents.iter().any(|a| a.name == "Risky"));
+    assert_eq!(fx.store.load_all_links().unwrap().len(), 1, "unlink waits");
+
+    // Approval applies it (the app then forgets the Lab in memory).
+    let (o, e) = {
+        let (mut w, g) = fx.world();
+        execute_action(&mut w, g, eo, &a, true, Instant::now())
+    };
+    assert!(matches!(o, ActionOutcome::Applied(_)), "{o:?}");
+    assert!(e.contains(&Effect::LabRemoved(frontend)));
+    assert!(!fx.store.load_all_labs().unwrap().iter().any(|l| l.id == frontend));
+}
+
+#[test]
+fn chain_depth_and_rate_limit_stop_dispatch_loops() {
+    let mut fx = Fx::new();
+    let eo = fx.eo();
+    let lo = fx.lo("Backend");
+    // An LO already at the maximum depth cannot dispatch further.
+    fx.guard.set_origin(
+        lo,
+        TaskOrigin {
+            sender: Some(eo),
+            depth: MAX_CHAIN_DEPTH,
+        },
+    );
+    let (o, _) = fx.run(lo, r#"{"action":"SendTask","target":"Builder","prompt":"x"}"#);
+    assert!(rejected(&o), "{o:?}");
+
+    // Never back to the sender.
+    fx.guard.set_origin(lo, TaskOrigin { sender: Some(eo), depth: 1 });
+    let (o, _) = fx.run(lo, r#"{"action":"SendTask","target":"Builder","prompt":"x"}"#);
+    assert!(matches!(o, ActionOutcome::Applied(_)), "{o:?}");
+
+    // Rate limit: at most N tasks per minute per overseer.
+    let mut fx = Fx::new();
+    let eo = fx.eo();
+    let now = Instant::now();
+    let a: OverseerAction =
+        serde_json::from_str(r#"{"action":"SendTask","target":"Backend","prompt":"x"}"#).unwrap();
+    let mut applied = 0;
+    for _ in 0..(MAX_TASKS_PER_MINUTE + 3) {
+        let (mut w, g) = fx.world();
+        if matches!(
+            execute_action(&mut w, g, eo, &a, false, now).0,
+            ActionOutcome::Applied(_)
+        ) {
+            applied += 1;
+        }
+    }
+    assert_eq!(applied, MAX_TASKS_PER_MINUTE);
+    let later = now + Duration::from_secs(61);
+    let (mut w, g) = fx.world();
+    assert!(matches!(
+        execute_action(&mut w, g, eo, &a, false, later).0,
+        ActionOutcome::Applied(_)
+    ));
+}
+
+#[test]
+fn send_task_to_a_lab_reaches_its_overseer_and_busy_targets_are_refused() {
+    let mut fx = Fx::new();
+    let eo = fx.eo();
+    let lo = fx.lo("Backend");
+    let (o, e) = fx.run(eo, r#"{"action":"SendTask","target":"Backend","prompt":"Ship it"}"#);
+    assert!(matches!(o, ActionOutcome::Applied(_)), "{o:?}");
+    assert!(e.iter().any(
+        |x| matches!(x, Effect::Dispatch { to, depth: 1, from, .. } if *to == lo && *from == eo)
+    ));
+    let command = fx.labs.iter().find(|l| l.is_command()).unwrap().id;
+    let backend = fx.lab("Backend");
+    assert!(e.iter().any(|x| matches!(x,
+        Effect::Packet { from_lab, to_lab, .. } if *from_lab == command && *to_lab == backend)));
+
+    let builder = fx.id("Builder");
+    fx.statuses.insert(builder, AgentStatus::Thinking);
+    let (o, _) = fx.run(eo, r#"{"action":"SendTask","target":"Builder","prompt":"x"}"#);
+    assert!(rejected(&o), "busy");
+    fx.statuses.insert(
+        builder,
+        AgentStatus::NeedsApproval {
+            reason: "r".into(),
+            pending_prompt: String::new(),
+        },
+    );
+    assert!(rejected(&fx.run(eo, r#"{"action":"SendTask","target":"Builder","prompt":"x"}"#).0));
+    fx.statuses.insert(builder, AgentStatus::Idle);
+    fx.terminals.insert(builder);
+    assert!(rejected(&fx.run(eo, r#"{"action":"SendTask","target":"Builder","prompt":"x"}"#).0));
+
+    // A Lab whose LO was deleted cannot take Lab-level tasks.
+    fx.agents.retain(|a| a.id != lo);
+    assert!(rejected(&fx.run(eo, r#"{"action":"SendTask","target":"Backend","prompt":"x"}"#).0));
+}
+
+#[test]
+fn names_resolve_by_id_or_unique_name_and_bad_ones_are_rejected() {
+    let mut fx = Fx::new();
+    let eo = fx.eo();
+    let builder = fx.id("Builder");
+    let (o, _) = fx.run(
+        eo,
+        &format!(r#"{{"action":"EditAgent","agent":"{builder}","role":"by id"}}"#),
+    );
+    assert!(matches!(o, ActionOutcome::Applied(_)), "{o:?}");
+    let (o, _) = fx.run(eo, r#"{"action":"EditAgent","agent":"builder","role":"by name"}"#);
+    assert!(matches!(o, ActionOutcome::Applied(_)), "case-insensitive: {o:?}");
+    match fx.run(eo, r#"{"action":"EditAgent","agent":"Nobody","role":"x"}"#).0 {
+        ActionOutcome::Rejected(m) => assert!(m.contains("Nobody"), "{m}"),
+        o => panic!("{o:?}"),
+    }
+    // Both Labs have an agent named "Overseer": ambiguous.
+    match fx.run(eo, r#"{"action":"EditAgent","agent":"Overseer","role":"x"}"#).0 {
+        ActionOutcome::Rejected(m) => assert!(m.contains("ambiguous"), "{m}"),
+        o => panic!("{o:?}"),
+    }
+}
+
+#[test]
+fn environment_overseer_can_build_and_configure_the_environment() {
+    let mut fx = Fx::new();
+    let eo = fx.eo();
+    let docs = fx.root.parent().unwrap().join("docs");
+    std::fs::create_dir_all(&docs).unwrap();
+    let (o, e) = fx.run(
+        eo,
+        &format!(
+            r#"{{"action":"CreateLab","name":"Docs","root_path":"{}","lo_provider":"agy"}}"#,
+            docs.display()
+        ),
+    );
+    assert!(matches!(o, ActionOutcome::Applied(_)), "{o:?}");
+    let docs_id = fx.lab("Docs");
+    assert!(e.contains(&Effect::LabCreated(docs_id)));
+    let lo = fx
+        .agents
+        .iter()
+        .find(|a| a.lab_id == docs_id && a.kind == AgentKind::LabOverseer)
+        .expect("new Lab gets an LO");
+    assert_eq!(lo.provider, Provider::Agy);
+    assert!(fx.store.load_all_labs().unwrap().iter().any(|l| l.id == docs_id));
+
+    assert!(rejected(
+        &fx.run(eo, r#"{"action":"CreateLab","name":"Ghost","root_path":"/no/such/dir"}"#)
+            .0
+    ));
+
+    let (o, _) = fx.run(
+        eo,
+        r#"{"action":"CreateAgent","lab":"Docs","name":"Writer","provider":"claude","effort":"high"}"#,
+    );
+    assert!(matches!(o, ActionOutcome::Applied(_)), "{o:?}");
+    assert!(fx.store.load_all_agents().unwrap().iter().any(|a| a.name == "Writer"));
+    assert!(rejected(
+        &fx.run(eo, r#"{"action":"CreateAgent","lab":"Docs","name":"X","provider":"gpt"}"#)
+            .0
+    ));
+
+    let (o, _) = fx.run(
+        eo,
+        r#"{"action":"LinkLabs","from":"Docs","to":"Backend","label":"API","share_workspace_dir":true}"#,
+    );
+    assert!(matches!(o, ActionOutcome::Applied(_)), "{o:?}");
+    assert_eq!(fx.store.load_all_links().unwrap().len(), 1);
+
+    let (o, _) = fx.run(
+        eo,
+        r#"{"action":"CreateWorkflow","name":"Nightly","lab":"Docs","trigger":{"type":"cron","expression":"not cron"},"steps":[{"agent":"Writer","prompt":"x"}],"enabled":true}"#,
+    );
+    assert!(rejected(&o), "invalid schedule is rejected");
+    let (o, _) = fx.run(
+        eo,
+        r#"{"action":"CreateWorkflow","name":"Nightly","lab":"Docs","trigger":{"type":"interval","minutes":30},"steps":[{"agent":"Writer","prompt":"x"}],"enabled":true}"#,
+    );
+    assert!(matches!(o, ActionOutcome::Applied(_)), "{o:?}");
+    assert!(fx.workflows[0].next_run_at.is_some());
+    assert_eq!(fx.store.load_all_workflows().unwrap().len(), 1);
+    assert!(rejected(
+        &fx.run(
+            eo,
+            r#"{"action":"CreateWorkflow","name":"W","steps":[{"agent":"Docs","prompt":"x"}]}"#
+        )
+        .0
+    ));
+
+    let (o, e) = fx.run(eo, r#"{"action":"TriggerWorkflow","workflow":"Nightly"}"#);
+    assert!(matches!(o, ActionOutcome::Applied(_)));
+    assert!(matches!(e[0], Effect::TriggerWorkflow { .. }));
+
+    let (_, e) = fx.run(eo, r#"{"action":"SetScheduler","enabled":true}"#);
+    assert!(fx.scheduler && e.contains(&Effect::SchedulerChanged(true)));
+    assert_eq!(fx.store.get_setting("scheduler_enabled").unwrap().as_deref(), Some("true"));
+
+    let (_, e) = fx.run(eo, r#"{"action":"SetTheme","preset":"classic blueprint"}"#);
+    assert_eq!(fx.theme.preset_name, "Classic Blueprint");
+    assert!(e.contains(&Effect::ThemeChanged));
+    assert!(rejected(&fx.run(eo, r#"{"action":"SetTheme","preset":"Neon"}"#).0));
+
+    fx.run(eo, r#"{"action":"SetAutoWatch","value":false}"#);
+    assert!(!fx.auto_watch && !fx.store.auto_watch_default());
+    fx.run(eo, r#"{"action":"SetAutoWatch","lab":"Docs","value":true}"#);
+    assert_eq!(fx.labs.iter().find(|l| l.id == docs_id).unwrap().auto_watch, Some(true));
+    assert!(rejected(&fx.run(eo, r#"{"action":"SetAutoWatch","value":null}"#).0));
+
+    let (o, _) = fx.run(eo, r#"{"action":"EditLab","lab":"Docs","notes":"manual"}"#);
+    assert!(matches!(o, ActionOutcome::Applied(_)));
+    assert_eq!(
+        fx.store.load_all_labs().unwrap().iter().find(|l| l.id == docs_id).unwrap().notes,
+        "manual"
+    );
+
+    let (o, _) = fx.run(eo, r#"{"action":"Remember","note":"User likes claude"}"#);
+    assert!(matches!(o, ActionOutcome::Applied(_)));
+    let mem = std::fs::read_to_string(fx.root.join("memory.md")).unwrap();
+    assert!(mem.contains("User likes claude"));
+    let _ = std::fs::remove_dir_all(fx.root.parent().unwrap());
+}
+
+#[test]
+fn lab_overseer_reports_and_remembers_in_its_own_note_file() {
+    let mut fx = Fx::new();
+    let lo = fx.lo("Backend");
+    let eo = fx.eo();
+    let (o, e) = fx.run(lo, r#"{"action":"ReportToOverseer","summary":"CI green"}"#);
+    assert!(matches!(o, ActionOutcome::Applied(_)));
+    assert!(e.iter().any(|x| matches!(x, Effect::Report { to, .. } if *to == eo)));
+    let command = fx.labs.iter().find(|l| l.is_command()).unwrap().id;
+    assert!(e.iter().any(|x| matches!(x, Effect::Packet { to_lab, .. } if *to_lab == command)));
+
+    fx.run(lo, r#"{"action":"Remember","note":"flaky test in parser"}"#);
+    let path = agent_lab::overseer::knowledge::lab_memory_path(&fx.root, fx.lab("Backend"));
+    assert!(std::fs::read_to_string(path).unwrap().contains("flaky test"));
+    let _ = std::fs::remove_dir_all(fx.root.parent().unwrap());
+}
+
+// --- Phase 7: Lab Overseer auto-watch loop ---
+
+mod auto_watch {
+    use agent_lab::model::{AgentConfig, Lab, Provider};
+    use agent_lab::overseer::watch::{
+        compose_watch_prompt, should_watch, AutoWatch, Readiness, WatchEvent, WatchKind,
+        AUTO_WATCH_DEBOUNCE, MAX_EVENTS_PER_BATCH,
+    };
+    use std::path::PathBuf;
+    use std::time::{Duration, Instant};
+    use uuid::Uuid;
+
+    fn ev(agent: Uuid, kind: WatchKind, depth: u8) -> WatchEvent {
+        WatchEvent {
+            agent_id: agent,
+            agent_name: "Worker".into(),
+            kind,
+            depth,
+        }
+    }
+
+    #[test]
+    fn a_worker_failure_fires_one_lo_turn_after_the_debounce() {
+        let lab = Uuid::new_v4();
+        let worker = Uuid::new_v4();
+        let t0 = Instant::now();
+        let mut w = AutoWatch::default();
+        assert!(w.is_empty());
+        w.record(lab, ev(worker, WatchKind::Failed("exit 1".into()), 0), t0);
+        assert!(!w.is_empty());
+        // Not yet due.
+        let early = w.take_due(t0 + Duration::from_secs(5), |_| Readiness::Ready);
+        assert!(early.is_empty());
+        let due = w.take_due(t0 + AUTO_WATCH_DEBOUNCE, |_| Readiness::Ready);
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].lab_id, lab);
+        assert_eq!(due[0].events.len(), 1);
+        assert!(w.is_empty(), "a fired batch is consumed");
+        let prompt = compose_watch_prompt(&due[0]);
+        assert!(prompt.starts_with("[Auto-watch]"), "{prompt}");
+        assert!(prompt.contains("Worker") && prompt.contains("failed") && prompt.contains("exit 1"));
+    }
+
+    #[test]
+    fn events_inside_the_window_coalesce_into_one_batch() {
+        let lab = Uuid::new_v4();
+        let other_lab = Uuid::new_v4();
+        let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+        let t0 = Instant::now();
+        let mut w = AutoWatch::default();
+        w.record(lab, ev(a, WatchKind::Failed("boom".into()), 0), t0);
+        w.record(
+            lab,
+            ev(b, WatchKind::NeedsApproval("Bash rm".into()), 2),
+            t0 + Duration::from_secs(10),
+        );
+        w.record(
+            lab,
+            ev(a, WatchKind::TaskDone("all green".into()), 1),
+            t0 + Duration::from_secs(19),
+        );
+        w.record(other_lab, ev(a, WatchKind::Failed("x".into()), 0), t0 + Duration::from_secs(15));
+        // The window runs from the first event, so a steady stream cannot starve the LO.
+        let due = w.take_due(t0 + AUTO_WATCH_DEBOUNCE, |_| Readiness::Ready);
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].events.len(), 3);
+        assert_eq!(due[0].depth, 2, "batch depth is the deepest event's");
+        let prompt = compose_watch_prompt(&due[0]);
+        for needle in ["boom", "Bash rm", "all green"] {
+            assert!(prompt.contains(needle), "{prompt}");
+        }
+        // The other Lab's window is still open.
+        assert!(!w.is_empty());
+        let later = w.take_due(t0 + Duration::from_secs(35), |_| Readiness::Ready);
+        assert_eq!(later.len(), 1);
+        assert_eq!(later[0].lab_id, other_lab);
+    }
+
+    #[test]
+    fn a_busy_lo_defers_the_batch_and_a_disabled_lab_drops_it() {
+        let lab = Uuid::new_v4();
+        let worker = Uuid::new_v4();
+        let t0 = Instant::now();
+        let mut w = AutoWatch::default();
+        w.record(lab, ev(worker, WatchKind::Failed("e".into()), 0), t0);
+        let t1 = t0 + AUTO_WATCH_DEBOUNCE;
+        assert!(w.take_due(t1, |_| Readiness::Wait).is_empty());
+        assert!(!w.is_empty(), "kept while the LO is busy");
+        assert_eq!(w.take_due(t1 + Duration::from_secs(1), |_| Readiness::Ready).len(), 1);
+
+        w.record(lab, ev(worker, WatchKind::Failed("e".into()), 0), t1);
+        assert!(w.take_due(t1 + AUTO_WATCH_DEBOUNCE, |_| Readiness::Drop).is_empty());
+        assert!(w.is_empty(), "dropped once auto-watch is off");
+    }
+
+    #[test]
+    fn batches_are_capped_and_forgetting_clears_queues() {
+        let lab = Uuid::new_v4();
+        let gone = Uuid::new_v4();
+        let keep = Uuid::new_v4();
+        let t0 = Instant::now();
+        let mut w = AutoWatch::default();
+        w.record(lab, ev(gone, WatchKind::Failed("gone".into()), 0), t0);
+        w.forget_agent(gone);
+        assert!(w.is_empty(), "an emptied queue is removed");
+        w.record(lab, ev(gone, WatchKind::Failed("gone".into()), 0), t0);
+        for i in 0..(MAX_EVENTS_PER_BATCH + 5) {
+            w.record(lab, ev(keep, WatchKind::Failed(format!("e{i}")), 0), t0);
+        }
+        let due = w.take_due(t0 + AUTO_WATCH_DEBOUNCE, |_| Readiness::Ready);
+        assert_eq!(due[0].events.len(), MAX_EVENTS_PER_BATCH, "oldest dropped");
+        assert!(due[0].events.iter().all(|e| e.agent_id == keep));
+        assert!(
+            compose_watch_prompt(&due[0]).contains(&format!("e{}", MAX_EVENTS_PER_BATCH + 4)),
+            "newest kept"
+        );
+
+        w.record(lab, ev(keep, WatchKind::Failed("x".into()), 0), t0);
+        w.forget_lab(lab);
+        assert!(w.is_empty());
+    }
+
+    #[test]
+    fn only_workers_in_watching_standard_labs_are_watched() {
+        let mut lab = Lab::new("A", PathBuf::from("/tmp/a"), [0.0, 0.0]);
+        let worker = AgentConfig::new(lab.id, "W", "r", Provider::Agy);
+        let lo = AgentConfig::new_lab_overseer(lab.id, Provider::Claude);
+        assert!(should_watch(&lab, &worker, true));
+        assert!(!should_watch(&lab, &lo, true), "the LO's own events never trigger");
+        assert!(!should_watch(&lab, &worker, false), "global default off");
+        lab.auto_watch = Some(true);
+        assert!(should_watch(&lab, &worker, false), "per-Lab override on");
+        lab.auto_watch = Some(false);
+        assert!(!should_watch(&lab, &worker, true), "per-Lab override off");
+        let cmd = Lab::new_command_lab(PathBuf::from("/tmp"), [0.0, 0.0]);
+        let eo = AgentConfig::new_env_overseer(cmd.id, Provider::Claude);
+        assert!(!should_watch(&cmd, &eo, true));
+    }
+
+    #[test]
+    fn user_cancellations_are_not_failures() {
+        assert!(WatchKind::from_turn_error("Turn cancelled by user").is_none());
+        assert_eq!(
+            WatchKind::from_turn_error("claude exited with code 1"),
+            Some(WatchKind::Failed("claude exited with code 1".into()))
+        );
+    }
+}

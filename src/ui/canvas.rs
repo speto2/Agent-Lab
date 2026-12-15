@@ -92,6 +92,10 @@ impl CanvasCamera {
 pub struct CanvasTelemetry<'a> {
     pub usage_stats: Option<&'a HashMap<Uuid, AgentUsageStats>>,
     pub git_statuses: Option<&'a HashMap<Uuid, LabGitStatus>>,
+    /// Overseer actions waiting for approval (badge on the Command Lab header).
+    pub pending_approvals: usize,
+    /// Global Lab Overseer auto-watch default (a Lab may override it).
+    pub auto_watch_default: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -256,6 +260,10 @@ pub fn show_world_canvas(
             labs_snapshot.get(&conduit.from_lab_id),
             labs_snapshot.get(&conduit.to_lab_id),
         ) {
+            let in_flight = sim.packets.iter().any(|p| {
+                (p.from_lab == conduit.from_lab_id && p.to_lab == conduit.to_lab_id)
+                    || (p.from_lab == conduit.to_lab_id && p.to_lab == conduit.from_lab_id)
+            });
             draw_conduit(
                 &painter,
                 rect,
@@ -264,6 +272,7 @@ pub fn show_world_canvas(
                 to_lab,
                 conduit,
                 sim.elapsed,
+                in_flight,
             );
         }
     }
@@ -365,10 +374,16 @@ pub fn show_world_canvas(
             Color32::from_rgba_unmultiplied(0, 0, 0, 140),
         );
         painter.rect_filled(lab_rect, CornerRadius::same(radius), pal.bg_lab);
+        // The Command Lab gets an accent frame so it reads as the control room.
+        let frame_stroke = if lab.is_command() {
+            Stroke::new((1.6 * camera.zoom).clamp(1.0, 2.4), accent.linear_multiply(0.8))
+        } else {
+            Stroke::new(1.0_f32, pal.border_subtle)
+        };
         painter.rect_stroke(
             lab_rect,
             CornerRadius::same(radius),
-            Stroke::new(1.0_f32, pal.border_subtle),
+            frame_stroke,
             egui::StrokeKind::Inside,
         );
 
@@ -506,7 +521,7 @@ pub fn show_world_canvas(
 
             if response.clicked() && !consumed_click {
                 if let Some(p) = lab_pointer {
-                    if add_btn.contains(p) {
+                    if add_btn.contains(p) && !lab.is_command() {
                         actions.push(CanvasAction::OpenAddAgent(lab.id));
                         consumed_click = true;
                     } else if edit_btn.contains(p) {
@@ -520,6 +535,57 @@ pub fn show_world_canvas(
             let min_pills_x = header_rect.min.x + (eff_size[0] * 0.42) * camera.zoom;
             let pill_h = 17.0 * camera.zoom;
             let pill_y = header_rect.center().y - pill_h * 0.5;
+
+            // Command Lab badge
+            if lab.is_command() {
+                if let Some(prect) = draw_header_pill(
+                    &painter,
+                    right_used_x,
+                    min_pills_x,
+                    pill_y,
+                    pill_h,
+                    "COMMAND",
+                    accent,
+                    lab_pointer,
+                    camera.zoom,
+                ) {
+                    right_used_x = prect.min.x - 5.0 * camera.zoom;
+                }
+            }
+
+            // Priority 0: overseer actions waiting for approval (Command Lab)
+            if lab.is_command() && telemetry.pending_approvals > 0 {
+                let label = format!("{} to approve", telemetry.pending_approvals);
+                if let Some(prect) = draw_header_pill(
+                    &painter,
+                    right_used_x,
+                    min_pills_x,
+                    pill_y,
+                    pill_h,
+                    &label,
+                    pal.color_warn,
+                    lab_pointer,
+                    camera.zoom,
+                ) {
+                    header_control_rects.push(prect);
+                    right_used_x = prect.min.x - 5.0 * camera.zoom;
+                    if let (Some(p), Some(eo)) = (
+                        lab_pointer,
+                        lab_agents
+                            .iter()
+                            .find(|a| a.kind == crate::model::AgentKind::EnvOverseer),
+                    ) {
+                        if prect.contains(p) {
+                            hover_tooltip =
+                                Some("Overseer actions waiting for your approval".to_string());
+                            if response.clicked() && !consumed_click {
+                                actions.push(CanvasAction::OpenAgent(eo.id));
+                                consumed_click = true;
+                            }
+                        }
+                    }
+                }
+            }
 
             // Priority 1: NeedsApproval clickable badge
             if let Some(&first_blocked) = approval_agents.first() {
@@ -901,6 +967,41 @@ pub fn show_world_canvas(
                     ),
                 ) + Vec2::new(0.0, bob);
 
+                // Watch lines: an auto-watching Lab Overseer to each busy worker
+                if agent.kind == crate::model::AgentKind::LabOverseer
+                    && lab.effective_auto_watch(telemetry.auto_watch_default)
+                {
+                    for worker in lab_agents.iter().filter(|w| !w.is_overseer()) {
+                        let busy = statuses.get(&worker.id).is_some_and(|s| s.is_busy());
+                        let Some(ws) = sim.agents.get(&worker.id) else {
+                            continue;
+                        };
+                        if !busy {
+                            continue;
+                        }
+                        let wp = camera.world_to_screen(
+                            rect,
+                            Pos2::new(
+                                lab.canvas_pos[0] + ws.local_pos[0],
+                                lab.canvas_pos[1] + ws.local_pos[1],
+                            ),
+                        );
+                        let col = theme::link_color(LinkKind::Overseer);
+                        draw_dashed_line(
+                            &painter,
+                            center,
+                            wp,
+                            Stroke::new(
+                                (1.0 * camera.zoom).clamp(0.6, 1.4),
+                                col.linear_multiply(0.35),
+                            ),
+                            3.0 * camera.zoom,
+                            5.0 * camera.zoom,
+                            sim.elapsed * 8.0,
+                        );
+                    }
+                }
+
                 // Draw tether beam to active station when running a tool (Nebula Violet for skills)
                 if matches!(status, AgentStatus::RunningTool { .. }) {
                     let target_kind = status.target_station();
@@ -1236,24 +1337,24 @@ pub fn show_world_canvas(
             };
 
             let pos = eval_cubic(p0, p1, p2, p3, pkt.progress);
+            let pkt_col = if from_lab.is_command() || to_lab.is_command() {
+                theme::link_color(LinkKind::Overseer)
+            } else {
+                pal.color_handoff
+            };
             painter.circle_filled(
                 pos,
                 9.5 * camera.zoom,
-                Color32::from_rgba_unmultiplied(
-                    pal.color_handoff.r(),
-                    pal.color_handoff.g(),
-                    pal.color_handoff.b(),
-                    65,
-                ),
+                Color32::from_rgba_unmultiplied(pkt_col.r(), pkt_col.g(), pkt_col.b(), 65),
             );
-            painter.circle_filled(pos, 4.8 * camera.zoom, pal.color_handoff);
+            painter.circle_filled(pos, 4.8 * camera.zoom, pkt_col);
             painter.circle_filled(pos, 2.2 * camera.zoom, pal.text_primary);
             painter.text(
                 Pos2::new(pos.x, pos.y - 14.0 * camera.zoom),
                 Align2::CENTER_BOTTOM,
                 &pkt.label,
                 FontId::proportional((10.0 * camera.zoom).clamp(8.0, 13.0)),
-                pal.color_handoff,
+                pkt_col,
             );
         }
     }
@@ -1264,7 +1365,11 @@ pub fn show_world_canvas(
     );
 
     // 6. Floating canvas legend & zoom badge in bottom-left
-    draw_canvas_hud(&painter, rect, camera, labs.len(), conduits.len(), &pal);
+    let user_conduits = conduits
+        .iter()
+        .filter(|c| c.kind != LinkKind::Overseer)
+        .count();
+    draw_canvas_hud(&painter, rect, camera, labs.len(), user_conduits, &pal);
 
     // Hover tooltip
     if let Some(tip) = hover_tooltip {
@@ -1320,6 +1425,7 @@ fn station_tooltip(st: &StationLayout) -> String {
         StationKind::ToolGit => "Git / Version Control Bay".to_string(),
         StationKind::ThinkingDesk => "Thinking & Planning Desk".to_string(),
         StationKind::IdleLounge => "Idle Lounge Pad".to_string(),
+        StationKind::Command => "Overseer Console\nThe overseer waits here between turns".to_string(),
     }
 }
 
@@ -1482,6 +1588,8 @@ fn draw_station(
         Stroke::new(1.0_f32, pal.color_handoff.linear_multiply(0.55))
     } else if matches!(station.kind, StationKind::Folder(_)) && station.sublabel == "root" {
         Stroke::new(1.0_f32, lab_accent.linear_multiply(0.65))
+    } else if station.kind == StationKind::Command {
+        Stroke::new(1.3_f32, theme::rgb(crate::model::COMMAND_LAB_ACCENT))
     } else {
         Stroke::new(1.0_f32, pal.border_subtle)
     };
@@ -1742,6 +1850,33 @@ fn draw_agent_avatar(
         }
     }
 
+    // Overseer marker: amber ring and a small crown above the head
+    if agent.is_overseer() {
+        let col = theme::rgb(crate::model::COMMAND_LAB_ACCENT);
+        painter.circle_stroke(
+            center,
+            radius + 2.6 * zoom,
+            Stroke::new((1.4 * zoom).clamp(0.8, 2.0), col),
+        );
+        let top = center.y - radius * 1.18;
+        let half = radius * 0.5;
+        let h = radius * 0.42;
+        let crown = vec![
+            Pos2::new(center.x - half, top),
+            Pos2::new(center.x - half * 0.55, top - h),
+            Pos2::new(center.x - half * 0.2, top - h * 0.45),
+            Pos2::new(center.x, top - h * 1.1),
+            Pos2::new(center.x + half * 0.2, top - h * 0.45),
+            Pos2::new(center.x + half * 0.55, top - h),
+            Pos2::new(center.x + half, top),
+        ];
+        // Not convex, so draw only the outline.
+        painter.add(egui::Shape::closed_line(
+            crown,
+            Stroke::new((1.4 * zoom).clamp(0.8, 2.0), col),
+        ));
+    }
+
     // Minimalist expressive eyes inside avatar
     let eye_y = center.y - radius * 0.12;
     let eye_dx = radius * 0.28;
@@ -1887,6 +2022,7 @@ fn eval_cubic(p0: Pos2, p1: Pos2, p2: Pos2, p3: Pos2, t: f32) -> Pos2 {
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_conduit(
     painter: &egui::Painter,
     rect: Rect,
@@ -1895,9 +2031,20 @@ fn draw_conduit(
     to_lab: &Lab,
     conduit: &crate::sim::EffectiveConduit,
     elapsed: f32,
+    in_flight: bool,
 ) {
     let (p0, p1, p2, p3) = conduit_bezier_points(rect, camera, from_lab, to_lab);
-    let color = theme::link_color(conduit.kind);
+    let base_color = theme::link_color(conduit.kind);
+    // Overseer conduits stay faint until a task or report travels on them.
+    let is_overseer = conduit.kind == LinkKind::Overseer;
+    let color = if is_overseer && !in_flight {
+        base_color.linear_multiply(0.35)
+    } else if is_overseer {
+        let pulse = 0.75 + 0.25 * (elapsed * 6.0).sin();
+        base_color.linear_multiply(pulse)
+    } else {
+        base_color
+    };
 
     let steps = 28;
     let mut pts = Vec::with_capacity(steps + 1);
@@ -1939,8 +2086,8 @@ fn draw_conduit(
         painter.circle_filled(dot, 3.0 * camera.zoom, pal.text_primary);
     }
 
-    // Midpoint label badge
-    if camera.zoom >= 0.55 {
+    // Midpoint label badge (Overseer conduits only while busy, to keep the canvas calm)
+    if camera.zoom >= 0.55 && (!is_overseer || in_flight) {
         let mid = eval_cubic(p0, p1, p2, p3, 0.5);
         let label = crate::runtime::protocol::truncate_str(&conduit.label, 24);
         let pill_w = ((label.len() as f32) * 5.8 + 14.0) * camera.zoom;

@@ -370,3 +370,24 @@ fn parses_git_status_porcelain_branches_and_dirty_counts() {
     assert_eq!(gs.branch, "main");
     assert_eq!(gs.dirty_count, 1);
 }
+
+#[test]
+fn station_kind_serde_keeps_old_names_and_adds_command() {
+    // Stored tool calls (messages.tool_calls_json) must keep loading.
+    for (kind, json) in [
+        (StationKind::IdleLounge, "\"IdleLounge\""),
+        (StationKind::ThinkingDesk, "\"ThinkingDesk\""),
+        (StationKind::ToolCode, "\"ToolCode\""),
+        (StationKind::ToolTerminal, "\"ToolTerminal\""),
+        (StationKind::ToolWeb, "\"ToolWeb\""),
+        (StationKind::ToolGit, "\"ToolGit\""),
+        (StationKind::Command, "\"Command\""),
+    ] {
+        assert_eq!(serde_json::to_string(&kind).unwrap(), json);
+        assert_eq!(serde_json::from_str::<StationKind>(json).unwrap(), kind);
+    }
+    let old: StationKind = serde_json::from_value(json!({"Mcp": "github"})).unwrap();
+    assert_eq!(old, StationKind::Mcp("github".into()));
+    let old: StationKind = serde_json::from_value(json!({"Folder": "/tmp/x"})).unwrap();
+    assert_eq!(old, StationKind::Folder(PathBuf::from("/tmp/x")));
+}

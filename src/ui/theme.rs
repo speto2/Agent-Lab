@@ -391,6 +391,7 @@ pub fn link_color(k: LinkKind) -> Color32 {
         LinkKind::Manual => pal.color_thinking,
         LinkKind::SharedFolder => pal.color_running,
         LinkKind::WorkflowHandoff => pal.color_handoff,
+        LinkKind::Overseer => rgb(crate::model::COMMAND_LAB_ACCENT),
     }
 }
 

@@ -87,10 +87,11 @@ pub fn show_sidebar(
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        if ui
-                                            .small_button("+")
-                                            .on_hover_text("Add Agent to this Lab")
-                                            .clicked()
+                                        if !lab.is_command()
+                                            && ui
+                                                .small_button("+")
+                                                .on_hover_text("Add Agent to this Lab")
+                                                .clicked()
                                         {
                                             actions.push(SidebarAction::OpenAddAgent(lab.id));
                                         }

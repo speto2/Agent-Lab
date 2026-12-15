@@ -68,6 +68,11 @@ pub struct LabDialogState {
     pub extra_dir_input: String,
     pub error_msg: Option<String>,
     pub folder_picker: Option<FolderPickerState>,
+    /// CLI of the Lab Overseer created with a new Lab.
+    pub lo_provider: Provider,
+    /// `lab.auto_watch` when the dialog opened, to tell a user edit from a
+    /// change made elsewhere meanwhile.
+    pub auto_watch_baseline: Option<bool>,
 }
 
 impl LabDialogState {
@@ -80,11 +85,14 @@ impl LabDialogState {
             extra_dir_input: String::new(),
             error_msg: None,
             folder_picker: None,
+            lo_provider: Provider::Claude,
+            auto_watch_baseline: None,
         }
     }
 
     pub fn edit_lab(lab: Lab) -> Self {
         let root_path_input = lab.root_path.display().to_string();
+        let auto_watch_baseline = lab.auto_watch;
         Self {
             is_new: false,
             lab,
@@ -92,6 +100,8 @@ impl LabDialogState {
             extra_dir_input: String::new(),
             error_msg: None,
             folder_picker: None,
+            lo_provider: Provider::Claude,
+            auto_watch_baseline,
         }
     }
 }
@@ -100,6 +110,8 @@ impl LabDialogState {
 pub enum LabDialogAction {
     SaveLab(Lab),
     DeleteLab(Uuid),
+    /// Global Lab Overseer auto-watch default (toggled in the Command Lab dialog).
+    SetGlobalAutoWatch(bool),
     Close,
 }
 
@@ -107,12 +119,16 @@ pub fn show_lab_dialog(
     ctx: &egui::Context,
     state: &mut LabDialogState,
     all_mcps: &[DiscoveredMcp],
+    global_auto_watch: bool,
 ) -> Option<LabDialogAction> {
     let mut action = None;
     let mut open = true;
     let pal = theme::palette();
+    let is_command = state.lab.is_command();
     let title = if state.is_new {
         "Create New Lab"
+    } else if is_command {
+        "Edit Command Lab"
     } else {
         "Edit Lab"
     };
@@ -130,10 +146,22 @@ pub fn show_lab_dialog(
                     .spacing([12.0, 8.0])
                     .show(ui, |ui| {
                         ui.label("Lab Name:");
-                        ui.text_edit_singleline(&mut state.lab.name);
+                        if is_command {
+                            ui.label(&state.lab.name);
+                        } else {
+                            ui.text_edit_singleline(&mut state.lab.name);
+                        }
                         ui.end_row();
 
                         ui.label("Workspace Folder:");
+                        if is_command {
+                            // Generated knowledge-pack files live here; not editable.
+                            ui.label(
+                                RichText::new(state.root_path_input.as_str())
+                                    .monospace()
+                                    .size(11.0),
+                            );
+                        } else {
                         ui.horizontal(|ui| {
                             ui.add(
                                 egui::TextEdit::singleline(&mut state.root_path_input)
@@ -150,7 +178,59 @@ pub fn show_lab_dialog(
                                     Some(FolderPickerState::new(dir, FolderPickerTarget::LabRoot));
                             }
                         });
+                        }
                         ui.end_row();
+
+                        if is_command {
+                            ui.label("Auto-watch:");
+                            let mut on = global_auto_watch;
+                            if ui
+                                .checkbox(&mut on, "Lab Overseer auto-watch (global default)")
+                                .on_hover_text(
+                                    "Lab Overseers react on their own when a worker fails, needs \
+                                     approval or finishes a task they sent. Each Lab can override this.",
+                                )
+                                .changed()
+                            {
+                                action = Some(LabDialogAction::SetGlobalAutoWatch(on));
+                            }
+                            ui.end_row();
+                        } else {
+                            ui.label("Auto-watch:");
+                            ui.horizontal(|ui| {
+                                let default_label = format!(
+                                    "Default ({})",
+                                    if global_auto_watch { "on" } else { "off" }
+                                );
+                                ui.selectable_value(&mut state.lab.auto_watch, None, default_label);
+                                ui.selectable_value(&mut state.lab.auto_watch, Some(true), "On");
+                                ui.selectable_value(&mut state.lab.auto_watch, Some(false), "Off");
+                            })
+                            .response
+                            .on_hover_text("Whether this Lab's overseer reacts to worker events on its own");
+                            ui.end_row();
+                        }
+
+                        if state.is_new {
+                            ui.label("Lab Overseer CLI:");
+                            ui.horizontal(|ui| {
+                                ui.selectable_value(
+                                    &mut state.lo_provider,
+                                    Provider::Claude,
+                                    "Claude Code",
+                                );
+                                ui.selectable_value(
+                                    &mut state.lo_provider,
+                                    Provider::Agy,
+                                    "Antigravity (agy)",
+                                );
+                            })
+                            .response
+                            .on_hover_text(
+                                "Every new Lab gets a Lab Overseer. You can change its CLI later in its Config tab.",
+                            );
+                            ui.end_row();
+                        }
 
                         ui.label("Accent Color:");
                         ui.horizontal(|ui| {
@@ -304,7 +384,7 @@ pub fn show_lab_dialog(
                     if ui.button("Cancel").clicked() {
                         action = Some(LabDialogAction::Close);
                     }
-                    if !state.is_new {
+                    if !state.is_new && !is_command {
                         ui.with_layout(
                             egui::Layout::right_to_left(egui::Align::Center),
                             |ui| {
@@ -458,7 +538,7 @@ pub fn show_add_agent_dialog(
                     egui::ComboBox::from_id_salt("add_agent_lab")
                         .selected_text(lab_name)
                         .show_ui(ui, |ui| {
-                            for l in labs {
+                            for l in labs.iter().filter(|l| !l.is_command()) {
                                 ui.selectable_value(&mut state.agent.lab_id, l.id, &l.name);
                             }
                         });
@@ -628,10 +708,12 @@ pub struct ConnectLabsDialogState {
 }
 
 impl ConnectLabsDialogState {
+    /// Defaults to the first two Standard Labs; the Command Lab is never linked.
     pub fn new(labs: &[Lab]) -> Self {
+        let mut standard = labs.iter().filter(|l| !l.is_command());
         Self {
-            from_lab_id: labs.first().map(|l| l.id),
-            to_lab_id: labs.get(1).map(|l| l.id),
+            from_lab_id: standard.next().map(|l| l.id),
+            to_lab_id: standard.next().map(|l| l.id),
             label: String::new(),
             share_workspace_dir: true,
         }
@@ -663,7 +745,7 @@ pub fn show_connect_labs_dialog(
         .collapsible(false)
         .default_size([480.0, 380.0])
         .show(ctx, |ui| {
-            if labs.len() < 2 {
+            if labs.iter().filter(|l| !l.is_command()).count() < 2 {
                 ui.label(
                     RichText::new("Create at least 2 Labs to connect workspaces together.")
                         .color(pal.text_muted),
@@ -689,7 +771,7 @@ pub fn show_connect_labs_dialog(
                         egui::ComboBox::from_id_salt("link_from_lab")
                             .selected_text(from_name)
                             .show_ui(ui, |ui| {
-                                for l in labs {
+                                for l in labs.iter().filter(|l| !l.is_command()) {
                                     ui.selectable_value(
                                         &mut state.from_lab_id,
                                         Some(l.id),
@@ -708,7 +790,7 @@ pub fn show_connect_labs_dialog(
                         egui::ComboBox::from_id_salt("link_to_lab")
                             .selected_text(to_name)
                             .show_ui(ui, |ui| {
-                                for l in labs {
+                                for l in labs.iter().filter(|l| !l.is_command()) {
                                     ui.selectable_value(&mut state.to_lab_id, Some(l.id), &l.name);
                                 }
                             });
@@ -765,7 +847,11 @@ pub fn show_connect_labs_dialog(
             );
             ui.add_space(4.0);
 
-            let conduits = derive_effective_conduits(labs, agents, links, workflows);
+            // Overseer conduits are derived and cannot be managed here.
+            let conduits: Vec<_> = derive_effective_conduits(labs, agents, links, workflows)
+                .into_iter()
+                .filter(|c| c.kind != LinkKind::Overseer)
+                .collect();
             egui::ScrollArea::vertical()
                 .max_height(180.0)
                 .show(ui, |ui| {

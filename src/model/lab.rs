@@ -5,6 +5,37 @@ use uuid::Uuid;
 
 use crate::model::Provider;
 
+/// What a Lab is for. Stored as plain text (`standard` / `command`).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, Default)]
+pub enum LabKind {
+    /// A user project workspace.
+    #[default]
+    Standard,
+    /// The single, undeletable Lab that holds the Environment Overseer.
+    Command,
+}
+
+impl LabKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            LabKind::Standard => "standard",
+            LabKind::Command => "command",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s {
+            "command" => LabKind::Command,
+            _ => LabKind::Standard,
+        }
+    }
+}
+
+/// Display name of the Command Lab.
+pub const COMMAND_LAB_NAME: &str = "Command Lab";
+/// Accent color of the Command Lab (amber), distinct from the Lab palette default.
+pub const COMMAND_LAB_ACCENT: [u8; 3] = [251, 191, 36];
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Lab {
     pub id: Uuid,
@@ -20,6 +51,12 @@ pub struct Lab {
     pub created_at: DateTime<Utc>,
     #[serde(default)]
     pub collapsed: bool,
+    #[serde(default)]
+    pub kind: LabKind,
+    /// Per-Lab override of the Lab Overseer auto-watch setting.
+    /// `None` follows the global default.
+    #[serde(default)]
+    pub auto_watch: Option<bool>,
 }
 
 impl Lab {
@@ -36,7 +73,28 @@ impl Lab {
             notes: String::new(),
             created_at: Utc::now(),
             collapsed: false,
+            kind: LabKind::Standard,
+            auto_watch: None,
         }
+    }
+
+    /// A new Command Lab rooted at the overseer data folder.
+    pub fn new_command_lab(root_path: PathBuf, canvas_pos: [f32; 2]) -> Self {
+        let mut lab = Self::new(COMMAND_LAB_NAME, root_path, canvas_pos);
+        lab.kind = LabKind::Command;
+        lab.accent_color = COMMAND_LAB_ACCENT;
+        lab.notes = "Environment Overseer console".to_string();
+        lab
+    }
+
+    pub fn is_command(&self) -> bool {
+        self.kind == LabKind::Command
+    }
+
+    /// Whether this Lab's overseer watches its workers on its own: the Lab's
+    /// override, else the global default. Never for the Command Lab.
+    pub fn effective_auto_watch(&self, global_default: bool) -> bool {
+        !self.is_command() && self.auto_watch.unwrap_or(global_default)
     }
 
     pub fn all_folders(&self) -> Vec<PathBuf> {
@@ -55,6 +113,8 @@ pub enum LinkKind {
     Manual,
     SharedFolder,
     WorkflowHandoff,
+    /// Command Lab to a Standard Lab. Derived on the canvas only, never stored.
+    Overseer,
 }
 
 impl LinkKind {
@@ -63,6 +123,7 @@ impl LinkKind {
             LinkKind::Manual => "Manual Link",
             LinkKind::SharedFolder => "Shared Folder",
             LinkKind::WorkflowHandoff => "Workflow Handoff",
+            LinkKind::Overseer => "Overseer",
         }
     }
 }
@@ -143,6 +204,9 @@ pub enum StationKind {
     ToolTerminal,
     ToolWeb,
     ToolGit,
+    /// Overseer station: the console in the Command Lab, the overseer desk in
+    /// a Standard Lab. Overseers idle here.
+    Command,
 }
 
 impl StationKind {
@@ -160,6 +224,7 @@ impl StationKind {
             StationKind::ToolTerminal => "Terminal".to_string(),
             StationKind::ToolWeb => "Web/Net".to_string(),
             StationKind::ToolGit => "Git Bay".to_string(),
+            StationKind::Command => "Console".to_string(),
         }
     }
 }

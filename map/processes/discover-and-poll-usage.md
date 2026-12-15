@@ -31,7 +31,7 @@ Full MCP and model discovery (`agy mcp list`, `claude mcp list`, `agy models`) i
    - `read_claude_local_stats` -> prefers `~/.claude/history.jsonl`, enriches overlapping 7-day tool counts from `~/.claude/stats-cache.json` (`src/runtime/claude.rs:323-360`, `src/runtime/protocol.rs:990-1143`)
 3. Post-turn lightweight refresh calls `spawn_usage_refresh` (only `fetch_agy_usage` + `read_claude_local_stats`, leaving `agy_models` and `mcps` empty) (`src/runtime/manager.rs:175`, `372-390`).
 4. During any turn, `rate_limit_event` stream lines parse via `parse_rate_limit_event` (`src/runtime/protocol.rs:909-956`) and emit `RuntimeEvent::ClaudeRateLimitUpdated`.
-5. `AgentLabApp::drain_runtime_events` merges `DiscoveryUpdated` (ignoring empty `agy_models`/`mcps` so partial refreshes preserve them, attaching cached `claude_rate_limits` onto `claude_stats`) and persists unexpired `claude_rate_limits_json` in SQLite `app_settings` (`src/app.rs:298-334`).
+5. `AgentLabApp::drain_runtime_events` merges `DiscoveryUpdated` (ignoring empty `agy_models`/`mcps` so partial refreshes preserve them, attaching cached `claude_rate_limits` onto `claude_stats`) and persists unexpired `claude_rate_limits_json` in SQLite `app_settings` (`src/app.rs:777-813`).
 
 ## If you change this
 

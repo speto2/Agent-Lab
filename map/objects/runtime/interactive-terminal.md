@@ -23,7 +23,7 @@ The terminal resumes the same CLI session as Chat (`--resume <sid>` / `--convers
 - Env: inherited host-hook vars (`host_hook_env_keys`, `src/runtime/protocol.rs:377`) are removed by wrapping the command in `env -u KEY …` (`env_wrapped_command`, `src/runtime/terminal.rs:246`), because PTY options can only add variables. `TERM=xterm-256color`, `COLORTERM=truecolor`.
 - Args: `build_claude_interactive_args` (`src/runtime/claude.rs:51`) and `build_agy_interactive_args` (`src/runtime/agy.rs:57`) share `*_session_flags` with the headless builders. Claude with no stored session gets `--session-id <fresh uuid>`, bound to the agent at spawn. agy cannot take an ID up front, so a fresh agy terminal stays unbound, and the persona is not injected.
 - Widget: `show_terminal` (`src/ui/terminal_view.rs:16`) sizes the grid to the widget, locks Tab/arrows/Esc focus, maps keys with `key_to_bytes`, sends text with `text_bytes` (`src/ui/terminal_view.rs:229`; Alt+text gets an ESC prefix for readline), maps `Event::Copy` (Ctrl+C) to `0x03` and `Event::Cut` to `0x18`, pastes with `paste_bytes` (bracketed when asked), and scrolls scrollback with the wheel outside the alt screen.
-- App: `AgentLabApp.terminals` + `start_terminal` / `poll_terminal_exits` / `close_terminal` (`src/app.rs:614-726`). Closing the window keeps the terminal; Reset Session, Delete Agent and `forget_agent` close it. On exit the chat gets a system note that terminal turns are not shown there.
+- App: `AgentLabApp.terminals` + `start_terminal` / `poll_terminal_exits` / `close_terminal` (`src/app.rs:1115-1229`). Closing the window keeps the terminal; Reset Session, Delete Agent and `forget_agent` close it. On exit the chat gets a system note that terminal turns are not shown there.
 
 ## Connected to
 
