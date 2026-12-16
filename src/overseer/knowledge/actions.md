@@ -37,7 +37,7 @@ snapshot). Optional fields can be left out.
 | `SetTheme` | `preset` (`"Observatory Void"`, `"Phosphor CRT"`, `"Classic Blueprint"`) | EO |
 | `SetAutoWatch` | `lab`? (omit for the global default), `value` (`true`, `false`, or `null` = follow the global default) | EO |
 | `Remember` | `note` | EO, LO |
-| `ReportToOverseer` | `summary` | LO |
+| `ReportToOverseer` | `summary` | LO (to the EO); workers (to their Lab Overseer) |
 
 Any change of a `permission_mode` to `"bypass"`, and every `DeleteLab`,
 `DeleteAgent` and `UnlinkLabs`, waits for the user to approve it in your

@@ -23,6 +23,8 @@ use crate::ui::theme::ThemeConfig;
 
 /// Longest note a `Remember` action stores.
 const MAX_NOTE_CHARS: usize = 500;
+/// Longest summary a `ReportToOverseer` action delivers.
+const MAX_REPORT_CHARS: usize = 2000;
 /// Packet labels show the start of the task.
 const PACKET_LABEL_CHARS: usize = 24;
 
@@ -71,11 +73,14 @@ pub enum Effect {
         to_agent: Uuid,
         label: String,
     },
-    /// A Lab Overseer's report for the Environment Overseer's next turn.
+    /// A report for the receiver's next turn: Lab Overseer to Environment
+    /// Overseer, or worker to its Lab Overseer. `depth` is the sender's turn
+    /// depth, so a report that wakes an LO stays inside the loop guard.
     Report {
         from: Uuid,
         to: Uuid,
         summary: String,
+        depth: u8,
     },
     TriggerWorkflow {
         workflow_id: Uuid,
@@ -118,8 +123,9 @@ impl ReplyReport {
     }
 }
 
-/// Parses and executes every action in an overseer's final reply. Replies of
-/// workers (and of unknown agents) are ignored entirely.
+/// Parses and executes every action in an agent's final reply. Overseers act
+/// within their scope; a worker may only use `ReportToOverseer` (anything else
+/// is rejected). Replies of unknown agents are ignored entirely.
 pub fn process_reply(
     world: &mut OverseerWorld<'_>,
     guard: &mut DispatchGuard,
@@ -127,11 +133,7 @@ pub fn process_reply(
     final_reply: &str,
     now: Instant,
 ) -> ReplyReport {
-    let is_overseer = world
-        .agents
-        .iter()
-        .any(|a| a.id == actor_id && a.is_overseer());
-    if !is_overseer {
+    if !world.agents.iter().any(|a| a.id == actor_id) {
         return ReplyReport::default();
     }
     let (actions, parse_errors) = parse_actions(final_reply);
@@ -299,7 +301,13 @@ fn run(
         .cloned()
         .ok_or_else(|| "unknown acting agent".to_string())?;
     match actor.kind {
-        AgentKind::Worker => return Err("workers cannot run actions".to_string()),
+        AgentKind::Worker => {
+            if !matches!(action, OverseerAction::ReportToOverseer { .. }) {
+                return Err(
+                    "workers can only use ReportToOverseer (to their Lab Overseer)".to_string(),
+                );
+            }
+        }
         AgentKind::LabOverseer => {
             if !matches!(
                 action,
@@ -790,26 +798,43 @@ fn run(
         }
 
         OverseerAction::ReportToOverseer { summary } => {
-            let summary = non_empty(summary, "summary")?.to_string();
-            let eo = world
-                .agents
-                .iter()
-                .find(|a| a.kind == AgentKind::EnvOverseer)
-                .cloned()
-                .ok_or_else(|| "there is no Environment Overseer".to_string())?;
+            let summary: String = non_empty(summary, "summary")?
+                .chars()
+                .take(MAX_REPORT_CHARS)
+                .collect();
+            // A worker reports to its own Lab's overseer; an LO to the EO.
+            let (target, applied) = if actor.kind == AgentKind::Worker {
+                let lo = world
+                    .agents
+                    .iter()
+                    .find(|a| a.lab_id == actor.lab_id && a.kind == AgentKind::LabOverseer)
+                    .cloned()
+                    .ok_or_else(|| "your Lab has no Lab Overseer".to_string())?;
+                let msg = format!("reported to the Lab Overseer {}", lo.name);
+                (lo, msg)
+            } else {
+                let eo = world
+                    .agents
+                    .iter()
+                    .find(|a| a.kind == AgentKind::EnvOverseer)
+                    .cloned()
+                    .ok_or_else(|| "there is no Environment Overseer".to_string())?;
+                (eo, "reported to the Environment Overseer".to_string())
+            };
             Ok(Step::Applied(
-                "reported to the Environment Overseer".to_string(),
+                applied,
                 vec![
                     Effect::Report {
                         from: actor.id,
-                        to: eo.id,
+                        to: target.id,
                         summary,
+                        depth: guard.depth(actor.id),
                     },
                     Effect::Packet {
                         from_lab: actor.lab_id,
-                        to_lab: eo.lab_id,
+                        to_lab: target.lab_id,
                         from_agent: actor.id,
-                        to_agent: eo.id,
+                        to_agent: target.id,
                         label: "report".to_string(),
                     },
                 ],

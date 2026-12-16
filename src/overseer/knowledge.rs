@@ -4,14 +4,15 @@
 //! every start (`CLAUDE.md`, `.claude/skills/agent-lab/SKILL.md`), where the
 //! `claude` CLI picks it up from its working directory. `agy` and every Lab
 //! Overseer get it through the system prompt instead, so nothing is written
-//! into user project folders.
+//! into user project folders. Workers get a short pack on how to report to
+//! their Lab Overseer, also through the system prompt.
 
 use std::io;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
 use crate::model::{
-    find_preset_by_id, format_role_and_personality, AgentConfig, AgentKind, BehaviorPreset,
+    find_preset_by_id, format_role_and_personality, AgentConfig, AgentKind, BehaviorPreset, Lab,
     Provider,
 };
 
@@ -21,6 +22,8 @@ pub const ENV_OVERSEER_PACK: &str = include_str!("knowledge/env_overseer.md");
 pub const LAB_OVERSEER_PACK: &str = include_str!("knowledge/lab_overseer.md");
 /// Action schema with one example per action, shared by both packs.
 pub const ACTIONS_SCHEMA: &str = include_str!("knowledge/actions.md");
+/// What a worker knows: how to report to its Lab Overseer.
+pub const WORKER_PACK: &str = include_str!("knowledge/worker.md");
 
 /// The EO's long-term memory, in the Command Lab folder. Never overwritten.
 pub const MEMORY_FILE: &str = "memory.md";
@@ -33,6 +36,50 @@ pub fn env_pack() -> String {
 
 pub fn lab_pack() -> String {
     format!("{}\n{}", LAB_OVERSEER_PACK.trim(), ACTIONS_SCHEMA.trim())
+}
+
+/// Where a worker's turn runs: its Lab and that Lab's overseer, if any.
+/// Only turns whose final reply the app parses (headless chat turns) get one;
+/// workflow steps and interactive terminals pass `None`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerContext {
+    pub lab_name: String,
+    pub lab_overseer: Option<String>,
+}
+
+impl WorkerContext {
+    /// The context for `agent`, or `None` when it is not a worker or its Lab
+    /// is missing.
+    pub fn for_agent(agent: &AgentConfig, labs: &[Lab], agents: &[AgentConfig]) -> Option<Self> {
+        if agent.kind != AgentKind::Worker {
+            return None;
+        }
+        let lab = labs.iter().find(|l| l.id == agent.lab_id)?;
+        let lab_overseer = agents
+            .iter()
+            .find(|a| a.lab_id == lab.id && a.kind == AgentKind::LabOverseer)
+            .map(|a| a.name.clone());
+        Some(Self {
+            lab_name: lab.name.clone(),
+            lab_overseer,
+        })
+    }
+}
+
+/// The worker pack with the worker's Lab and Lab Overseer filled in.
+pub fn worker_pack(ctx: &WorkerContext) -> String {
+    let who = match &ctx.lab_overseer {
+        Some(lo) => format!(
+            "You are in the Lab **{}**. Your Lab Overseer is **{}**.",
+            ctx.lab_name, lo
+        ),
+        None => format!(
+            "You are in the Lab **{}**. It has no Lab Overseer right now, so a \
+             report is rejected. Answer the user directly instead.",
+            ctx.lab_name
+        ),
+    };
+    format!("{}\n\n{who}", WORKER_PACK.trim())
 }
 
 /// Writes the generated pack files into the Command Lab folder, replacing old
@@ -109,10 +156,30 @@ pub fn active_behavior_reminder(
     format_role_and_personality(role.as_ref(), personality.as_ref())
 }
 
+/// One-line reminder of how a worker reports, for resumed `agy` turns (agy
+/// sees the system prompt only on a conversation's first turn).
+pub fn worker_reminder(ctx: &WorkerContext) -> String {
+    match &ctx.lab_overseer {
+        Some(lo) => format!(
+            "To report to your Lab Overseer ({lo}), end your final reply with a fenced \
+             `agentlab-actions` block: {{\"action\": \"ReportToOverseer\", \"summary\": \"...\"}}"
+        ),
+        None => format!(
+            "Your Lab ({}) has no Lab Overseer right now; a report would be rejected.",
+            ctx.lab_name
+        ),
+    }
+}
+
 /// The system prompt a turn of `agent` runs with: the knowledge pack (when
 /// the agent needs it there) followed by the agent's Role + Personality presets
-/// and the user's own custom instructions. Never stored.
-pub fn effective_system_prompt(agent: &AgentConfig, custom_presets: &[BehaviorPreset]) -> String {
+/// and the user's own custom instructions. A worker gets the worker pack after
+/// its persona, and only when `worker` is given. Never stored.
+pub fn effective_system_prompt(
+    agent: &AgentConfig,
+    custom_presets: &[BehaviorPreset],
+    worker: Option<&WorkerContext>,
+) -> String {
     let behavior = active_behavior_reminder(agent, custom_presets);
     let custom = agent.system_prompt.trim();
     let persona = match (behavior, custom.is_empty()) {
@@ -121,6 +188,13 @@ pub fn effective_system_prompt(agent: &AgentConfig, custom_presets: &[BehaviorPr
         (None, true) => String::new(),
         (None, false) => custom.to_string(),
     };
+    if agent.kind == AgentKind::Worker {
+        return match worker.map(worker_pack) {
+            None => persona,
+            Some(p) if persona.is_empty() => p,
+            Some(p) => format!("{persona}\n\n{p}"),
+        };
+    }
     let pack = match (agent.kind, agent.provider) {
         (AgentKind::Worker, _) => None,
         // `claude` loads CLAUDE.md and the skill from the Command Lab folder.

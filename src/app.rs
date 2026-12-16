@@ -407,8 +407,9 @@ impl AgentLabApp {
         self.apply_overseer_effects(effects);
     }
 
-    /// Parses and applies the actions in an overseer's final reply, logs them,
-    /// queues feedback for its next turn and carries out the effects.
+    /// Parses and applies the actions in an agent's final reply (an overseer's
+    /// actions or a worker's report), logs them, queues feedback for its next
+    /// turn and carries out the effects.
     fn handle_overseer_reply(&mut self, actor: Uuid, final_reply: &str) {
         use crate::overseer::executor::process_reply;
         use crate::overseer::log::{push_entries, ActionLogEntry};
@@ -419,7 +420,12 @@ impl AgentLabApp {
             return;
         }
         let lines = report.feedback_lines();
-        self.push_system_message(actor, format!("Overseer actions:\n- {}", lines.join("\n- ")));
+        let heading = if self.agents.iter().any(|a| a.id == actor && a.is_overseer()) {
+            "Overseer actions"
+        } else {
+            "Agent Lab actions"
+        };
+        self.push_system_message(actor, format!("{heading}:\n- {}", lines.join("\n- ")));
         self.pending_feedback.entry(actor).or_default().extend(lines);
         let entries: Vec<ActionLogEntry> = report
             .results
@@ -461,7 +467,12 @@ impl AgentLabApp {
                 } => self
                     .sim
                     .fire_packet(from_lab, to_lab, from_agent, to_agent, label),
-                Effect::Report { from, to, summary } => {
+                Effect::Report {
+                    from,
+                    to,
+                    summary,
+                    depth,
+                } => {
                     let from_name = self.agent_name(from);
                     let lab_name = self
                         .agents
@@ -473,6 +484,19 @@ impl AgentLabApp {
                     let text = format!("REPORT from {from_name} (Lab {lab_name}): {summary}");
                     self.push_system_message(to, text.clone());
                     self.pending_feedback.entry(to).or_default().push(text);
+                    // A worker's report wakes its Lab Overseer when auto-watch
+                    // is on; otherwise the LO reads it on its next turn.
+                    let to_lo = self
+                        .agents
+                        .iter()
+                        .any(|a| a.id == to && a.kind == crate::model::AgentKind::LabOverseer);
+                    if to_lo {
+                        self.note_watch_event(
+                            from,
+                            crate::overseer::watch::WatchKind::WorkerReport(summary),
+                            depth,
+                        );
+                    }
                 }
                 Effect::TriggerWorkflow { workflow_id, input } => {
                     self.runtime.send(RuntimeCommand::TriggerWorkflow {
@@ -713,14 +737,11 @@ impl AgentLabApp {
                     let msg_clone = msg.clone();
                     let _ = self.store.upsert_message(&msg_clone);
 
-                    // Overseer actions: only from the text after the last tool
-                    // call, and never from workflow-step turns.
+                    // Actions (overseers) and reports (workers): only from the
+                    // text after the last tool call, and never from
+                    // workflow-step turns. The executor enforces each kind's scope.
                     let offset = self.reply_offsets.remove(&agent_id).unwrap_or(0);
-                    let is_overseer = self
-                        .agents
-                        .iter()
-                        .any(|a| a.id == agent_id && a.is_overseer());
-                    if is_overseer && !is_workflow {
+                    if !is_workflow {
                         let reply = crate::overseer::actions::final_reply(&msg_clone.content, offset);
                         self.handle_overseer_reply(agent_id, reply);
                     }
@@ -1093,10 +1114,40 @@ impl AgentLabApp {
             let snapshot = self.overseer_snapshot(&agent);
             crate::overseer::knowledge::compose_overseer_prompt(&feedback, &snapshot, &prompt)
         } else {
-            prompt
+            // A worker sees the result of its last report (e.g. rejected
+            // because its Lab has no overseer) before the request.
+            let feedback = self
+                .pending_feedback
+                .remove(&agent_id)
+                .unwrap_or_default()
+                .join("\n");
+            if feedback.trim().is_empty() {
+                prompt
+            } else {
+                format!("[Agent Lab feedback]\n{}\n\n{prompt}", feedback.trim())
+            }
         };
-        agent.system_prompt =
-            crate::overseer::knowledge::effective_system_prompt(&agent, &self.custom_presets);
+        let worker_ctx =
+            crate::overseer::knowledge::WorkerContext::for_agent(&agent, &self.labs, &self.agents);
+        // agy only sees the system prompt on a conversation's first turn, so a
+        // resumed agy worker gets a one-line reminder of how to report.
+        let prompt = match &worker_ctx {
+            Some(ctx)
+                if agent.provider == crate::model::Provider::Agy
+                    && agent.session_id.as_deref().is_some_and(|s| !s.is_empty()) =>
+            {
+                format!(
+                    "[Agent Lab]\n{}\n\n{prompt}",
+                    crate::overseer::knowledge::worker_reminder(ctx)
+                )
+            }
+            _ => prompt,
+        };
+        agent.system_prompt = crate::overseer::knowledge::effective_system_prompt(
+            &agent,
+            &self.custom_presets,
+            worker_ctx.as_ref(),
+        );
         let behavior_reminder =
             crate::overseer::knowledge::active_behavior_reminder(&agent, &self.custom_presets);
 
@@ -1141,8 +1192,10 @@ impl AgentLabApp {
         let linked_dirs = resolve_linked_dirs(lab.id, &labs_map, &self.links);
         let cwd = lab.root_path.clone();
         let mut turn_agent = agent.clone();
+        // No worker pack: the app does not parse replies in a terminal, so a
+        // report written there would never be delivered.
         turn_agent.system_prompt =
-            crate::overseer::knowledge::effective_system_prompt(&agent, &self.custom_presets);
+            crate::overseer::knowledge::effective_system_prompt(&agent, &self.custom_presets, None);
         let behavior_reminder =
             crate::overseer::knowledge::active_behavior_reminder(&agent, &self.custom_presets);
         let req = TurnRequest {

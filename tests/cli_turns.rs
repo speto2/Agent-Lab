@@ -699,7 +699,7 @@ fn role_and_personality_persist_across_resumed_agy_and_claude_turns() {
     claude.agent.session_id = Some("sess-42".into());
     claude.agent.role_id = Some("role:reviewer".into());
     claude.agent.personality_id = Some("personality:strict".into());
-    claude.agent.system_prompt = effective_system_prompt(&claude.agent, &[]);
+    claude.agent.system_prompt = effective_system_prompt(&claude.agent, &[], None);
     claude.behavior_reminder = active_behavior_reminder(&claude.agent, &[]);
     let args = strings(&build_claude_args(&claude));
     assert!(has_pair(&args, "--resume", "sess-42"));
@@ -715,7 +715,7 @@ fn role_and_personality_persist_across_resumed_agy_and_claude_turns() {
     agy.agent.session_id = Some("conv-99".into());
     agy.agent.role_id = Some("role:researcher".into());
     agy.agent.personality_id = Some("personality:creative".into());
-    agy.agent.system_prompt = effective_system_prompt(&agy.agent, &[]);
+    agy.agent.system_prompt = effective_system_prompt(&agy.agent, &[], None);
     agy.behavior_reminder = active_behavior_reminder(&agy.agent, &[]);
     let args = strings(&build_agy_args(&agy));
     assert!(has_pair(&args, "--conversation", "conv-99"));
