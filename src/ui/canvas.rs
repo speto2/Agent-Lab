@@ -214,6 +214,8 @@ pub fn show_world_canvas(
 ) -> Vec<CanvasAction> {
     let mut actions = Vec::new();
     let pal = theme::palette();
+    let settings = theme::app_settings();
+    let typo = &settings.typography;
     let available = ui.available_size();
     let (rect, response) = ui.allocate_exact_size(available, Sense::click_and_drag());
     interaction.last_viewport = Some(rect);
@@ -230,7 +232,8 @@ pub fn show_world_canvas(
         if scroll_delta.abs() > 0.1 {
             if let Some(pointer) = ui.input(|i| i.pointer.hover_pos()) {
                 let before = camera.screen_to_world(rect, pointer);
-                let factor = (1.0 + scroll_delta * 0.0014).clamp(0.82, 1.22);
+                let sens = settings.zoom_sensitivity.clamp(0.5, 2.0);
+                let factor = (1.0 + scroll_delta * 0.0014 * sens).clamp(0.78, 1.28);
                 camera.zoom = (camera.zoom * factor).clamp(0.35, 2.0);
                 let after = camera.screen_to_world(rect, pointer);
                 camera.pan += (after - before) * camera.zoom;
@@ -697,7 +700,7 @@ pub fn show_world_canvas(
                 Pos2::new(title_x, title_y),
                 Align2::LEFT_CENTER,
                 &lab.name,
-                FontId::proportional((13.0 * camera.zoom).clamp(8.0, 17.0)),
+                FontId::proportional(typo.scaled_canvas(13.0, camera.zoom, 8.0, 17.0)),
                 pal.text_primary,
             );
             if show_sub {
@@ -713,7 +716,8 @@ pub fn show_world_canvas(
                     }
                     _ => path_display,
                 };
-                let sub_font = FontId::monospace((9.5 * camera.zoom).clamp(7.0, 13.0));
+                let sub_font =
+                    FontId::monospace(typo.scaled_canvas(9.5, camera.zoom, 7.0, 13.0));
                 let sub_y = header_rect.center().y + 7.5 * camera.zoom;
                 let sub_galley =
                     title_painter.layout_no_wrap(sub_text, sub_font.clone(), pal.text_muted);
@@ -801,7 +805,7 @@ pub fn show_world_canvas(
                     Pos2::new(n_clip.min.x, notes_rect.center().y),
                     Align2::LEFT_CENTER,
                     first_line,
-                    FontId::proportional((9.5 * camera.zoom).clamp(7.0, 12.0)),
+                    FontId::proportional(typo.scaled_canvas(9.5, camera.zoom, 7.0, 12.0)),
                     pal.text_secondary,
                 );
                 if let Some(p) = lab_pointer {
@@ -818,7 +822,7 @@ pub fn show_world_canvas(
 
             // Zone section labels
             if camera.zoom >= 0.55 {
-                let z_font = FontId::monospace((8.5 * camera.zoom).clamp(6.5, 11.0));
+                let z_font = FontId::monospace(typo.scaled_canvas(8.5, camera.zoom, 6.5, 11.0));
                 painter.text(
                     camera.world_to_screen(
                         rect,
@@ -1358,23 +1362,27 @@ pub fn show_world_canvas(
                 Pos2::new(pos.x, pos.y - 14.0 * camera.zoom),
                 Align2::CENTER_BOTTOM,
                 &pkt.label,
-                FontId::proportional((10.0 * camera.zoom).clamp(8.0, 13.0)),
+                FontId::proportional(typo.scaled_canvas(10.0, camera.zoom, 8.0, 13.0)),
                 pkt_col,
             );
         }
     }
 
     // 5. Minimap overlay in bottom-right corner
-    draw_minimap(
-        ui, &painter, rect, camera, labs, agents, statuses, &conduits, &pal,
-    );
+    if settings.show_minimap {
+        draw_minimap(
+            ui, &painter, rect, camera, labs, agents, statuses, &conduits, &pal,
+        );
+    }
 
     // 6. Floating canvas legend & zoom badge in bottom-left
-    let user_conduits = conduits
-        .iter()
-        .filter(|c| c.kind != LinkKind::Overseer)
-        .count();
-    draw_canvas_hud(&painter, rect, camera, labs.len(), user_conduits, &pal);
+    if settings.show_canvas_hud {
+        let user_conduits = conduits
+            .iter()
+            .filter(|c| c.kind != LinkKind::Overseer)
+            .count();
+        draw_canvas_hud(&painter, rect, camera, labs.len(), user_conduits, &pal);
+    }
 
     // Hover tooltip
     if let Some(tip) = hover_tooltip {
@@ -1620,8 +1628,9 @@ fn draw_station(
         return;
     }
 
-    let font = FontId::monospace((9.5 * zoom).clamp(7.0, 12.0));
-    let small_font = FontId::monospace((8.0 * zoom).clamp(6.0, 10.0));
+    let typo = theme::typography();
+    let font = FontId::monospace(typo.scaled_canvas(9.5, zoom, 7.0, 12.0));
+    let small_font = FontId::monospace(typo.scaled_canvas(8.0, zoom, 6.0, 10.0));
     let show_hits = hits > 0 && zoom >= 0.6;
     let hits_text = if show_hits {
         Some(format!("· {}", hits))
@@ -1914,7 +1923,7 @@ fn draw_agent_avatar(
             Pos2::new(center.x, center.y + radius + 9.0 * zoom),
             Align2::CENTER_CENTER,
             &agent.name,
-            FontId::proportional((11.0 * zoom).clamp(8.0, 14.0)),
+            FontId::proportional(theme::typography().scaled_canvas(11.0, zoom, 8.0, 14.0)),
             pal.text_primary,
         );
     }
@@ -1948,7 +1957,7 @@ fn draw_agent_avatar(
             pill_rect.center(),
             Align2::CENTER_CENTER,
             label,
-            FontId::monospace((8.8 * zoom).clamp(7.0, 11.5)),
+            FontId::monospace(theme::typography().scaled_canvas(8.8, zoom, 7.0, 11.5)),
             status_col,
         );
     }
@@ -2302,7 +2311,8 @@ fn draw_canvas_hud(
         lab_count,
         conduit_count
     );
-    let galley = painter.layout_no_wrap(text, FontId::monospace(10.5), pal.text_muted);
+    let hud_size = theme::typography().scaled_mono(10.5);
+    let galley = painter.layout_no_wrap(text, FontId::monospace(hud_size), pal.text_muted);
     let pos = Pos2::new(viewport.min.x + 14.0, viewport.max.y - 16.0);
     let bg_rect = Rect::from_min_max(
         Pos2::new(pos.x - 6.0, pos.y - galley.size().y - 4.0),

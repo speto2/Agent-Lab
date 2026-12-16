@@ -1,10 +1,37 @@
-use eframe::egui::{self, Color32, CornerRadius, Stroke};
+use eframe::egui::{self, Color32, CornerRadius, FontFamily, FontId, Stroke, TextStyle};
 use serde::{Deserialize, Serialize};
 use std::sync::{OnceLock, RwLock};
 
 use crate::model::{AgentStatus, LinkKind, McpStatus, PermissionMode, Provider, RunStatus};
 
 pub const THEME_SETTINGS_KEY: &str = "theme_config_json";
+pub const APP_SETTINGS_KEY: &str = "app_settings_json";
+
+pub const DEFAULT_COLOR_AGY: [u8; 3] = [92, 156, 230];
+pub const DEFAULT_COLOR_CLAUDE: [u8; 3] = [217, 138, 78];
+pub const DEFAULT_COLOR_RUNNING: [u8; 3] = [56, 193, 114];
+pub const DEFAULT_COLOR_WARN: [u8; 3] = [214, 166, 64];
+pub const DEFAULT_COLOR_ERROR: [u8; 3] = [214, 99, 99];
+pub const DEFAULT_COLOR_HANDOFF: [u8; 3] = [155, 130, 219];
+
+fn default_color_agy() -> [u8; 3] {
+    DEFAULT_COLOR_AGY
+}
+fn default_color_claude() -> [u8; 3] {
+    DEFAULT_COLOR_CLAUDE
+}
+fn default_color_running() -> [u8; 3] {
+    DEFAULT_COLOR_RUNNING
+}
+fn default_color_warn() -> [u8; 3] {
+    DEFAULT_COLOR_WARN
+}
+fn default_color_error() -> [u8; 3] {
+    DEFAULT_COLOR_ERROR
+}
+fn default_color_handoff() -> [u8; 3] {
+    DEFAULT_COLOR_HANDOFF
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ThemeConfig {
@@ -15,6 +42,119 @@ pub struct ThemeConfig {
     pub grid_intensity: f32,
     pub text_brightness: f32,
     pub show_grid_reticles: bool,
+    /// Optional explicit brand accent override. When `None`, derived from `grid_color`.
+    #[serde(default)]
+    pub accent_color: Option<[u8; 3]>,
+    #[serde(default = "default_color_agy")]
+    pub color_agy: [u8; 3],
+    #[serde(default = "default_color_claude")]
+    pub color_claude: [u8; 3],
+    #[serde(default = "default_color_running")]
+    pub color_running: [u8; 3],
+    #[serde(default = "default_color_warn")]
+    pub color_warn: [u8; 3],
+    #[serde(default = "default_color_error")]
+    pub color_error: [u8; 3],
+    #[serde(default = "default_color_handoff")]
+    pub color_handoff: [u8; 3],
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub enum UiDensity {
+    Compact,
+    #[default]
+    Standard,
+    Comfortable,
+}
+
+impl UiDensity {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Compact => "Compact",
+            Self::Standard => "Standard",
+            Self::Comfortable => "Comfortable",
+        }
+    }
+
+    pub fn all() -> [Self; 3] {
+        [Self::Compact, Self::Standard, Self::Comfortable]
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct TypographyConfig {
+    /// Base body & control font size in points (default 13.0, range 10.0..=20.0).
+    pub ui_font_size: f32,
+    /// Monospace / telemetry / section label font size (default 11.0, range 9.0..=18.0).
+    pub mono_font_size: f32,
+    /// Agent chat message text size (default 12.5, range 10.0..=22.0).
+    pub chat_font_size: f32,
+    /// Interactive terminal font size (default 13.0, range 9.0..=22.0).
+    pub terminal_font_size: f32,
+    /// Multiplier for 2D canvas labels (default 1.0, range 0.75..=1.60).
+    pub canvas_font_scale: f32,
+}
+
+impl Default for TypographyConfig {
+    fn default() -> Self {
+        Self {
+            ui_font_size: 13.0,
+            mono_font_size: 11.0,
+            chat_font_size: 12.5,
+            terminal_font_size: 13.0,
+            canvas_font_scale: 1.0,
+        }
+    }
+}
+
+impl TypographyConfig {
+    pub fn ui_scale(&self) -> f32 {
+        (self.ui_font_size / 13.0).clamp(0.75, 1.60)
+    }
+
+    pub fn mono_scale(&self) -> f32 {
+        (self.mono_font_size / 11.0).clamp(0.80, 1.65)
+    }
+
+    pub fn scaled_ui(&self, base: f32) -> f32 {
+        (base * self.ui_scale()).clamp(8.0, 28.0)
+    }
+
+    pub fn scaled_mono(&self, base: f32) -> f32 {
+        (base * self.mono_scale()).clamp(8.0, 26.0)
+    }
+
+    pub fn scaled_canvas(&self, base: f32, zoom: f32, min: f32, max: f32) -> f32 {
+        let s = self.canvas_font_scale.clamp(0.75, 1.60);
+        (base * zoom * s).clamp(min * s, max * s)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct AppSettings {
+    pub typography: TypographyConfig,
+    pub density: UiDensity,
+    pub show_minimap: bool,
+    pub show_canvas_hud: bool,
+    pub sidebar_open_on_startup: bool,
+    pub zoom_sensitivity: f32,
+    pub low_power_idle: bool,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            typography: TypographyConfig::default(),
+            density: UiDensity::Standard,
+            show_minimap: true,
+            show_canvas_hud: true,
+            sidebar_open_on_startup: true,
+            zoom_sensitivity: 1.0,
+            low_power_idle: false,
+        }
+    }
 }
 
 impl Default for ThemeConfig {
@@ -35,6 +175,13 @@ impl ThemeConfig {
             grid_intensity: 0.36,
             text_brightness: 0.74,
             show_grid_reticles: true,
+            accent_color: None,
+            color_agy: DEFAULT_COLOR_AGY,
+            color_claude: DEFAULT_COLOR_CLAUDE,
+            color_running: DEFAULT_COLOR_RUNNING,
+            color_warn: DEFAULT_COLOR_WARN,
+            color_error: DEFAULT_COLOR_ERROR,
+            color_handoff: DEFAULT_COLOR_HANDOFF,
         }
     }
 
@@ -48,6 +195,13 @@ impl ThemeConfig {
             grid_intensity: 0.48,
             text_brightness: 0.78,
             show_grid_reticles: true,
+            accent_color: None,
+            color_agy: DEFAULT_COLOR_AGY,
+            color_claude: DEFAULT_COLOR_CLAUDE,
+            color_running: DEFAULT_COLOR_RUNNING,
+            color_warn: DEFAULT_COLOR_WARN,
+            color_error: DEFAULT_COLOR_ERROR,
+            color_handoff: DEFAULT_COLOR_HANDOFF,
         }
     }
 
@@ -61,6 +215,34 @@ impl ThemeConfig {
             grid_intensity: 0.34,
             text_brightness: 0.84,
             show_grid_reticles: false,
+            accent_color: None,
+            color_agy: DEFAULT_COLOR_AGY,
+            color_claude: DEFAULT_COLOR_CLAUDE,
+            color_running: DEFAULT_COLOR_RUNNING,
+            color_warn: DEFAULT_COLOR_WARN,
+            color_error: DEFAULT_COLOR_ERROR,
+            color_handoff: DEFAULT_COLOR_HANDOFF,
+        }
+    }
+
+    /// Reset only the semantic & accent color overrides to defaults while preserving surfaces/grid.
+    pub fn reset_semantic_colors(&mut self) {
+        self.accent_color = None;
+        self.color_agy = DEFAULT_COLOR_AGY;
+        self.color_claude = DEFAULT_COLOR_CLAUDE;
+        self.color_running = DEFAULT_COLOR_RUNNING;
+        self.color_warn = DEFAULT_COLOR_WARN;
+        self.color_error = DEFAULT_COLOR_ERROR;
+        self.color_handoff = DEFAULT_COLOR_HANDOFF;
+    }
+
+    /// Effective brand accent as `[u8; 3]` for color pickers.
+    pub fn effective_accent_rgb(&self) -> [u8; 3] {
+        if let Some(c) = self.accent_color {
+            c
+        } else {
+            let c = blend(rgb(self.grid_color), Color32::from_rgb(76, 198, 128), 0.35);
+            [c.r(), c.g(), c.b()]
         }
     }
 
@@ -109,18 +291,21 @@ impl ThemeConfig {
         let text_secondary = scale_color(secondary_base, (tb * 0.96).clamp(0.42, 0.94));
         let text_muted = scale_color(muted_base, (tb * 0.95).clamp(0.46, 0.92));
 
-        // Accent brand color anchored gently to grid hue (clamped to comfortable brightness)
-        let accent_brand = blend(grid, Color32::from_rgb(76, 198, 128), 0.35);
+        // Accent brand color anchored gently to grid hue unless explicitly overridden
+        let accent_brand = self
+            .accent_color
+            .map(rgb)
+            .unwrap_or_else(|| blend(grid, Color32::from_rgb(76, 198, 128), 0.35));
 
         // Semantic tokens tuned for dark-adapted eyes (clear hue separation, no neon glare)
-        let color_agy = Color32::from_rgb(92, 156, 230);
-        let color_claude = Color32::from_rgb(217, 138, 78);
+        let color_agy = rgb(self.color_agy);
+        let color_claude = rgb(self.color_claude);
         let color_idle = Color32::from_rgb(104, 119, 112);
         let color_thinking = Color32::from_rgb(79, 168, 200);
-        let color_running = Color32::from_rgb(56, 193, 114);
-        let color_warn = Color32::from_rgb(214, 166, 64);
-        let color_error = Color32::from_rgb(214, 99, 99);
-        let color_handoff = Color32::from_rgb(155, 130, 219);
+        let color_running = rgb(self.color_running);
+        let color_warn = rgb(self.color_warn);
+        let color_error = rgb(self.color_error);
+        let color_handoff = rgb(self.color_handoff);
 
         // Chat message card tints derived from pane_bg + semantic hue
         let msg_user_bg = blend(pane, color_agy, 0.08);
@@ -224,6 +409,7 @@ pub const AVATAR_COLOR_PALETTE: [[u8; 3]; 8] = [
 
 static ACTIVE_CONFIG: OnceLock<RwLock<ThemeConfig>> = OnceLock::new();
 static ACTIVE_PALETTE: OnceLock<RwLock<ThemePalette>> = OnceLock::new();
+static ACTIVE_SETTINGS: OnceLock<RwLock<AppSettings>> = OnceLock::new();
 
 fn config_lock() -> &'static RwLock<ThemeConfig> {
     ACTIVE_CONFIG.get_or_init(|| RwLock::new(ThemeConfig::default()))
@@ -231,6 +417,10 @@ fn config_lock() -> &'static RwLock<ThemeConfig> {
 
 fn palette_lock() -> &'static RwLock<ThemePalette> {
     ACTIVE_PALETTE.get_or_init(|| RwLock::new(ThemeConfig::default().to_palette()))
+}
+
+fn settings_lock() -> &'static RwLock<AppSettings> {
+    ACTIVE_SETTINGS.get_or_init(|| RwLock::new(AppSettings::default()))
 }
 
 pub fn palette() -> ThemePalette {
@@ -244,7 +434,31 @@ pub fn active_config() -> ThemeConfig {
         .clone()
 }
 
+pub fn app_settings() -> AppSettings {
+    settings_lock()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+pub fn typography() -> TypographyConfig {
+    app_settings().typography
+}
+
+pub fn apply_app_settings(ctx: &egui::Context, settings: &AppSettings) {
+    if let Ok(mut guard) = settings_lock().write() {
+        *guard = settings.clone();
+    }
+    let theme_cfg = active_config();
+    apply_all(ctx, &theme_cfg, settings);
+}
+
 pub fn apply_theme(ctx: &egui::Context, config: &ThemeConfig) {
+    let settings = app_settings();
+    apply_all(ctx, config, &settings);
+}
+
+pub fn apply_all(ctx: &egui::Context, config: &ThemeConfig, settings: &AppSettings) {
     let p = config.to_palette();
     if let Ok(mut guard) = config_lock().write() {
         *guard = config.clone();
@@ -252,11 +466,42 @@ pub fn apply_theme(ctx: &egui::Context, config: &ThemeConfig) {
     if let Ok(mut guard) = palette_lock().write() {
         *guard = p;
     }
+    if let Ok(mut guard) = settings_lock().write() {
+        *guard = settings.clone();
+    }
 
     let mut style = (*ctx.style()).clone();
-    style.spacing.item_spacing = egui::vec2(7.0, 5.0);
-    style.spacing.button_padding = egui::vec2(8.0, 3.5);
-    style.spacing.window_margin = egui::Margin::same(10);
+    let (item_spacing, button_padding, window_margin) = match settings.density {
+        UiDensity::Compact => (egui::vec2(5.0, 3.5), egui::vec2(6.0, 2.5), 7),
+        UiDensity::Standard => (egui::vec2(7.0, 5.0), egui::vec2(8.0, 3.5), 10),
+        UiDensity::Comfortable => (egui::vec2(9.0, 7.0), egui::vec2(11.0, 5.0), 13),
+    };
+    style.spacing.item_spacing = item_spacing;
+    style.spacing.button_padding = button_padding;
+    style.spacing.window_margin = egui::Margin::same(window_margin);
+
+    let ui_sz = settings.typography.ui_font_size.clamp(10.0, 20.0);
+    let mono_sz = settings.typography.mono_font_size.clamp(9.0, 18.0);
+    style.text_styles.insert(
+        TextStyle::Small,
+        FontId::new((ui_sz * 0.82).clamp(8.5, 16.0), FontFamily::Proportional),
+    );
+    style.text_styles.insert(
+        TextStyle::Body,
+        FontId::new(ui_sz, FontFamily::Proportional),
+    );
+    style.text_styles.insert(
+        TextStyle::Button,
+        FontId::new(ui_sz, FontFamily::Proportional),
+    );
+    style.text_styles.insert(
+        TextStyle::Heading,
+        FontId::new((ui_sz * 1.38).clamp(13.0, 28.0), FontFamily::Proportional),
+    );
+    style.text_styles.insert(
+        TextStyle::Monospace,
+        FontId::new(mono_sz, FontFamily::Monospace),
+    );
 
     let mut visuals = egui::Visuals::dark();
     visuals.override_text_color = Some(p.text_primary);
@@ -419,12 +664,13 @@ pub fn run_status_color(s: RunStatus) -> Color32 {
 
 pub fn pill(ui: &mut egui::Ui, text: &str, color: Color32) {
     let fill = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 26);
+    let size = typography().scaled_mono(10.5);
     egui::Frame::NONE
         .fill(fill)
         .stroke(Stroke::new(1.0_f32, color.linear_multiply(0.68)))
         .corner_radius(CornerRadius::same(4))
         .inner_margin(egui::Margin::symmetric(6, 2))
         .show(ui, |ui| {
-            ui.label(egui::RichText::new(text).color(color).size(10.5).strong());
+            ui.label(egui::RichText::new(text).color(color).size(size).strong());
         });
 }

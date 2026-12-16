@@ -14,7 +14,7 @@ pub enum TopBarAction {
     FitView,
     RefreshDiscovery,
     ToggleSidebar,
-    ToggleThemeSettings,
+    ToggleSettings,
     TogglePersonaManager,
     SetSchedulerEnabled(bool),
     /// Open the Environment Overseer's Actions tab (pending approvals).
@@ -27,6 +27,7 @@ pub fn show_top_bar(
     sidebar_open: bool,
     workflows_open: bool,
     persona_open: bool,
+    settings_open: bool,
     scheduler_enabled: bool,
     statuses: &HashMap<Uuid, AgentStatus>,
     agy_quota: Option<&AgyQuotaSnapshot>,
@@ -36,6 +37,8 @@ pub fn show_top_bar(
 ) -> Vec<TopBarAction> {
     let mut actions = Vec::new();
     let pal = theme::palette();
+    let typo = theme::typography();
+    let bar_height = 42.0_f32.max(typo.ui_font_size * 2.5 + 9.0);
     let busy_agents = statuses.values().filter(|s| s.is_busy()).count();
     let attention_agents = statuses
         .values()
@@ -47,7 +50,7 @@ pub fn show_top_bar(
         .count();
 
     egui::TopBottomPanel::top("agent_lab_top_bar")
-        .exact_height(42.0)
+        .exact_height(bar_height)
         .frame(
             egui::Frame::NONE
                 .fill(pal.bg_panel)
@@ -69,7 +72,7 @@ pub fn show_top_bar(
                     RichText::new("AGENT LAB")
                         .monospace()
                         .strong()
-                        .size(13.5)
+                        .size(typo.scaled_mono(13.5))
                         .color(pal.accent_brand),
                 );
                 ui.separator();
@@ -133,11 +136,11 @@ pub fn show_top_bar(
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
-                        .button("Theme")
-                        .on_hover_text("Customize background, grid, and text colors")
+                        .selectable_label(settings_open, RichText::new("Settings").strong())
+                        .on_hover_text("Open Agent Lab settings (theme, colors, font sizes, workspace)")
                         .clicked()
                     {
-                        actions.push(TopBarAction::ToggleThemeSettings);
+                        actions.push(TopBarAction::ToggleSettings);
                     }
 
                     if ui
@@ -190,7 +193,7 @@ pub fn show_top_bar(
                         let resp = ui.label(
                             RichText::new(claude_label)
                                 .monospace()
-                                .size(11.0)
+                                .size(typo.scaled_mono(11.0))
                                 .color(pal.color_claude),
                         );
                         resp.on_hover_ui(|ui| {
@@ -270,7 +273,7 @@ pub fn show_top_bar(
                         let resp = ui.label(
                             RichText::new(summary)
                                 .monospace()
-                                .size(11.0)
+                                .size(typo.scaled_mono(11.0))
                                 .color(pal.color_agy)
                                 .strong(),
                         );
@@ -323,7 +326,7 @@ pub fn show_top_bar(
                         ui.label(
                             RichText::new("AGY quota: loading...")
                                 .monospace()
-                                .size(10.5)
+                                .size(typo.scaled_mono(10.5))
                                 .color(pal.text_muted),
                         );
                     }

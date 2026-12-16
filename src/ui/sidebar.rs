@@ -27,6 +27,7 @@ pub fn show_sidebar(
 ) -> Vec<SidebarAction> {
     let mut actions = Vec::new();
     let pal = theme::palette();
+    let typo = theme::typography();
 
     egui::SidePanel::left("agent_lab_sidebar")
         .resizable(true)
@@ -44,7 +45,7 @@ pub fn show_sidebar(
                 ui.label(
                     RichText::new("LABS & AGENTS")
                         .monospace()
-                        .size(10.5)
+                        .size(typo.scaled_mono(10.5))
                         .strong()
                         .color(pal.text_muted),
                 );
@@ -125,7 +126,7 @@ pub fn show_sidebar(
 
                                         let resp = ui.selectable_label(
                                             false,
-                                            RichText::new(&agent.name).size(12.5),
+                                            RichText::new(&agent.name).size(typo.scaled_ui(12.5)),
                                         );
                                         if resp.clicked() {
                                             actions.push(SidebarAction::OpenAgent(agent.id));
@@ -135,7 +136,7 @@ pub fn show_sidebar(
                                             |ui| {
                                                 ui.label(
                                                     RichText::new(agent.provider.short_badge())
-                                                        .size(9.5)
+                                                        .size(typo.scaled_mono(9.5))
                                                         .color(theme::provider_color(
                                                             agent.provider,
                                                         ))
@@ -178,7 +179,7 @@ pub fn show_sidebar(
                     ui.label(
                         RichText::new("WORKFLOWS")
                             .monospace()
-                            .size(10.5)
+                            .size(typo.scaled_mono(10.5))
                             .strong()
                             .color(pal.text_muted),
                     );
@@ -218,7 +219,7 @@ pub fn show_sidebar(
                     ui.label(
                         RichText::new("RECENT RUNS")
                             .monospace()
-                            .size(10.5)
+                            .size(typo.scaled_mono(10.5))
                             .strong()
                             .color(pal.text_muted),
                     );
@@ -251,13 +252,17 @@ pub fn show_sidebar(
 /// One workflow entry: Run button, clickable name (opens the editor), trigger summary.
 fn workflow_row(ui: &mut egui::Ui, wf: &Workflow, actions: &mut Vec<SidebarAction>) {
     let pal = theme::palette();
+    let typo = theme::typography();
     ui.horizontal(|ui| {
         if ui.small_button("Run").clicked() {
             actions.push(SidebarAction::RunWorkflow(wf.id));
         }
         ui.vertical(|ui| {
             if ui
-                .selectable_label(false, RichText::new(&wf.name).size(12.0).strong())
+                .selectable_label(
+                    false,
+                    RichText::new(&wf.name).size(typo.scaled_ui(12.0)).strong(),
+                )
                 .on_hover_text("Edit workflow")
                 .clicked()
             {
@@ -265,7 +270,7 @@ fn workflow_row(ui: &mut egui::Ui, wf: &Workflow, actions: &mut Vec<SidebarActio
             }
             ui.label(
                 RichText::new(format!("{} · {} steps", wf.trigger.label(), wf.steps.len()))
-                    .size(10.0)
+                    .size(typo.scaled_ui(10.0))
                     .color(pal.text_muted),
             );
         });
