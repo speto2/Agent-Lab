@@ -1581,3 +1581,146 @@ fn agy_usage_displays_used_percent_in_top_bar_and_usage_tab() {
         "{win_texts}"
     );
 }
+
+#[test]
+fn redesigned_agent_window_renders_markdown_tool_timeline_and_all_tabs() {
+    use agent_lab::model::{
+        ActivityEntry, ChatMessage, MessageRole, StationKind, ToolCallRecord, ToolCallStatus,
+    };
+    use agent_lab::ui::markdown::{parse_blocks, parse_inline, InlineSpan, MdBlock};
+
+    // 1. Markdown block & inline parser handles code blocks, lists, headings, and unclosed fences.
+    let sample_md = "\
+## Summary\n\
+Updated `canvas.rs` with **priority** corners and *clean* edges.\n\
+\n\
+```rust\n\
+if dist <= 12.0 { return Some(ResizeEdge::Nw); }\n\
+```\n\
+\n\
+- Corner zone: 12px\n\
+- Edge zone: 8px\n\
+\n\
+> Verified on all zoom levels.\n\
+\n\
+```bash\n\
+cargo test";
+    let blocks = parse_blocks(sample_md);
+    assert!(blocks.iter().any(|b| matches!(b, MdBlock::Heading { level: 2, .. })));
+    assert!(blocks.iter().any(|b| matches!(b, MdBlock::CodeBlock { lang, .. } if lang == "rust")));
+    assert!(blocks.iter().any(|b| matches!(b, MdBlock::CodeBlock { lang, code } if lang == "bash" && code == "cargo test")));
+    assert!(blocks.iter().any(|b| matches!(b, MdBlock::ListItem { .. })));
+    assert!(blocks.iter().any(|b| matches!(b, MdBlock::Blockquote { .. })));
+
+    let spans = parse_inline("Use `cargo test` for **fast** *checks* [docs](https://example.com)");
+    assert!(spans.iter().any(|s| matches!(s, InlineSpan::Code(c) if c == "cargo test")));
+    assert!(spans.iter().any(|s| matches!(s, InlineSpan::Strong(t) if t == "fast")));
+    assert!(spans.iter().any(|s| matches!(s, InlineSpan::Emphasis(t) if t == "checks")));
+    assert!(spans.iter().any(|s| matches!(s, InlineSpan::Link { label, .. } if label == "docs")));
+
+    // 2. Headless render of redesigned AgentWindow with rich chat, tool timeline, and telemetry.
+    let ctx = egui::Context::default();
+    theme::apply_theme(&ctx, &ThemeConfig::default());
+
+    let lab = Lab::new("Backend Lab", PathBuf::from("/tmp/backend"), [40.0, 40.0]);
+    let mut agent = AgentConfig::new(lab.id, "Nova", "Architect", Provider::Agy);
+    agent.model = Some("gemini-3.1-pro".to_string());
+    agent.session_id = Some("sess-a8f3c190".to_string());
+
+    let mut assistant_msg = ChatMessage::new(agent.id, MessageRole::Assistant, sample_md);
+    assistant_msg.streaming = true;
+    assistant_msg.tool_calls = vec![
+        ToolCallRecord {
+            id: "tc1".to_string(),
+            name: "edit_file".to_string(),
+            summary: "edit_file: src/ui/canvas.rs".to_string(),
+            station: StationKind::ToolCode,
+            status: ToolCallStatus::Completed,
+            started_at: Utc::now() - Duration::seconds(2),
+            finished_at: Some(Utc::now() - Duration::seconds(1)),
+        },
+        ToolCallRecord {
+            id: "tc2".to_string(),
+            name: "run_command".to_string(),
+            summary: "cargo test --test ui_rendering".to_string(),
+            station: StationKind::ToolTerminal,
+            status: ToolCallStatus::Running,
+            started_at: Utc::now() - Duration::seconds(1),
+            finished_at: None,
+        },
+    ];
+
+    let messages = vec![
+        ChatMessage::new(agent.id, MessageRole::User, "Refactor resize hit-testing."),
+        assistant_msg,
+        ChatMessage::new(agent.id, MessageRole::WorkflowHandoff, "Handoff from Scout."),
+        ChatMessage::new(agent.id, MessageRole::System, "Rate limit warning."),
+    ];
+    let activities = vec![ActivityEntry {
+        timestamp: Utc::now(),
+        kind: "ToolCode".to_string(),
+        detail: "Edited src/ui/canvas.rs".to_string(),
+        station: Some(StationKind::ToolCode),
+    }];
+    let stats = AgentUsageStats::empty(agent.id);
+    let labs = vec![lab];
+    let status = AgentStatus::NeedsApproval {
+        reason: "Write outside workspace".to_string(),
+        pending_prompt: "continue".to_string(),
+    };
+
+    let mut win_state = AgentWindowState {
+        active_tab: AgentTab::Chat,
+        ..Default::default()
+    };
+
+    let texts = frame_texts(&ctx, |ctx| {
+        let _ = show_agent_window(
+            ctx,
+            &agent,
+            &labs,
+            &status,
+            &messages,
+            &activities,
+            &stats,
+            None,
+            &[],
+            None,
+            &mut win_state,
+            None,
+            &[],
+            &[],
+        );
+    })
+    .join("\n");
+
+    assert!(texts.contains("Nova"), "{texts}");
+    assert!(texts.contains("PERMISSION APPROVAL NEEDED"), "{texts}");
+    assert!(texts.contains("BASH"), "{texts}");
+    assert!(texts.contains("WORKFLOW HANDOFF"), "{texts}");
+    assert!(texts.contains("Copy"), "{texts}");
+
+    // Render single assistant message so the top of the message (tool trace + Rust fence) is visible.
+    let single_msg = vec![messages[1].clone()];
+    let single_texts = frame_texts(&ctx, |ctx| {
+        let _ = show_agent_window(
+            ctx,
+            &agent,
+            &labs,
+            &AgentStatus::Idle,
+            &single_msg,
+            &activities,
+            &stats,
+            None,
+            &[],
+            None,
+            &mut win_state,
+            None,
+            &[],
+            &[],
+        );
+    })
+    .join("\n");
+    assert!(single_texts.contains("TRACE · 2 tools"), "{single_texts}");
+    assert!(single_texts.contains("RUST"), "{single_texts}");
+}
