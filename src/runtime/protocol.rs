@@ -751,9 +751,11 @@ pub fn parse_stream_json_line(line: &str) -> Vec<ParsedStreamItem> {
             items.push(parse_result_object(&v));
         }
         "rate_limit_event" => {
-            if let Some(rl) = parse_rate_limit_event(&v) {
-                items.push(ParsedStreamItem::RateLimit(rl));
-            }
+            items.extend(
+                parse_rate_limit_event(&v)
+                    .into_iter()
+                    .map(ParsedStreamItem::RateLimit),
+            );
         }
         "error" => {
             let msg = v
@@ -1011,17 +1013,40 @@ pub fn looks_like_permission_block(text: &str) -> bool {
             || l.contains("blocked"))
 }
 
-fn parse_rate_limit_event(v: &Value) -> Option<ClaudeRateLimitWindow> {
-    let info = v
-        .get("rate_limit_info")
-        .or_else(|| v.get("rateLimitInfo"))?;
+/// Claude CLI >= 2.1 reports every window under `unifiedWindows` and omits the
+/// top-level `utilization` unless a single window is in a warning state. Read
+/// `unifiedWindows` first; fall back to the legacy single-window shape.
+fn parse_rate_limit_event(v: &Value) -> Vec<ClaudeRateLimitWindow> {
+    let Some(info) = v.get("rate_limit_info").or_else(|| v.get("rateLimitInfo")) else {
+        return Vec::new();
+    };
+
+    let unified: Vec<ClaudeRateLimitWindow> = info
+        .get("unifiedWindows")
+        .or_else(|| info.get("unified_windows"))
+        .and_then(|w| w.as_object())
+        .map(|windows| {
+            windows
+                .iter()
+                .filter_map(|(name, win)| parse_rate_limit_window(name, win))
+                .collect()
+        })
+        .unwrap_or_default();
+    if !unified.is_empty() {
+        return unified;
+    }
+
     let window = info
         .get("rateLimitType")
         .or_else(|| info.get("rate_limit_type"))
         .or_else(|| info.get("kind"))
         .and_then(|x| x.as_str())
-        .unwrap_or("five_hour")
-        .to_string();
+        .unwrap_or("five_hour");
+    parse_rate_limit_window(window, info).into_iter().collect()
+}
+
+fn parse_rate_limit_window(window: &str, info: &Value) -> Option<ClaudeRateLimitWindow> {
+    let window = window.to_string();
 
     let raw_util = info
         .get("utilization")

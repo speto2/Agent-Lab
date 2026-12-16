@@ -1478,3 +1478,106 @@ fn persona_manager_and_add_agent_dialogs_render_finite_geometry() {
         }
     }
 }
+
+#[test]
+fn agy_usage_displays_used_percent_in_top_bar_and_usage_tab() {
+    let lab = Lab::new("Test Lab", PathBuf::from("/tmp"), [40.0, 40.0]);
+    let agy_agent = AgentConfig::new(lab.id, "Nova", "Researcher", Provider::Agy);
+    let agy_quota = AgyQuotaSnapshot {
+        fetched_at: Utc::now(),
+        groups: vec![
+            QuotaGroup {
+                name: "Gemini Models".to_string(),
+                description: "Gemini".to_string(),
+                buckets: vec![
+                    QuotaBucket {
+                        id: "gemini-weekly".to_string(),
+                        name: "Weekly Limit Remaining".to_string(),
+                        window: "weekly".to_string(),
+                        remaining_fraction: 0.3768,
+                        reset_time: None,
+                        description: None,
+                    },
+                    QuotaBucket {
+                        id: "gemini-5h".to_string(),
+                        name: "Five Hour Limit Remaining".to_string(),
+                        window: "5h".to_string(),
+                        remaining_fraction: 0.84,
+                        reset_time: None,
+                        description: None,
+                    },
+                ],
+            },
+            QuotaGroup {
+                name: "Claude and GPT models".to_string(),
+                description: "3P".to_string(),
+                buckets: vec![QuotaBucket {
+                    id: "3p-5h".to_string(),
+                    name: "Five Hour Limit Remaining".to_string(),
+                    window: "5h".to_string(),
+                    remaining_fraction: 1.0,
+                    reset_time: None,
+                    description: None,
+                }],
+            },
+        ],
+    };
+
+    let ctx = egui::Context::default();
+    let statuses = HashMap::new();
+    let top_texts = frame_texts(&ctx, |ctx| {
+        let _ = show_top_bar(
+            ctx,
+            true,
+            false,
+            false,
+            false,
+            false,
+            &statuses,
+            Some(&agy_quota),
+            None,
+            &[],
+            0,
+        );
+    })
+    .join("\n");
+    assert!(
+        top_texts.contains("AGY used: Gemini 5h:16%/Wk:62% · 3P 5h:0%"),
+        "{top_texts}"
+    );
+    assert!(!top_texts.contains("AGY left:"), "{top_texts}");
+
+    let mut win_state = AgentWindowState {
+        active_tab: AgentTab::Usage,
+        ..Default::default()
+    };
+    let stats = AgentUsageStats::empty(agy_agent.id);
+    let labs = vec![lab];
+    let win_texts = frame_texts(&ctx, |ctx| {
+        let _ = show_agent_window(
+            ctx,
+            &agy_agent,
+            &labs,
+            &AgentStatus::Idle,
+            &[],
+            &[],
+            &stats,
+            Some(&agy_quota),
+            &[],
+            None,
+            &mut win_state,
+            None,
+            &[],
+            &[],
+        );
+    })
+    .join("\n");
+    assert!(
+        win_texts.contains("Weekly Limit Remaining — 62% used (38% remaining)"),
+        "{win_texts}"
+    );
+    assert!(
+        win_texts.contains("Five Hour Limit Remaining — 16% used (84% remaining)"),
+        "{win_texts}"
+    );
+}
