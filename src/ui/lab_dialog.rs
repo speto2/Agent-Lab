@@ -3,11 +3,12 @@ use std::path::PathBuf;
 use uuid::Uuid;
 
 use crate::model::{
-    AgentConfig, AvatarShape, DiscoveredMcp, Lab, LabLink, LinkKind, ModelOption, PermissionMode,
-    Provider, Workflow,
+    AgentConfig, AvatarShape, BehaviorPreset, DiscoveredMcp, Lab, LabLink, LinkKind, ModelOption,
+    PermissionMode, PresetKind, Provider, Workflow, DEFAULT_OVERSEER_PERSONALITY_ID,
+    DEFAULT_OVERSEER_ROLE_ID,
 };
 use crate::sim::derive_effective_conduits;
-use crate::ui::theme;
+use crate::ui::{persona_dialog, theme};
 
 #[derive(Debug, Clone)]
 pub struct FolderPickerState {
@@ -70,6 +71,10 @@ pub struct LabDialogState {
     pub folder_picker: Option<FolderPickerState>,
     /// CLI of the Lab Overseer created with a new Lab.
     pub lo_provider: Provider,
+    /// Role & Personality of the Lab Overseer created with a new Lab.
+    pub lo_role_id: Option<String>,
+    pub lo_role_label: String,
+    pub lo_personality_id: Option<String>,
     /// `lab.auto_watch` when the dialog opened, to tell a user edit from a
     /// change made elsewhere meanwhile.
     pub auto_watch_baseline: Option<bool>,
@@ -86,6 +91,9 @@ impl LabDialogState {
             error_msg: None,
             folder_picker: None,
             lo_provider: Provider::Claude,
+            lo_role_id: Some(DEFAULT_OVERSEER_ROLE_ID.to_string()),
+            lo_role_label: "Coordinator".to_string(),
+            lo_personality_id: Some(DEFAULT_OVERSEER_PERSONALITY_ID.to_string()),
             auto_watch_baseline: None,
         }
     }
@@ -101,6 +109,9 @@ impl LabDialogState {
             error_msg: None,
             folder_picker: None,
             lo_provider: Provider::Claude,
+            lo_role_id: Some(DEFAULT_OVERSEER_ROLE_ID.to_string()),
+            lo_role_label: "Coordinator".to_string(),
+            lo_personality_id: Some(DEFAULT_OVERSEER_PERSONALITY_ID.to_string()),
             auto_watch_baseline,
         }
     }
@@ -112,6 +123,7 @@ pub enum LabDialogAction {
     DeleteLab(Uuid),
     /// Global Lab Overseer auto-watch default (toggled in the Command Lab dialog).
     SetGlobalAutoWatch(bool),
+    OpenPersonaManager(PresetKind),
     Close,
 }
 
@@ -120,6 +132,7 @@ pub fn show_lab_dialog(
     state: &mut LabDialogState,
     all_mcps: &[DiscoveredMcp],
     global_auto_watch: bool,
+    custom_presets: &[BehaviorPreset],
 ) -> Option<LabDialogAction> {
     let mut action = None;
     let mut open = true;
@@ -229,6 +242,31 @@ pub fn show_lab_dialog(
                             .on_hover_text(
                                 "Every new Lab gets a Lab Overseer. You can change its CLI later in its Config tab.",
                             );
+                            ui.end_row();
+
+                            ui.label("Overseer Role:");
+                            if persona_dialog::show_role_picker(
+                                ui,
+                                "new_lab_lo_role",
+                                &mut state.lo_role_id,
+                                &mut state.lo_role_label,
+                                custom_presets,
+                            ) {
+                                action = Some(LabDialogAction::OpenPersonaManager(PresetKind::Role));
+                            }
+                            ui.end_row();
+
+                            ui.label("Overseer Personality:");
+                            if persona_dialog::show_personality_picker(
+                                ui,
+                                "new_lab_lo_personality",
+                                &mut state.lo_personality_id,
+                                custom_presets,
+                            ) {
+                                action = Some(LabDialogAction::OpenPersonaManager(
+                                    PresetKind::Personality,
+                                ));
+                            }
                             ui.end_row();
                         }
 
@@ -497,15 +535,17 @@ pub struct AddAgentDialogState {
 
 impl AddAgentDialogState {
     pub fn new(lab_id: Uuid) -> Self {
-        Self {
-            agent: AgentConfig::new(lab_id, "Agent", "Assistant", Provider::Agy),
-        }
+        let mut agent = AgentConfig::new(lab_id, "Agent", "Engineer", Provider::Agy);
+        agent.role_id = Some("role:engineer".to_string());
+        agent.personality_id = Some("personality:pragmatic".to_string());
+        Self { agent }
     }
 }
 
 #[derive(Debug, Clone)]
 pub enum AddAgentAction {
-    Create(AgentConfig),
+    Create(Box<AgentConfig>),
+    OpenPersonaManager(PresetKind),
     Close,
 }
 
@@ -514,6 +554,7 @@ pub fn show_add_agent_dialog(
     state: &mut AddAgentDialogState,
     labs: &[Lab],
     agy_models: &[ModelOption],
+    custom_presets: &[BehaviorPreset],
 ) -> Option<AddAgentAction> {
     let mut action = None;
     let mut open = true;
@@ -523,7 +564,7 @@ pub fn show_add_agent_dialog(
         .id(egui::Id::new("add_agent_dialog"))
         .open(&mut open)
         .collapsible(false)
-        .default_size([430.0, 390.0])
+        .default_size([450.0, 420.0])
         .show(ctx, |ui| {
             egui::Grid::new("add_agent_grid")
                 .num_columns(2)
@@ -549,7 +590,26 @@ pub fn show_add_agent_dialog(
                     ui.end_row();
 
                     ui.label("Role:");
-                    ui.text_edit_singleline(&mut state.agent.role);
+                    if persona_dialog::show_role_picker(
+                        ui,
+                        "add_agent_role",
+                        &mut state.agent.role_id,
+                        &mut state.agent.role,
+                        custom_presets,
+                    ) {
+                        action = Some(AddAgentAction::OpenPersonaManager(PresetKind::Role));
+                    }
+                    ui.end_row();
+
+                    ui.label("Personality:");
+                    if persona_dialog::show_personality_picker(
+                        ui,
+                        "add_agent_personality",
+                        &mut state.agent.personality_id,
+                        custom_presets,
+                    ) {
+                        action = Some(AddAgentAction::OpenPersonaManager(PresetKind::Personality));
+                    }
                     ui.end_row();
 
                     ui.label("CLI Backend:");
@@ -683,7 +743,7 @@ pub fn show_add_agent_dialog(
                     )
                     .clicked()
                 {
-                    action = Some(AddAgentAction::Create(state.agent.clone()));
+                    action = Some(AddAgentAction::Create(Box::new(state.agent.clone())));
                 }
                 if ui.button("Cancel").clicked() {
                     action = Some(AddAgentAction::Close);

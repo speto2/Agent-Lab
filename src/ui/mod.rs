@@ -1,6 +1,7 @@
 pub mod agent_window;
 pub mod canvas;
 pub mod lab_dialog;
+pub mod persona_dialog;
 pub mod sidebar;
 pub mod terminal_view;
 pub mod theme;

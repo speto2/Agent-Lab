@@ -13,8 +13,8 @@ use uuid::Uuid;
 
 use crate::db::Store;
 use crate::model::{
-    AgentConfig, AgentKind, AgentStatus, EffortLevel, Lab, LabLink, LinkKind, PermissionMode,
-    Provider, Workflow, WorkflowStep, WorkflowTrigger,
+    find_preset, AgentConfig, AgentKind, AgentStatus, BehaviorPreset, EffortLevel, Lab, LabLink,
+    LinkKind, PermissionMode, PresetKind, Provider, Workflow, WorkflowStep, WorkflowTrigger,
 };
 use crate::overseer::actions::{parse_actions, OverseerAction, TriggerSpec};
 use crate::overseer::guard::{DispatchGuard, MAX_CHAIN_DEPTH};
@@ -23,6 +23,8 @@ use crate::ui::theme::ThemeConfig;
 
 /// Longest note a `Remember` action stores.
 const MAX_NOTE_CHARS: usize = 500;
+/// Longest summary a `ReportToOverseer` action delivers.
+const MAX_REPORT_CHARS: usize = 2000;
 /// Packet labels show the start of the task.
 const PACKET_LABEL_CHARS: usize = 24;
 
@@ -39,6 +41,8 @@ pub struct OverseerWorld<'a> {
     pub scheduler_enabled: &'a mut bool,
     pub auto_watch_default: &'a mut bool,
     pub theme: &'a mut ThemeConfig,
+    /// User-created Role & Personality presets (built-ins are always available).
+    pub custom_presets: &'a [BehaviorPreset],
     /// Command Lab folder (memory files).
     pub command_root: &'a Path,
 }
@@ -69,11 +73,14 @@ pub enum Effect {
         to_agent: Uuid,
         label: String,
     },
-    /// A Lab Overseer's report for the Environment Overseer's next turn.
+    /// A report for the receiver's next turn: Lab Overseer to Environment
+    /// Overseer, or worker to its Lab Overseer. `depth` is the sender's turn
+    /// depth, so a report that wakes an LO stays inside the loop guard.
     Report {
         from: Uuid,
         to: Uuid,
         summary: String,
+        depth: u8,
     },
     TriggerWorkflow {
         workflow_id: Uuid,
@@ -116,8 +123,9 @@ impl ReplyReport {
     }
 }
 
-/// Parses and executes every action in an overseer's final reply. Replies of
-/// workers (and of unknown agents) are ignored entirely.
+/// Parses and executes every action in an agent's final reply. Overseers act
+/// within their scope; a worker may only use `ReportToOverseer` (anything else
+/// is rejected). Replies of unknown agents are ignored entirely.
 pub fn process_reply(
     world: &mut OverseerWorld<'_>,
     guard: &mut DispatchGuard,
@@ -125,11 +133,7 @@ pub fn process_reply(
     final_reply: &str,
     now: Instant,
 ) -> ReplyReport {
-    let is_overseer = world
-        .agents
-        .iter()
-        .any(|a| a.id == actor_id && a.is_overseer());
-    if !is_overseer {
+    if !world.agents.iter().any(|a| a.id == actor_id) {
         return ReplyReport::default();
     }
     let (actions, parse_errors) = parse_actions(final_reply);
@@ -297,7 +301,13 @@ fn run(
         .cloned()
         .ok_or_else(|| "unknown acting agent".to_string())?;
     match actor.kind {
-        AgentKind::Worker => return Err("workers cannot run actions".to_string()),
+        AgentKind::Worker => {
+            if !matches!(action, OverseerAction::ReportToOverseer { .. }) {
+                return Err(
+                    "workers can only use ReportToOverseer (to their Lab Overseer)".to_string(),
+                );
+            }
+        }
         AgentKind::LabOverseer => {
             if !matches!(
                 action,
@@ -393,6 +403,7 @@ fn run(
             lab,
             name,
             role,
+            personality,
             provider,
             model,
             permission_mode,
@@ -407,9 +418,15 @@ fn run(
             let mut agent = AgentConfig::new(
                 world.labs[li].id,
                 non_empty(name, "name")?,
-                role.clone().unwrap_or_default(),
+                String::new(),
                 provider,
             );
+            if let Some(r) = role {
+                apply_role_str(&mut agent, r, world.custom_presets);
+            }
+            if let Some(p) = personality {
+                apply_personality_str(&mut agent, p, world.custom_presets)?;
+            }
             agent.model = model.clone().filter(|m| !m.trim().is_empty());
             if let Some(p) = permission_mode {
                 agent.permission_mode = parse_permission(p)?;
@@ -437,6 +454,7 @@ fn run(
             agent,
             name,
             role,
+            personality,
             provider,
             model,
             permission_mode,
@@ -461,7 +479,10 @@ fn run(
                 updated.name = non_empty(n, "name")?.to_string();
             }
             if let Some(r) = role {
-                updated.role = r.clone();
+                apply_role_str(&mut updated, r, world.custom_presets);
+            }
+            if let Some(p) = personality {
+                apply_personality_str(&mut updated, p, world.custom_presets)?;
             }
             if let Some(p) = provider {
                 updated.provider = parse_provider(p)?;
@@ -777,30 +798,78 @@ fn run(
         }
 
         OverseerAction::ReportToOverseer { summary } => {
-            let summary = non_empty(summary, "summary")?.to_string();
-            let eo = world
-                .agents
-                .iter()
-                .find(|a| a.kind == AgentKind::EnvOverseer)
-                .cloned()
-                .ok_or_else(|| "there is no Environment Overseer".to_string())?;
+            let summary: String = non_empty(summary, "summary")?
+                .chars()
+                .take(MAX_REPORT_CHARS)
+                .collect();
+            // A worker reports to its own Lab's overseer; an LO to the EO.
+            let (target, applied) = if actor.kind == AgentKind::Worker {
+                let lo = world
+                    .agents
+                    .iter()
+                    .find(|a| a.lab_id == actor.lab_id && a.kind == AgentKind::LabOverseer)
+                    .cloned()
+                    .ok_or_else(|| "your Lab has no Lab Overseer".to_string())?;
+                let msg = format!("reported to the Lab Overseer {}", lo.name);
+                (lo, msg)
+            } else {
+                let eo = world
+                    .agents
+                    .iter()
+                    .find(|a| a.kind == AgentKind::EnvOverseer)
+                    .cloned()
+                    .ok_or_else(|| "there is no Environment Overseer".to_string())?;
+                (eo, "reported to the Environment Overseer".to_string())
+            };
             Ok(Step::Applied(
-                "reported to the Environment Overseer".to_string(),
+                applied,
                 vec![
                     Effect::Report {
                         from: actor.id,
-                        to: eo.id,
+                        to: target.id,
                         summary,
+                        depth: guard.depth(actor.id),
                     },
                     Effect::Packet {
                         from_lab: actor.lab_id,
-                        to_lab: eo.lab_id,
+                        to_lab: target.lab_id,
                         from_agent: actor.id,
-                        to_agent: eo.id,
+                        to_agent: target.id,
                         label: "report".to_string(),
                     },
                 ],
             ))
         }
+    }
+}
+
+fn apply_role_str(agent: &mut AgentConfig, raw: &str, custom_presets: &[BehaviorPreset]) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        agent.apply_role_preset(None);
+    } else if let Some(preset) = find_preset(PresetKind::Role, trimmed, custom_presets) {
+        agent.apply_role_preset(Some(&preset));
+    } else {
+        // Keep free-text role label for backwards compatibility.
+        agent.role_id = None;
+        agent.role = trimmed.to_string();
+    }
+}
+
+fn apply_personality_str(
+    agent: &mut AgentConfig,
+    raw: &str,
+    custom_presets: &[BehaviorPreset],
+) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        agent.apply_personality_preset(None);
+        return Ok(());
+    }
+    if let Some(preset) = find_preset(PresetKind::Personality, trimmed, custom_presets) {
+        agent.apply_personality_preset(Some(&preset));
+        Ok(())
+    } else {
+        Err(format!("unknown personality \"{trimmed}\""))
     }
 }

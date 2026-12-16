@@ -51,6 +51,8 @@ pub enum OverseerAction {
         #[serde(default)]
         role: Option<String>,
         #[serde(default)]
+        personality: Option<String>,
+        #[serde(default)]
         provider: Option<String>,
         #[serde(default)]
         model: Option<String>,
@@ -67,6 +69,8 @@ pub enum OverseerAction {
         name: Option<String>,
         #[serde(default)]
         role: Option<String>,
+        #[serde(default)]
+        personality: Option<String>,
         #[serde(default)]
         provider: Option<String>,
         #[serde(default)]

@@ -460,3 +460,81 @@ fn template_substitution_is_single_pass() {
         "{{step.3.output}} {{nope}} {x {{input"
     );
 }
+
+#[tokio::test]
+async fn workflow_steps_apply_agent_role_and_personality_presets() {
+    use agent_lab::model::{BehaviorPreset, PresetKind};
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct RecordingExecutor {
+        recorded: Mutex<Vec<TurnRequest>>,
+    }
+
+    impl StepExecutor for RecordingExecutor {
+        fn execute_step(
+            &self,
+            req: TurnRequest,
+        ) -> Pin<Box<dyn Future<Output = Result<TurnOutcome, String>> + Send + '_>> {
+            self.recorded.lock().unwrap().push(req);
+            Box::pin(async move {
+                Ok(TurnOutcome {
+                    final_text: "ok".to_string(),
+                    session_id: Some("mock-session".to_string()),
+                    usage: TurnUsage::default(),
+                    duration_secs: 0.1,
+                    permission_blocked: None,
+                })
+            })
+        }
+    }
+
+    let store = Store::open_in_memory().unwrap();
+    let lab = Lab::new("Main", PathBuf::from("/tmp/wf-preset"), [0.0, 0.0]);
+    store.upsert_lab(&lab).unwrap();
+
+    let custom_personality = BehaviorPreset::new_custom(
+        PresetKind::Personality,
+        "Surgical",
+        "Ultra-focused",
+        "Keep every change surgical and cite line numbers.",
+    );
+    store.upsert_custom_preset(&custom_personality).unwrap();
+
+    let mut agent = AgentConfig::new(lab.id, "Aud", "Reviewer", Provider::Agy);
+    agent.role_id = Some("role:reviewer".to_string());
+    agent.personality_id = Some(custom_personality.id.clone());
+    store.upsert_agent(&agent).unwrap();
+
+    let mut wf = Workflow::new("Audit");
+    wf.steps.push(WorkflowStep {
+        id: uuid::Uuid::new_v4(),
+        order: 1,
+        agent_id: agent.id,
+        prompt_template: "Check {{input}}".into(),
+        permission_override: None,
+        timeout_secs: 30,
+        continue_on_error: false,
+    });
+    store.upsert_workflow(&wf).unwrap();
+
+    let exec = Arc::new(RecordingExecutor::default());
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let run = execute_workflow(wf, "diff".into(), "Manual".into(), store, exec.clone(), tx).await;
+    assert_eq!(run.status, RunStatus::Succeeded);
+
+    let reqs = exec.recorded.lock().unwrap();
+    assert_eq!(reqs.len(), 1);
+    assert!(reqs[0].agent.system_prompt.contains("## Role: Reviewer"));
+    assert!(reqs[0].agent.system_prompt.contains("## Personality: Surgical"));
+    assert!(reqs[0]
+        .agent
+        .system_prompt
+        .contains("Keep every change surgical"));
+    let rem = reqs[0]
+        .behavior_reminder
+        .as_deref()
+        .expect("workflow step must carry behavior_reminder");
+    assert!(rem.contains("## Role: Reviewer"));
+    assert!(rem.contains("## Personality: Surgical"));
+}

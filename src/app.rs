@@ -7,10 +7,10 @@ use uuid::Uuid;
 
 use crate::db::Store;
 use crate::model::{
-    ActivityEntry, AgentConfig, AgentStatus, AgentUsageStats, AgyQuotaSnapshot, ChatMessage,
-    ClaudeRateLimitWindow, ClaudeUsageSnapshot, DiscoveredMcp, Lab, LabGitStatus, LabLink,
-    MessageRole, ModelOption, PermissionMode, ToolCallRecord, ToolCallStatus, Workflow,
-    WorkflowRun,
+    ActivityEntry, AgentConfig, AgentStatus, AgentUsageStats, AgyQuotaSnapshot, BehaviorPreset,
+    ChatMessage, ClaudeRateLimitWindow, ClaudeUsageSnapshot, DiscoveredMcp, Lab, LabGitStatus,
+    LabLink, MessageRole, ModelOption, PermissionMode, PresetKind, ToolCallRecord, ToolCallStatus,
+    Workflow, WorkflowRun,
 };
 use crate::runtime::agy::build_agy_interactive_args;
 use crate::runtime::claude::build_claude_interactive_args;
@@ -26,6 +26,9 @@ use crate::ui::lab_dialog::{
     show_add_agent_dialog, show_connect_labs_dialog, show_lab_dialog, AddAgentAction,
     AddAgentDialogState, ConnectLabsAction, ConnectLabsDialogState, LabDialogAction,
     LabDialogState,
+};
+use crate::ui::persona_dialog::{
+    show_persona_dialog, PersonaDialogAction, PersonaDialogState,
 };
 use crate::ui::sidebar::{show_sidebar, SidebarAction};
 use crate::ui::theme::{self, ThemeConfig};
@@ -207,6 +210,9 @@ pub struct AgentLabApp {
     lab_dialog: Option<LabDialogState>,
     add_agent_dialog: Option<AddAgentDialogState>,
     connect_labs_dialog: Option<ConnectLabsDialogState>,
+    persona_dialog: Option<PersonaDialogState>,
+    /// User-created Role & Personality presets (built-ins live in `model::preset`).
+    custom_presets: Vec<BehaviorPreset>,
     workflow_panel_state: WorkflowPanelState,
 
     // Overseers
@@ -240,6 +246,7 @@ impl AgentLabApp {
         let labs = store.load_all_labs().unwrap_or_default();
         let links = store.load_all_links().unwrap_or_default();
         let agents = store.load_all_agents().unwrap_or_default();
+        let custom_presets = store.load_custom_presets().unwrap_or_default();
         let workflows = store.load_all_workflows().unwrap_or_default();
         let runs = store.load_recent_workflow_runs(40).unwrap_or_default();
 
@@ -311,6 +318,8 @@ impl AgentLabApp {
             lab_dialog: None,
             add_agent_dialog: None,
             connect_labs_dialog: None,
+            persona_dialog: None,
+            custom_presets,
             workflow_panel_state: WorkflowPanelState::default(),
             overseer_root,
             auto_watch_default,
@@ -356,6 +365,7 @@ impl AgentLabApp {
             scheduler_enabled: &mut self.scheduler_enabled,
             auto_watch_default: &mut self.auto_watch_default,
             theme: &mut self.theme_config,
+            custom_presets: &self.custom_presets,
             command_root: &self.overseer_root,
         };
         f(&mut world, &mut self.dispatch_guard)
@@ -397,8 +407,9 @@ impl AgentLabApp {
         self.apply_overseer_effects(effects);
     }
 
-    /// Parses and applies the actions in an overseer's final reply, logs them,
-    /// queues feedback for its next turn and carries out the effects.
+    /// Parses and applies the actions in an agent's final reply (an overseer's
+    /// actions or a worker's report), logs them, queues feedback for its next
+    /// turn and carries out the effects.
     fn handle_overseer_reply(&mut self, actor: Uuid, final_reply: &str) {
         use crate::overseer::executor::process_reply;
         use crate::overseer::log::{push_entries, ActionLogEntry};
@@ -409,7 +420,12 @@ impl AgentLabApp {
             return;
         }
         let lines = report.feedback_lines();
-        self.push_system_message(actor, format!("Overseer actions:\n- {}", lines.join("\n- ")));
+        let heading = if self.agents.iter().any(|a| a.id == actor && a.is_overseer()) {
+            "Overseer actions"
+        } else {
+            "Agent Lab actions"
+        };
+        self.push_system_message(actor, format!("{heading}:\n- {}", lines.join("\n- ")));
         self.pending_feedback.entry(actor).or_default().extend(lines);
         let entries: Vec<ActionLogEntry> = report
             .results
@@ -451,7 +467,12 @@ impl AgentLabApp {
                 } => self
                     .sim
                     .fire_packet(from_lab, to_lab, from_agent, to_agent, label),
-                Effect::Report { from, to, summary } => {
+                Effect::Report {
+                    from,
+                    to,
+                    summary,
+                    depth,
+                } => {
                     let from_name = self.agent_name(from);
                     let lab_name = self
                         .agents
@@ -463,6 +484,19 @@ impl AgentLabApp {
                     let text = format!("REPORT from {from_name} (Lab {lab_name}): {summary}");
                     self.push_system_message(to, text.clone());
                     self.pending_feedback.entry(to).or_default().push(text);
+                    // A worker's report wakes its Lab Overseer when auto-watch
+                    // is on; otherwise the LO reads it on its next turn.
+                    let to_lo = self
+                        .agents
+                        .iter()
+                        .any(|a| a.id == to && a.kind == crate::model::AgentKind::LabOverseer);
+                    if to_lo {
+                        self.note_watch_event(
+                            from,
+                            crate::overseer::watch::WatchKind::WorkerReport(summary),
+                            depth,
+                        );
+                    }
                 }
                 Effect::TriggerWorkflow { workflow_id, input } => {
                     self.runtime.send(RuntimeCommand::TriggerWorkflow {
@@ -523,6 +557,7 @@ impl AgentLabApp {
             scheduler_enabled: self.scheduler_enabled,
             theme_name: &self.theme_config.preset_name,
             auto_watch_default: self.auto_watch_default,
+            custom_presets: &self.custom_presets,
             memory: &memory,
         };
         if agent.kind == crate::model::AgentKind::EnvOverseer {
@@ -702,14 +737,11 @@ impl AgentLabApp {
                     let msg_clone = msg.clone();
                     let _ = self.store.upsert_message(&msg_clone);
 
-                    // Overseer actions: only from the text after the last tool
-                    // call, and never from workflow-step turns.
+                    // Actions (overseers) and reports (workers): only from the
+                    // text after the last tool call, and never from
+                    // workflow-step turns. The executor enforces each kind's scope.
                     let offset = self.reply_offsets.remove(&agent_id).unwrap_or(0);
-                    let is_overseer = self
-                        .agents
-                        .iter()
-                        .any(|a| a.id == agent_id && a.is_overseer());
-                    if is_overseer && !is_workflow {
+                    if !is_workflow {
                         let reply = crate::overseer::actions::final_reply(&msg_clone.content, offset);
                         self.handle_overseer_reply(agent_id, reply);
                     }
@@ -1082,9 +1114,42 @@ impl AgentLabApp {
             let snapshot = self.overseer_snapshot(&agent);
             crate::overseer::knowledge::compose_overseer_prompt(&feedback, &snapshot, &prompt)
         } else {
-            prompt
+            // A worker sees the result of its last report (e.g. rejected
+            // because its Lab has no overseer) before the request.
+            let feedback = self
+                .pending_feedback
+                .remove(&agent_id)
+                .unwrap_or_default()
+                .join("\n");
+            if feedback.trim().is_empty() {
+                prompt
+            } else {
+                format!("[Agent Lab feedback]\n{}\n\n{prompt}", feedback.trim())
+            }
         };
-        agent.system_prompt = crate::overseer::knowledge::effective_system_prompt(&agent);
+        let worker_ctx =
+            crate::overseer::knowledge::WorkerContext::for_agent(&agent, &self.labs, &self.agents);
+        // agy only sees the system prompt on a conversation's first turn, so a
+        // resumed agy worker gets a one-line reminder of how to report.
+        let prompt = match &worker_ctx {
+            Some(ctx)
+                if agent.provider == crate::model::Provider::Agy
+                    && agent.session_id.as_deref().is_some_and(|s| !s.is_empty()) =>
+            {
+                format!(
+                    "[Agent Lab]\n{}\n\n{prompt}",
+                    crate::overseer::knowledge::worker_reminder(ctx)
+                )
+            }
+            _ => prompt,
+        };
+        agent.system_prompt = crate::overseer::knowledge::effective_system_prompt(
+            &agent,
+            &self.custom_presets,
+            worker_ctx.as_ref(),
+        );
+        let behavior_reminder =
+            crate::overseer::knowledge::active_behavior_reminder(&agent, &self.custom_presets);
 
         self.runtime.send(RuntimeCommand::SendPrompt {
             req: Box::new(TurnRequest {
@@ -1095,6 +1160,7 @@ impl AgentLabApp {
                 permission_override,
                 timeout_secs: None,
                 is_workflow: false,
+                behavior_reminder,
             }),
         });
     }
@@ -1126,7 +1192,12 @@ impl AgentLabApp {
         let linked_dirs = resolve_linked_dirs(lab.id, &labs_map, &self.links);
         let cwd = lab.root_path.clone();
         let mut turn_agent = agent.clone();
-        turn_agent.system_prompt = crate::overseer::knowledge::effective_system_prompt(&agent);
+        // No worker pack: the app does not parse replies in a terminal, so a
+        // report written there would never be delivered.
+        turn_agent.system_prompt =
+            crate::overseer::knowledge::effective_system_prompt(&agent, &self.custom_presets, None);
+        let behavior_reminder =
+            crate::overseer::knowledge::active_behavior_reminder(&agent, &self.custom_presets);
         let req = TurnRequest {
             agent: turn_agent,
             lab,
@@ -1135,6 +1206,7 @@ impl AgentLabApp {
             permission_override: None,
             timeout_secs: None,
             is_workflow: false,
+            behavior_reminder,
         };
 
         let has_session = agent.session_id.as_deref().is_some_and(|s| !s.is_empty());
@@ -1293,8 +1365,18 @@ impl AgentLabApp {
     }
 
     /// Creates the default Lab Overseer of a newly created Lab.
-    fn create_lab_overseer(&mut self, lab_id: Uuid, provider: crate::model::Provider) {
-        let lo = AgentConfig::new_lab_overseer(lab_id, provider);
+    fn create_lab_overseer(
+        &mut self,
+        lab_id: Uuid,
+        provider: crate::model::Provider,
+        role_id: Option<String>,
+        role_label: String,
+        personality_id: Option<String>,
+    ) {
+        let mut lo = AgentConfig::new_lab_overseer(lab_id, provider);
+        lo.role_id = role_id;
+        lo.role = role_label;
+        lo.personality_id = personality_id;
         match self.store.upsert_agent(&lo) {
             Ok(()) => {
                 self.statuses.insert(lo.id, AgentStatus::Idle);
@@ -1302,6 +1384,14 @@ impl AgentLabApp {
                 self.agents.push(lo);
             }
             Err(e) => tracing::error!(%lab_id, "Failed to create Lab Overseer: {e}"),
+        }
+    }
+
+    fn open_persona_manager(&mut self, kind: PresetKind) {
+        if let Some(ref mut dlg) = self.persona_dialog {
+            dlg.switch_tab(kind);
+        } else {
+            self.persona_dialog = Some(PersonaDialogState::open(kind));
         }
     }
 
@@ -1362,6 +1452,7 @@ impl eframe::App for AgentLabApp {
             ctx,
             self.sidebar_open,
             self.workflows_open,
+            self.persona_dialog.is_some(),
             self.scheduler_enabled,
             &self.statuses,
             self.agy_quota.as_ref(),
@@ -1398,6 +1489,13 @@ impl eframe::App for AgentLabApp {
                 }
                 TopBarAction::ToggleThemeSettings => {
                     self.theme_settings_open = !self.theme_settings_open;
+                }
+                TopBarAction::TogglePersonaManager => {
+                    if self.persona_dialog.is_some() {
+                        self.persona_dialog = None;
+                    } else {
+                        self.persona_dialog = Some(PersonaDialogState::open(PresetKind::Role));
+                    }
                 }
                 TopBarAction::OpenApprovals => {
                     let target = self
@@ -1497,6 +1595,7 @@ impl eframe::App for AgentLabApp {
                             None,
                         ),
                         auto_watch_default: self.auto_watch_default,
+                        custom_presets: &self.custom_presets,
                     },
                 );
 
@@ -1582,6 +1681,7 @@ impl eframe::App for AgentLabApp {
                 win_state,
                 self.terminals.get_mut(&agent_id),
                 &self.action_log,
+                &self.custom_presets,
             );
             collected_agent_actions.extend(a_acts);
         }
@@ -1612,6 +1712,7 @@ impl eframe::App for AgentLabApp {
                     self.statuses.insert(agent_id, AgentStatus::Idle);
                 }
                 AgentWindowAction::SaveConfig(updated) => {
+                    let updated = *updated;
                     if let Some(existing) = self.agents.iter_mut().find(|a| a.id == updated.id) {
                         let state = self.agent_window_states.entry(updated.id).or_default();
                         let merged = merge_saved_agent(
@@ -1684,12 +1785,21 @@ impl eframe::App for AgentLabApp {
                         }
                     }
                 },
+                AgentWindowAction::OpenPersonaManager(kind) => {
+                    self.open_persona_manager(kind);
+                }
             }
         }
 
         // 7. Create/Edit Lab Dialog
         if let Some(mut dialog) = self.lab_dialog.take() {
-            match show_lab_dialog(ctx, &mut dialog, &self.mcps, self.auto_watch_default) {
+            match show_lab_dialog(
+                ctx,
+                &mut dialog,
+                &self.mcps,
+                self.auto_watch_default,
+                &self.custom_presets,
+            ) {
                 Some(LabDialogAction::SaveLab(draft)) => {
                     let existing = self.labs.iter().find(|l| l.id == draft.id);
                     let is_new = existing.is_none();
@@ -1702,7 +1812,13 @@ impl eframe::App for AgentLabApp {
                         self.labs.push(lab);
                     }
                     if is_new {
-                        self.create_lab_overseer(lab_id, dialog.lo_provider);
+                        self.create_lab_overseer(
+                            lab_id,
+                            dialog.lo_provider,
+                            dialog.lo_role_id,
+                            dialog.lo_role_label,
+                            dialog.lo_personality_id,
+                        );
                     }
                     self.runtime.send(RuntimeCommand::RefreshGitStatuses);
                 }
@@ -1721,6 +1837,10 @@ impl eframe::App for AgentLabApp {
                     );
                     self.lab_dialog = Some(dialog);
                 }
+                Some(LabDialogAction::OpenPersonaManager(kind)) => {
+                    self.open_persona_manager(kind);
+                    self.lab_dialog = Some(dialog);
+                }
                 Some(LabDialogAction::Close) => {}
                 None => {
                     self.lab_dialog = Some(dialog);
@@ -1730,8 +1850,15 @@ impl eframe::App for AgentLabApp {
 
         // 8. Add Agent Dialog
         if let Some(mut dialog) = self.add_agent_dialog.take() {
-            match show_add_agent_dialog(ctx, &mut dialog, &self.labs, &self.agy_models) {
-                Some(AddAgentAction::Create(mut agent)) => {
+            match show_add_agent_dialog(
+                ctx,
+                &mut dialog,
+                &self.labs,
+                &self.agy_models,
+                &self.custom_presets,
+            ) {
+                Some(AddAgentAction::Create(agent)) => {
+                    let mut agent = *agent;
                     let aid = agent.id;
                     // Agents added here are always workers, never in the Command Lab.
                     agent.kind = crate::model::AgentKind::Worker;
@@ -1752,6 +1879,10 @@ impl eframe::App for AgentLabApp {
                         self.agents.push(agent);
                         self.open_agent_window(aid);
                     }
+                }
+                Some(AddAgentAction::OpenPersonaManager(kind)) => {
+                    self.open_persona_manager(kind);
+                    self.add_agent_dialog = Some(dialog);
                 }
                 Some(AddAgentAction::Close) => {}
                 None => {
@@ -1884,6 +2015,122 @@ impl eframe::App for AgentLabApp {
         // Slider drags emit an update every frame; write once the pointer is up.
         if self.theme_dirty && !ctx.input(|i| i.pointer.any_down()) {
             self.persist_theme_if_dirty();
+        }
+
+        // 12. Roles & Personalities Manager Window
+        if let Some(mut dialog) = self.persona_dialog.take() {
+            match show_persona_dialog(ctx, &mut dialog, &self.custom_presets, &self.agents) {
+                Some(PersonaDialogAction::SavePreset(preset)) => {
+                    match self.store.upsert_custom_preset(&preset) {
+                        Ok(()) => {
+                            if let Some(existing) = self
+                                .custom_presets
+                                .iter_mut()
+                                .find(|p| p.id == preset.id)
+                            {
+                                *existing = preset.clone();
+                            } else {
+                                self.custom_presets.push(preset.clone());
+                            }
+                            // Keep display `agent.role` synced across agents and open drafts
+                            // if a custom Role was renamed.
+                            if preset.kind == PresetKind::Role {
+                                for a in &mut self.agents {
+                                    if a.role_id.as_deref() == Some(preset.id.as_str())
+                                        && a.role != preset.name
+                                    {
+                                        a.role = preset.name.clone();
+                                        log_db("sync agent role label", self.store.upsert_agent(a));
+                                    }
+                                }
+                                for st in self.agent_window_states.values_mut() {
+                                    for cfg in [st.config_draft.as_mut(), st.config_baseline.as_mut()]
+                                        .into_iter()
+                                        .flatten()
+                                    {
+                                        if cfg.role_id.as_deref() == Some(preset.id.as_str()) {
+                                            cfg.role = preset.name.clone();
+                                        }
+                                    }
+                                }
+                                if let Some(d) = self.add_agent_dialog.as_mut() {
+                                    if d.agent.role_id.as_deref() == Some(preset.id.as_str()) {
+                                        d.agent.role = preset.name.clone();
+                                    }
+                                }
+                                if let Some(d) = self.lab_dialog.as_mut() {
+                                    if d.lo_role_id.as_deref() == Some(preset.id.as_str()) {
+                                        d.lo_role_label = preset.name.clone();
+                                    }
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            tracing::error!("Failed to save preset: {e}");
+                            dialog.error = Some(format!("Failed to save preset: {e}"));
+                            dialog.editing = Some(preset);
+                        }
+                    }
+                    self.persona_dialog = Some(dialog);
+                }
+                Some(PersonaDialogAction::DeletePreset(id)) => {
+                    match self.store.delete_custom_preset(&id) {
+                        Ok(()) => {
+                            self.custom_presets.retain(|p| p.id != id);
+                            for a in &mut self.agents {
+                                if a.role_id.as_deref() == Some(id.as_str()) {
+                                    a.role_id = None;
+                                    a.role.clear();
+                                }
+                                if a.personality_id.as_deref() == Some(id.as_str()) {
+                                    a.personality_id = None;
+                                }
+                            }
+                            for st in self.agent_window_states.values_mut() {
+                                for cfg in [st.config_draft.as_mut(), st.config_baseline.as_mut()]
+                                    .into_iter()
+                                    .flatten()
+                                {
+                                    if cfg.role_id.as_deref() == Some(id.as_str()) {
+                                        cfg.role_id = None;
+                                        cfg.role.clear();
+                                    }
+                                    if cfg.personality_id.as_deref() == Some(id.as_str()) {
+                                        cfg.personality_id = None;
+                                    }
+                                }
+                            }
+                            if let Some(d) = self.add_agent_dialog.as_mut() {
+                                if d.agent.role_id.as_deref() == Some(id.as_str()) {
+                                    d.agent.role_id = None;
+                                    d.agent.role.clear();
+                                }
+                                if d.agent.personality_id.as_deref() == Some(id.as_str()) {
+                                    d.agent.personality_id = None;
+                                }
+                            }
+                            if let Some(d) = self.lab_dialog.as_mut() {
+                                if d.lo_role_id.as_deref() == Some(id.as_str()) {
+                                    d.lo_role_id = None;
+                                    d.lo_role_label.clear();
+                                }
+                                if d.lo_personality_id.as_deref() == Some(id.as_str()) {
+                                    d.lo_personality_id = None;
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            tracing::error!("Failed to delete preset: {e}");
+                            dialog.error = Some(format!("Failed to delete preset: {e}"));
+                        }
+                    }
+                    self.persona_dialog = Some(dialog);
+                }
+                Some(PersonaDialogAction::Close) => {}
+                None => {
+                    self.persona_dialog = Some(dialog);
+                }
+            }
         }
     }
 }

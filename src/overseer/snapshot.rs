@@ -4,7 +4,10 @@ use std::collections::HashMap;
 use std::fmt::Write;
 use uuid::Uuid;
 
-use crate::model::{AgentConfig, AgentStatus, ChatMessage, Lab, LabLink, MessageRole, Workflow};
+use crate::model::{
+    find_preset_by_id, AgentConfig, AgentStatus, BehaviorPreset, ChatMessage, Lab, LabLink,
+    MessageRole, PresetKind, Workflow,
+};
 
 /// Upper bound of one snapshot in bytes, truncation marker included.
 pub const SNAPSHOT_MAX_BYTES: usize = 8 * 1024;
@@ -25,6 +28,8 @@ pub struct SnapshotInput<'a> {
     pub scheduler_enabled: bool,
     pub theme_name: &'a str,
     pub auto_watch_default: bool,
+    /// User-created Role & Personality presets for resolving labels.
+    pub custom_presets: &'a [BehaviorPreset],
     /// The overseer's memory file content (EO: `memory.md`; LO: its Lab note file).
     pub memory: &'a str,
 }
@@ -89,6 +94,11 @@ fn write_agent(out: &mut String, input: &SnapshotInput<'_>, a: &AgentConfig, las
     if !a.role.trim().is_empty() {
         let _ = write!(out, " role=\"{}\"", one_line(&a.role, 60));
     }
+    if let Some(pid) = a.personality_id.as_deref() {
+        if let Some(preset) = find_preset_by_id(pid, input.custom_presets) {
+            let _ = write!(out, " personality=\"{}\"", one_line(&preset.name, 40));
+        }
+    }
     if let Some(m) = a.model.as_deref().filter(|m| !m.is_empty()) {
         let _ = write!(out, " model={m}");
     }
@@ -106,6 +116,28 @@ fn write_agent(out: &mut String, input: &SnapshotInput<'_>, a: &AgentConfig, las
         }
     }
     out.push('\n');
+}
+
+fn write_custom_presets(out: &mut String, custom_presets: &[BehaviorPreset]) {
+    if custom_presets.is_empty() {
+        return;
+    }
+    let roles: Vec<&str> = custom_presets
+        .iter()
+        .filter(|p| p.kind == PresetKind::Role)
+        .map(|p| p.name.as_str())
+        .collect();
+    let personalities: Vec<&str> = custom_presets
+        .iter()
+        .filter(|p| p.kind == PresetKind::Personality)
+        .map(|p| p.name.as_str())
+        .collect();
+    if !roles.is_empty() {
+        let _ = writeln!(out, "Custom roles: {}", roles.join(", "));
+    }
+    if !personalities.is_empty() {
+        let _ = writeln!(out, "Custom personalities: {}", personalities.join(", "));
+    }
 }
 
 fn write_memory(out: &mut String, memory: &str) {
@@ -208,6 +240,7 @@ pub fn build_env_snapshot(input: &SnapshotInput<'_>) -> String {
     let _ = writeln!(out, "Scheduler: {}", on_off(input.scheduler_enabled));
     let _ = writeln!(out, "Theme: {}", input.theme_name);
     let _ = writeln!(out, "Auto-watch default: {}", on_off(input.auto_watch_default));
+    write_custom_presets(&mut out, input.custom_presets);
     write_memory(&mut out, input.memory);
     cap_snapshot(out)
 }
@@ -235,6 +268,7 @@ pub fn build_lab_snapshot(lab_id: Uuid, input: &SnapshotInput<'_>) -> String {
     for a in input.agents.iter().filter(|a| a.lab_id == lab_id) {
         write_agent(&mut out, input, a, !a.is_overseer());
     }
+    write_custom_presets(&mut out, input.custom_presets);
     write_memory(&mut out, input.memory);
     cap_snapshot(out)
 }

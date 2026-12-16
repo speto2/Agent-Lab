@@ -6,10 +6,9 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use crate::model::{
-    AgentConfig, AgentKind, AgentUsageStats, AvatarShape, ChatMessage, EffortLevel, Lab, LabKind,
-    LabLink, LinkKind,
-    MessageRole, PermissionMode, Provider, RunStatus, StepRun, ToolCallRecord, Workflow,
-    WorkflowRun, WorkflowStep, WorkflowTrigger,
+    AgentConfig, AgentKind, AgentUsageStats, AvatarShape, BehaviorPreset, ChatMessage, EffortLevel,
+    Lab, LabKind, LabLink, LinkKind, MessageRole, PermissionMode, PresetKind, Provider, RunStatus,
+    StepRun, ToolCallRecord, Workflow, WorkflowRun, WorkflowStep, WorkflowTrigger,
 };
 
 #[derive(Debug, Error)]
@@ -165,6 +164,15 @@ impl Store {
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS agent_presets (
+                id TEXT PRIMARY KEY,
+                kind TEXT NOT NULL,
+                name TEXT NOT NULL,
+                summary TEXT NOT NULL DEFAULT '',
+                instructions TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
             ",
         )?;
         run_migrations(&conn, MIGRATIONS)?;
@@ -188,12 +196,15 @@ impl Store {
         primary.notes = "Primary workspace lab".to_string();
         self.upsert_lab(&primary)?;
 
-        let mut nova =
-            AgentConfig::new(primary.id, "Nova", "Architect & Researcher", Provider::Agy);
+        let mut nova = AgentConfig::new(primary.id, "Nova", "Researcher", Provider::Agy);
+        nova.role_id = Some("role:researcher".to_string());
+        nova.personality_id = Some("personality:analytical".to_string());
         nova.permission_mode = PermissionMode::AcceptEdits;
         self.upsert_agent(&nova)?;
 
-        let mut forge = AgentConfig::new(primary.id, "Forge", "Code Builder", Provider::Claude);
+        let mut forge = AgentConfig::new(primary.id, "Forge", "Engineer", Provider::Claude);
+        forge.role_id = Some("role:engineer".to_string());
+        forge.personality_id = Some("personality:pragmatic".to_string());
         forge.permission_mode = PermissionMode::AcceptEdits;
         self.upsert_agent(&forge)?;
 
@@ -414,7 +425,8 @@ impl Store {
         let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
         let mut stmt = conn.prepare(
             "SELECT id, lab_id, name, role, provider, model, permission_mode, effort,
-                    system_prompt, extra_dirs_json, avatar_rgb_json, avatar_shape, session_id, created_at, kind
+                    system_prompt, extra_dirs_json, avatar_rgb_json, avatar_shape, session_id, created_at, kind,
+                    role_id, personality_id
              FROM agents ORDER BY created_at ASC",
         )?;
         let rows = stmt.query_map([], |row| {
@@ -433,6 +445,8 @@ impl Store {
             let session_id: Option<String> = row.get(12)?;
             let created_s: String = row.get(13)?;
             let kind_s: String = row.get(14)?;
+            let role_id: Option<String> = row.get(15)?;
+            let personality_id: Option<String> = row.get(16)?;
 
             let effort = effort_s
                 .as_deref()
@@ -444,6 +458,8 @@ impl Store {
                 lab_id: Uuid::parse_str(&lab_s).unwrap_or_else(|_| Uuid::new_v4()),
                 name,
                 role,
+                role_id,
+                personality_id,
                 provider: Provider::from_str_lossy(&prov_s),
                 model,
                 permission_mode: PermissionMode::from_str_lossy(&perm_s),
@@ -477,8 +493,9 @@ impl Store {
         conn.execute(
             "INSERT INTO agents (
                 id, lab_id, name, role, provider, model, permission_mode, effort,
-                system_prompt, extra_dirs_json, avatar_rgb_json, avatar_shape, session_id, created_at, kind
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+                system_prompt, extra_dirs_json, avatar_rgb_json, avatar_shape, session_id, created_at, kind,
+                role_id, personality_id
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
              ON CONFLICT(id) DO UPDATE SET
                 lab_id=excluded.lab_id,
                 name=excluded.name,
@@ -492,7 +509,9 @@ impl Store {
                 avatar_rgb_json=excluded.avatar_rgb_json,
                 avatar_shape=excluded.avatar_shape,
                 session_id=excluded.session_id,
-                kind=excluded.kind",
+                kind=excluded.kind,
+                role_id=excluded.role_id,
+                personality_id=excluded.personality_id",
             params![
                 agent.id.to_string(),
                 agent.lab_id.to_string(),
@@ -509,6 +528,8 @@ impl Store {
                 agent.session_id,
                 agent.created_at.to_rfc3339(),
                 agent.kind.as_str(),
+                agent.role_id,
+                agent.personality_id,
             ],
         )?;
         Ok(())
@@ -1034,6 +1055,85 @@ impl Store {
             created_lab_overseers: created,
         })
     }
+
+    // --- Custom Role & Personality Presets ---
+
+    pub fn load_custom_presets(&self) -> Result<Vec<BehaviorPreset>, DbError> {
+        let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
+        let mut stmt = conn.prepare(
+            "SELECT id, kind, name, summary, instructions, created_at
+             FROM agent_presets ORDER BY name COLLATE NOCASE ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let id: String = row.get(0)?;
+            let kind_s: String = row.get(1)?;
+            let name: String = row.get(2)?;
+            let summary: String = row.get(3)?;
+            let instructions: String = row.get(4)?;
+            let created_s: String = row.get(5)?;
+            Ok(BehaviorPreset {
+                id,
+                kind: PresetKind::from_str_lossy(&kind_s),
+                name,
+                summary,
+                instructions,
+                builtin: false,
+                created_at: DateTime::parse_from_rfc3339(&created_s)
+                    .map(|dt| dt.with_timezone(&Utc))
+                    .unwrap_or_else(|_| Utc::now()),
+            })
+        })?;
+        let mut presets = Vec::new();
+        for row in rows {
+            presets.push(row?);
+        }
+        Ok(presets)
+    }
+
+    pub fn upsert_custom_preset(&self, preset: &BehaviorPreset) -> Result<(), DbError> {
+        if preset.builtin {
+            return Err(DbError::Protected(
+                "Built-in presets cannot be modified in the database".to_string(),
+            ));
+        }
+        let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
+        conn.execute(
+            "INSERT INTO agent_presets (id, kind, name, summary, instructions, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(id) DO UPDATE SET
+                kind=excluded.kind,
+                name=excluded.name,
+                summary=excluded.summary,
+                instructions=excluded.instructions",
+            params![
+                preset.id,
+                preset.kind.as_str(),
+                preset.name,
+                preset.summary,
+                preset.instructions,
+                preset.created_at.to_rfc3339(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Deletes a user-created preset and clears references to it on any agents
+    /// in a single transaction so no dangling IDs remain.
+    pub fn delete_custom_preset(&self, preset_id: &str) -> Result<(), DbError> {
+        let mut conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM agent_presets WHERE id = ?1", params![preset_id])?;
+        tx.execute(
+            "UPDATE agents SET role_id = NULL, role = '' WHERE role_id = ?1",
+            params![preset_id],
+        )?;
+        tx.execute(
+            "UPDATE agents SET personality_id = NULL WHERE personality_id = ?1",
+            params![preset_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
 }
 
 // --- Schema migrations ---
@@ -1070,6 +1170,22 @@ pub const MIGRATIONS: &[Migration] = &[
     },
     // v6: per-Lab auto-watch override (NULL = follow the global default).
     |c| add_column_if_missing(c, "labs", "auto_watch", "INTEGER"),
+    // v7: reusable Role & Personality presets (`agent_presets`) and per-agent links.
+    |c| {
+        c.execute_batch(
+            "CREATE TABLE IF NOT EXISTS agent_presets (
+                id TEXT PRIMARY KEY,
+                kind TEXT NOT NULL,
+                name TEXT NOT NULL,
+                summary TEXT NOT NULL DEFAULT '',
+                instructions TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );",
+        )?;
+        add_column_if_missing(c, "agents", "role_id", "TEXT")?;
+        add_column_if_missing(c, "agents", "personality_id", "TEXT")?;
+        Ok(())
+    },
 ];
 
 fn read_user_version(conn: &Connection) -> rusqlite::Result<u32> {

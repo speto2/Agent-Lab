@@ -1,7 +1,8 @@
 //! Lab Overseer auto-watch: worker events that wake a Lab's overseer.
 //!
 //! The app records a [`WatchEvent`] when a worker in a watching Lab fails,
-//! starts waiting for approval, or finishes a task its Lab Overseer sent.
+//! starts waiting for approval, finishes a task its Lab Overseer sent, or
+//! sends its Lab Overseer a report.
 //! Events for one Lab collect for [`AUTO_WATCH_DEBOUNCE`] from the first one,
 //! then go to the overseer as one turn. The window starts at the first event
 //! and is not pushed back by later ones, so a steady stream of events cannot
@@ -35,6 +36,8 @@ pub enum WatchKind {
     NeedsApproval(String),
     /// The worker finished a task its Lab Overseer sent (start of the reply).
     TaskDone(String),
+    /// The worker sent its Lab Overseer a report (`ReportToOverseer`).
+    WorkerReport(String),
 }
 
 impl WatchKind {
@@ -182,6 +185,9 @@ pub fn compose_watch_prompt(batch: &WatchBatch) -> String {
             }
             WatchKind::TaskDone(reply) => {
                 format!("- {} finished your task: {}", e.agent_name, clip(reply))
+            }
+            WatchKind::WorkerReport(summary) => {
+                format!("- {} reports: {}", e.agent_name, clip(summary))
             }
         };
         out.push_str(&line);

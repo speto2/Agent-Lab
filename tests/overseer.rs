@@ -4,8 +4,8 @@ use agent_lab::model::{
     AgentConfig, AgentStatus, ChatMessage, Lab, LabLink, LinkKind, MessageRole, Provider, Workflow,
 };
 use agent_lab::overseer::knowledge::{
-    compose_overseer_prompt, effective_system_prompt, write_command_lab_files, ENV_OVERSEER_PACK,
-    LAB_OVERSEER_PACK, MEMORY_FILE,
+    compose_overseer_prompt, effective_system_prompt, worker_reminder, write_command_lab_files,
+    WorkerContext, ENV_OVERSEER_PACK, LAB_OVERSEER_PACK, MEMORY_FILE, WORKER_PACK,
 };
 use agent_lab::overseer::snapshot::{
     build_env_snapshot, build_lab_snapshot, SnapshotInput, SNAPSHOT_MAX_BYTES, TRUNCATION_MARKER,
@@ -35,6 +35,7 @@ impl World {
             scheduler_enabled: true,
             theme_name: "Phosphor CRT",
             auto_watch_default: true,
+            custom_presets: &[],
             memory: "- user likes short answers",
         }
     }
@@ -176,21 +177,66 @@ fn system_prompt_carries_the_pack_by_kind_and_provider() {
     let lab = Uuid::new_v4();
     let mut worker = AgentConfig::new(lab, "W", "r", Provider::Claude);
     worker.system_prompt = "Be terse.".into();
-    assert_eq!(effective_system_prompt(&worker), "Be terse.");
+    assert_eq!(effective_system_prompt(&worker, &[], None), "Be terse.");
 
     let mut lo = AgentConfig::new_lab_overseer(lab, Provider::Agy);
     lo.system_prompt = "Be terse.".into();
-    let p = effective_system_prompt(&lo);
+    let p = effective_system_prompt(&lo, &[], None);
     assert!(p.starts_with(LAB_OVERSEER_PACK.trim()));
     assert!(p.contains("agentlab-actions"));
+    assert!(p.contains("## Role: Coordinator"));
+    assert!(p.contains("## Personality: Analytical"));
     assert!(p.ends_with("Be terse."));
 
-    // A claude EO reads the pack from CLAUDE.md / SKILL.md in its folder.
-    let eo_claude = AgentConfig::new_env_overseer(lab, Provider::Claude);
-    assert_eq!(effective_system_prompt(&eo_claude), "");
+    // A claude EO reads the pack from CLAUDE.md / SKILL.md in its folder,
+    // while still receiving its Role & Personality via --append-system-prompt.
+    let mut eo_claude = AgentConfig::new_env_overseer(lab, Provider::Claude);
+    let eo_prompt = effective_system_prompt(&eo_claude, &[], None);
+    assert!(!eo_prompt.contains(ENV_OVERSEER_PACK.trim()));
+    assert!(eo_prompt.contains("## Role: Coordinator"));
+    assert!(eo_prompt.contains("## Personality: Analytical"));
+    eo_claude.role_id = None;
+    eo_claude.personality_id = None;
+    assert_eq!(effective_system_prompt(&eo_claude, &[], None), "");
     // agy has no project memory file: the pack rides on the system prompt.
     let eo_agy = AgentConfig::new_env_overseer(lab, Provider::Agy);
-    assert!(effective_system_prompt(&eo_agy).starts_with(ENV_OVERSEER_PACK.trim()));
+    assert!(effective_system_prompt(&eo_agy, &[], None).starts_with(ENV_OVERSEER_PACK.trim()));
+}
+
+#[test]
+fn worker_prompt_names_its_lab_overseer_and_the_report_action() {
+    let lab = Lab::new("Backend", PathBuf::from("/tmp"), [0.0, 0.0]);
+    let mut worker = AgentConfig::new(lab.id, "W", "r", Provider::Claude);
+    worker.system_prompt = "Be terse.".into();
+    let lo = AgentConfig::new_lab_overseer(lab.id, Provider::Claude);
+    let other_lab = Lab::new("Frontend", PathBuf::from("/tmp"), [0.0, 0.0]);
+    let other_lo = AgentConfig::new_lab_overseer(other_lab.id, Provider::Claude);
+    let labs = vec![lab.clone(), other_lab];
+    let agents = vec![worker.clone(), other_lo, lo.clone()];
+
+    let ctx = WorkerContext::for_agent(&worker, &labs, &agents).unwrap();
+    assert_eq!(ctx.lab_name, "Backend");
+    assert_eq!(ctx.lab_overseer.as_deref(), Some(lo.name.as_str()));
+    let p = effective_system_prompt(&worker, &[], Some(&ctx));
+    assert!(p.starts_with("Be terse."));
+    assert!(p.contains(WORKER_PACK.trim()));
+    assert!(p.contains("```agentlab-actions"));
+    assert!(p.contains("ReportToOverseer"));
+    assert!(p.contains(&format!("Your Lab Overseer is **{}**", lo.name)));
+    assert!(worker_reminder(&ctx).contains(&lo.name));
+
+    // Overseers get no worker context; a Lab without an LO says so.
+    assert!(WorkerContext::for_agent(&lo, &labs, &agents).is_none());
+    let lonely = WorkerContext::for_agent(&worker, &labs, &[worker.clone()]).unwrap();
+    assert!(lonely.lab_overseer.is_none());
+    assert!(effective_system_prompt(&worker, &[], Some(&lonely)).contains("no Lab Overseer"));
+
+    // A worker without its own prompt or presets gets just the pack.
+    let mut bare = worker.clone();
+    bare.system_prompt.clear();
+    bare.role_id = None;
+    bare.personality_id = None;
+    assert!(effective_system_prompt(&bare, &[], Some(&ctx)).starts_with(WORKER_PACK.trim()));
 }
 
 #[test]
@@ -280,6 +326,7 @@ impl Fx {
                 scheduler_enabled: &mut self.scheduler,
                 auto_watch_default: &mut self.auto_watch,
                 theme: &mut self.theme,
+                custom_presets: &[],
                 command_root: &self.root,
             },
             &mut self.guard,
@@ -368,19 +415,71 @@ fn only_the_final_reply_after_the_last_tool_call_is_parsed() {
 }
 
 #[test]
-fn worker_blocks_are_ignored() {
+fn workers_can_only_report_to_their_own_lab_overseer() {
     let mut fx = Fx::new();
     let builder = fx.id("Builder");
+    let backend_lo = fx.lo("Backend");
     let (mut w, g) = fx.world();
     let report = process_reply(
         &mut w,
         g,
         builder,
-        "```agentlab-actions\n{\"action\":\"SetScheduler\",\"enabled\":true}\n```",
+        "```agentlab-actions\n[{\"action\":\"SetScheduler\",\"enabled\":true},\
+         {\"action\":\"ReportToOverseer\",\"summary\":\"Parser fixed\"}]\n```",
         Instant::now(),
     );
-    assert!(report.results.is_empty() && report.effects.is_empty());
+    assert_eq!(report.results.len(), 2);
+    assert!(rejected(&report.results[0].1));
+    assert!(matches!(report.results[1].1, ActionOutcome::Applied(_)));
+    assert!(report.effects.iter().any(|x| matches!(
+        x,
+        Effect::Report { from, to, summary, .. }
+            if *from == builder && *to == backend_lo && summary == "Parser fixed"
+    )));
     assert!(!fx.scheduler);
+
+    for json in [
+        r#"{"action":"SendTask","target":"Designer","prompt":"hi"}"#,
+        r#"{"action":"Remember","note":"x"}"#,
+        r#"{"action":"EditAgent","agent":"Builder","name":"Y"}"#,
+    ] {
+        let (o, e) = fx.run(builder, json);
+        assert!(rejected(&o), "{json} -> {o:?}");
+        assert!(e.is_empty());
+    }
+}
+
+#[test]
+fn worker_report_carries_turn_depth_and_needs_a_lab_overseer() {
+    let mut fx = Fx::new();
+    let builder = fx.id("Builder");
+    fx.guard.set_origin(
+        builder,
+        TaskOrigin {
+            sender: Some(fx.lo("Backend")),
+            depth: 2,
+        },
+    );
+    let (o, e) = fx.run(builder, r#"{"action":"ReportToOverseer","summary":"done"}"#);
+    assert!(matches!(o, ActionOutcome::Applied(_)), "{o:?}");
+    assert!(e
+        .iter()
+        .any(|x| matches!(x, Effect::Report { depth: 2, .. })));
+    let backend = fx.lab("Backend");
+    assert!(e.iter().any(
+        |x| matches!(x, Effect::Packet { from_lab, to_lab, .. } if *from_lab == backend && *to_lab == backend)
+    ));
+
+    // Without a Lab Overseer the report is rejected with a clear reason.
+    let lo = fx.lo("Backend");
+    fx.agents.retain(|a| a.id != lo);
+    let (o, e) = fx.run(builder, r#"{"action":"ReportToOverseer","summary":"done"}"#);
+    match o {
+        ActionOutcome::Rejected(m) => assert!(m.contains("no Lab Overseer"), "{m}"),
+        other => panic!("expected rejection, got {other:?}"),
+    }
+    assert!(e.is_empty());
+    let _ = std::fs::remove_dir_all(fx.root.parent().unwrap());
 }
 
 #[test]
@@ -769,6 +868,20 @@ mod auto_watch {
         for needle in ["boom", "Bash rm", "all green"] {
             assert!(prompt.contains(needle), "{prompt}");
         }
+        let report_batch = {
+            let mut w2 = AutoWatch::default();
+            w2.record(
+                lab,
+                ev(a, WatchKind::WorkerReport("parser done".into()), 0),
+                t0,
+            );
+            w2.take_due(t0 + AUTO_WATCH_DEBOUNCE, |_| Readiness::Ready)
+        };
+        let report_prompt = compose_watch_prompt(&report_batch[0]);
+        assert!(
+            report_prompt.contains("reports: parser done"),
+            "{report_prompt}"
+        );
         // The other Lab's window is still open.
         assert!(!w.is_empty());
         let later = w.take_due(t0 + Duration::from_secs(35), |_| Readiness::Ready);
@@ -845,4 +958,47 @@ mod auto_watch {
             Some(WatchKind::Failed("claude exited with code 1".into()))
         );
     }
+}
+
+#[test]
+fn overseer_actions_and_snapshots_support_role_and_personality_presets() {
+    let mut env = Fx::new();
+    let eo = env.eo();
+    let (o1, _) = env.run(
+        eo,
+        r#"{"action": "CreateAgent", "lab": "Backend", "name": "Scout", "role": "Researcher", "personality": "Skeptical", "provider": "claude"}"#,
+    );
+    assert!(matches!(o1, ActionOutcome::Applied(_)), "{o1:?}");
+    let (o2, _) = env.run(
+        eo,
+        r#"{"action": "EditAgent", "agent": "Scout", "personality": "Strict"}"#,
+    );
+    assert!(matches!(o2, ActionOutcome::Applied(_)), "{o2:?}");
+    let (o3, _) = env.run(
+        eo,
+        r#"{"action": "EditAgent", "agent": "Scout", "personality": "DoesNotExist"}"#,
+    );
+    assert!(rejected(&o3), "{o3:?}");
+
+    let scout = env.agents.iter().find(|a| a.name == "Scout").unwrap();
+    assert_eq!(scout.role_id.as_deref(), Some("role:researcher"));
+    assert_eq!(scout.role, "Researcher");
+    assert_eq!(scout.personality_id.as_deref(), Some("personality:strict"));
+
+    // Snapshot includes personality="Strict"
+    let snap = build_env_snapshot(&SnapshotInput {
+        labs: &env.labs,
+        agents: &env.agents,
+        statuses: &env.statuses,
+        links: &env.links,
+        workflows: &env.workflows,
+        messages: &HashMap::new(),
+        scheduler_enabled: false,
+        theme_name: "Observatory Void",
+        auto_watch_default: true,
+        custom_presets: &[],
+        memory: "",
+    });
+    assert!(snap.contains("role=\"Researcher\""), "{snap}");
+    assert!(snap.contains("personality=\"Strict\""), "{snap}");
 }

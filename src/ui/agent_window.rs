@@ -4,13 +4,13 @@ use std::path::PathBuf;
 use uuid::Uuid;
 
 use crate::model::{
-    ActivityEntry, AgentConfig, AgentKind, AgentStatus, AgentUsageStats, AgyQuotaSnapshot, AvatarShape,
-    ChatMessage, ClaudeUsageSnapshot, EffortLevel, Lab, MessageRole, ModelOption, PermissionMode,
-    Provider, ToolCallStatus,
+    find_preset_by_id, ActivityEntry, AgentConfig, AgentKind, AgentStatus, AgentUsageStats,
+    AgyQuotaSnapshot, AvatarShape, BehaviorPreset, ChatMessage, ClaudeUsageSnapshot, EffortLevel,
+    Lab, MessageRole, ModelOption, PermissionMode, PresetKind, Provider, ToolCallStatus,
 };
 use crate::overseer::log::{pending_count, ActionLogEntry, ActionStatus, LogTarget};
 use crate::runtime::terminal::TerminalSession;
-use crate::ui::{terminal_view, theme};
+use crate::ui::{persona_dialog, terminal_view, theme};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AgentTab {
@@ -58,7 +58,7 @@ pub enum AgentWindowAction {
     },
     CancelTurn(Uuid),
     ResetSession(Uuid),
-    SaveConfig(AgentConfig),
+    SaveConfig(Box<AgentConfig>),
     SwitchPermissionMode {
         agent_id: Uuid,
         mode: PermissionMode,
@@ -78,6 +78,8 @@ pub enum AgentWindowAction {
     RejectAction(Uuid),
     /// Focus what an applied overseer action changed.
     JumpToTarget(LogTarget),
+    /// Open the Roles & Personalities manager on the requested tab.
+    OpenPersonaManager(PresetKind),
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -95,6 +97,7 @@ pub fn show_agent_window(
     win_state: &mut AgentWindowState,
     terminal: Option<&mut TerminalSession>,
     action_log: &[ActionLogEntry],
+    custom_presets: &[BehaviorPreset],
 ) -> Vec<AgentWindowAction> {
     let mut actions = Vec::new();
     let mut is_open = true;
@@ -205,13 +208,21 @@ pub fn show_agent_window(
                     show_terminal_tab(ui, agent, labs, status, terminal, &mut actions);
                 }
                 AgentTab::Status => {
-                    show_status_tab(ui, agent, status, activities, &mut actions);
+                    show_status_tab(ui, agent, status, activities, custom_presets, &mut actions);
                 }
                 AgentTab::Usage => {
                     show_usage_tab(ui, agent, stats, agy_quota, claude_stats);
                 }
                 AgentTab::Config => {
-                    show_config_tab(ui, agent, labs, agy_models, win_state, &mut actions);
+                    show_config_tab(
+                        ui,
+                        agent,
+                        labs,
+                        agy_models,
+                        custom_presets,
+                        win_state,
+                        &mut actions,
+                    );
                 }
                 AgentTab::Actions => {
                     if agent.is_overseer() {
@@ -659,6 +670,7 @@ fn show_status_tab(
     agent: &AgentConfig,
     status: &AgentStatus,
     activities: &[ActivityEntry],
+    custom_presets: &[BehaviorPreset],
     actions: &mut Vec<AgentWindowAction>,
 ) {
     let pal = theme::palette();
@@ -686,7 +698,28 @@ fn show_status_tab(
                 );
             });
             ui.add_space(4.0);
-            ui.label(RichText::new(format!("Role: {}", agent.role)).color(pal.text_muted));
+            let role_txt = agent
+                .role_id
+                .as_deref()
+                .and_then(|id| find_preset_by_id(id, custom_presets))
+                .map(|p| p.name)
+                .unwrap_or_else(|| {
+                    if agent.role.trim().is_empty() {
+                        "None".to_string()
+                    } else {
+                        agent.role.clone()
+                    }
+                });
+            let personality_txt = agent
+                .personality_id
+                .as_deref()
+                .and_then(|id| find_preset_by_id(id, custom_presets))
+                .map(|p| p.name)
+                .unwrap_or_else(|| "None".to_string());
+            ui.label(
+                RichText::new(format!("Role: {role_txt}  ·  Personality: {personality_txt}"))
+                    .color(pal.text_muted),
+            );
             if let AgentStatus::Error(ref err) = status {
                 ui.add_space(4.0);
                 ui.label(RichText::new(err).color(pal.color_error));
@@ -977,6 +1010,7 @@ fn show_config_tab(
     agent: &AgentConfig,
     labs: &[Lab],
     agy_models: &[ModelOption],
+    custom_presets: &[BehaviorPreset],
     win_state: &mut AgentWindowState,
     actions: &mut Vec<AgentWindowAction>,
 ) {
@@ -998,7 +1032,28 @@ fn show_config_tab(
                     ui.end_row();
 
                     ui.label("Role:");
-                    ui.text_edit_singleline(&mut draft.role);
+                    if persona_dialog::show_role_picker(
+                        ui,
+                        ("cfg_role", agent.id),
+                        &mut draft.role_id,
+                        &mut draft.role,
+                        custom_presets,
+                    ) {
+                        actions.push(AgentWindowAction::OpenPersonaManager(PresetKind::Role));
+                    }
+                    ui.end_row();
+
+                    ui.label("Personality:");
+                    if persona_dialog::show_personality_picker(
+                        ui,
+                        ("cfg_personality", agent.id),
+                        &mut draft.personality_id,
+                        custom_presets,
+                    ) {
+                        actions.push(AgentWindowAction::OpenPersonaManager(
+                            PresetKind::Personality,
+                        ));
+                    }
                     ui.end_row();
 
                     ui.label("Assigned Lab:");
@@ -1199,7 +1254,7 @@ fn show_config_tab(
             ui.add_space(12.0);
             ui.horizontal(|ui| {
                 if ui.button(RichText::new("Save Changes").strong()).clicked() {
-                    actions.push(AgentWindowAction::SaveConfig(draft.clone()));
+                    actions.push(AgentWindowAction::SaveConfig(Box::new(draft.clone())));
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     match agent.kind {

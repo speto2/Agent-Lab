@@ -249,6 +249,7 @@ pub async fn execute_workflow<E: StepExecutor>(
         .map(|a| (a.id, a))
         .collect();
     let links = store.load_all_links().unwrap_or_default();
+    let custom_presets = store.load_custom_presets().unwrap_or_default();
 
     let mut step_outputs: Vec<String> = Vec::new();
     let mut prev_agent_lab: Option<(Uuid, Uuid)> = None;
@@ -308,14 +309,20 @@ pub async fn execute_workflow<E: StepExecutor>(
         });
 
         let linked_dirs = resolve_linked_dirs(lab.id, &labs_map, &links);
+        let mut turn_agent = agent.clone();
+        turn_agent.system_prompt =
+            crate::overseer::knowledge::effective_system_prompt(&agent, &custom_presets, None);
+        let behavior_reminder =
+            crate::overseer::knowledge::active_behavior_reminder(&agent, &custom_presets);
         let req = TurnRequest {
-            agent: agent.clone(),
+            agent: turn_agent,
             lab: lab.clone(),
             linked_dirs,
             prompt: rendered_prompt,
             permission_override: step.permission_override,
             timeout_secs: Some(step.timeout_secs.max(15)),
             is_workflow: true,
+            behavior_reminder,
         };
 
         let result = executor.execute_step(req).await;
