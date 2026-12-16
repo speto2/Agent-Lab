@@ -9,9 +9,11 @@ use agent_lab::ui::canvas::{
     hit_test_resize_edge, show_world_canvas, CanvasCamera, CanvasInteraction, CanvasTelemetry,
     ResizeEdge,
 };
+use agent_lab::ui::settings_panel::{show_settings_panel, SettingsPanelState, SettingsTab};
 use agent_lab::ui::sidebar::show_sidebar;
-use agent_lab::ui::theme::{self, ThemeConfig, THEME_SETTINGS_KEY};
-use agent_lab::ui::theme_dialog::show_theme_dialog;
+use agent_lab::ui::theme::{
+    self, AppSettings, ThemeConfig, UiDensity, APP_SETTINGS_KEY, THEME_SETTINGS_KEY,
+};
 use agent_lab::ui::top_bar::show_top_bar;
 use chrono::{Duration, Utc};
 use eframe::egui;
@@ -124,6 +126,7 @@ fn agent_usage_tab_and_top_bar_render_finite_geometry_without_panicking() {
                     let _ = show_top_bar(
                         ctx,
                         true,
+                        false,
                         false,
                         false,
                         true,
@@ -242,7 +245,9 @@ fn theme_config_persists_in_sqlite_and_renders_canvas_sidebar_and_dialog() {
 
     let ctx = egui::Context::default();
     let mut theme_cfg = ThemeConfig::default();
-    theme::apply_theme(&ctx, &theme_cfg);
+    let mut app_cfg = AppSettings::default();
+    let mut panel_state = SettingsPanelState::default();
+    theme::apply_all(&ctx, &theme_cfg, &app_cfg);
 
     let mut labs = vec![Lab::new(
         "Observatory Lab",
@@ -257,50 +262,120 @@ fn theme_config_persists_in_sqlite_and_renders_canvas_sidebar_and_dialog() {
     let mut camera = CanvasCamera::default();
     let mut interaction = CanvasInteraction::default();
 
-    let raw_input = egui::RawInput {
-        screen_rect: Some(egui::Rect::from_min_size(
-            egui::Pos2::ZERO,
-            egui::vec2(1400.0, 860.0),
-        )),
-        ..Default::default()
-    };
-    let full_output = ctx.run(raw_input, |ctx| {
-        let _ = show_top_bar(ctx, true, false, false, true, &statuses, None, None, &[], 0);
-        let _ = show_sidebar(ctx, &labs, &agents, &statuses, &[], &[]);
-        egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(theme::palette().bg_canvas))
-            .show(ctx, |ui| {
-                let _ = show_world_canvas(
-                    ui,
-                    &mut camera,
-                    &mut interaction,
-                    &mut labs,
-                    &agents,
-                    &statuses,
-                    &[],
-                    &[],
-                    &[],
-                    &sim,
-                    &[],
-                    CanvasTelemetry::default(),
-                );
-            });
-        let _ = show_theme_dialog(ctx, &mut theme_cfg);
-    });
+    for tab in SettingsTab::all() {
+        panel_state.tab = tab;
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1400.0, 860.0),
+            )),
+            ..Default::default()
+        };
+        let full_output = ctx.run(raw_input, |ctx| {
+            let _ = show_top_bar(
+                ctx, true, false, false, true, true, &statuses, None, None, &[], 0,
+            );
+            let _ = show_sidebar(ctx, &labs, &agents, &statuses, &[], &[]);
+            let _ = show_settings_panel(
+                ctx,
+                &mut panel_state,
+                &mut theme_cfg,
+                &mut app_cfg,
+                true,
+                true,
+            );
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE.fill(theme::palette().bg_canvas))
+                .show(ctx, |ui| {
+                    let _ = show_world_canvas(
+                        ui,
+                        &mut camera,
+                        &mut interaction,
+                        &mut labs,
+                        &agents,
+                        &statuses,
+                        &[],
+                        &[],
+                        &[],
+                        &sim,
+                        &[],
+                        CanvasTelemetry::default(),
+                    );
+                });
+        });
 
-    let clipped = ctx.tessellate(full_output.shapes, full_output.pixels_per_point);
-    assert!(
-        !clipped.is_empty(),
-        "redesigned workspace should emit render primitives"
-    );
-    for prim in clipped {
-        assert!(prim.clip_rect.is_finite());
-        if let egui::epaint::Primitive::Mesh(mesh) = prim.primitive {
-            for v in &mesh.vertices {
-                assert!(v.pos.x.is_finite() && v.pos.y.is_finite());
+        let clipped = ctx.tessellate(full_output.shapes, full_output.pixels_per_point);
+        assert!(
+            !clipped.is_empty(),
+            "redesigned workspace should emit render primitives on tab {tab:?}"
+        );
+        for prim in clipped {
+            assert!(prim.clip_rect.is_finite());
+            if let egui::epaint::Primitive::Mesh(mesh) = prim.primitive {
+                for v in &mesh.vertices {
+                    assert!(v.pos.x.is_finite() && v.pos.y.is_finite());
+                }
             }
         }
     }
+}
+
+#[test]
+fn settings_panel_replaces_theme_button_and_persists_typography_and_colors() {
+    // 1. Legacy ThemeConfig JSON without new semantic color fields deserializes cleanly.
+    let legacy_json = r#"{
+        "preset_name": "Observatory Void",
+        "canvas_bg": [0, 0, 0],
+        "pane_bg": [0, 0, 0],
+        "grid_color": [28, 178, 86],
+        "grid_intensity": 0.36,
+        "text_brightness": 0.74,
+        "show_grid_reticles": true
+    }"#;
+    let parsed: ThemeConfig = serde_json::from_str(legacy_json).expect("legacy theme json");
+    assert_eq!(parsed, ThemeConfig::observatory_void());
+
+    // 2. AppSettings round-trips through SQLite and applies font sizes & density to egui::Context.
+    let store = Store::open_in_memory().expect("in-memory sqlite store");
+    let mut custom_settings = AppSettings::default();
+    custom_settings.typography.ui_font_size = 16.0;
+    custom_settings.typography.chat_font_size = 15.5;
+    custom_settings.typography.terminal_font_size = 15.0;
+    custom_settings.typography.mono_font_size = 13.0;
+    custom_settings.typography.canvas_font_scale = 1.25;
+    custom_settings.density = UiDensity::Comfortable;
+    custom_settings.show_minimap = false;
+    custom_settings.low_power_idle = true;
+
+    let raw = serde_json::to_string(&custom_settings).unwrap();
+    store.set_setting(APP_SETTINGS_KEY, &raw).unwrap();
+    let loaded: AppSettings =
+        serde_json::from_str(&store.get_setting(APP_SETTINGS_KEY).unwrap().unwrap()).unwrap();
+    assert_eq!(loaded, custom_settings);
+
+    let ctx = egui::Context::default();
+    let mut custom_theme = ThemeConfig::default();
+    custom_theme.accent_color = Some([80, 210, 140]);
+    theme::apply_all(&ctx, &custom_theme, &custom_settings);
+
+    let body_size = ctx.style().text_styles[&egui::TextStyle::Body].size;
+    let mono_size = ctx.style().text_styles[&egui::TextStyle::Monospace].size;
+    assert_eq!(body_size, 16.0);
+    assert_eq!(mono_size, 13.0);
+    assert_eq!(theme::palette().accent_brand, egui::Color32::from_rgb(80, 210, 140));
+
+    // 3. Top bar has "Settings" button and no standalone "Theme" button.
+    let statuses = HashMap::new();
+    let top_texts = frame_texts(&ctx, |ctx| {
+        let _ = show_top_bar(
+            ctx, true, false, false, false, false, &statuses, None, None, &[], 0,
+        );
+    });
+    assert!(top_texts.iter().any(|t| t == "Settings"), "{top_texts:?}");
+    assert!(!top_texts.iter().any(|t| t == "Theme"), "{top_texts:?}");
+
+    // Reset global theme/settings lock back to defaults so other tests are unaffected.
+    theme::apply_all(&ctx, &ThemeConfig::default(), &AppSettings::default());
 }
 
 /// Runs the canvas for four frames (draw, hover, press, drag) with the pointer
@@ -1007,12 +1082,16 @@ fn top_bar_shows_the_pending_approval_count() {
     let ctx = egui::Context::default();
     let statuses = HashMap::new();
     let texts = frame_texts(&ctx, |ctx| {
-        let _ = show_top_bar(ctx, true, false, false, false, &statuses, None, None, &[], 2);
+        let _ = show_top_bar(
+            ctx, true, false, false, false, false, &statuses, None, None, &[], 2,
+        );
     })
     .join("\n");
     assert!(texts.contains("2 to approve"), "{texts}");
     let texts = frame_texts(&ctx, |ctx| {
-        let _ = show_top_bar(ctx, true, false, false, false, &statuses, None, None, &[], 0);
+        let _ = show_top_bar(
+            ctx, true, false, false, false, false, &statuses, None, None, &[], 0,
+        );
     })
     .join("\n");
     assert!(!texts.contains("to approve"));

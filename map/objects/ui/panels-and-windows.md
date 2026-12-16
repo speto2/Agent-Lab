@@ -11,7 +11,7 @@ entity: src/ui/agent_window.rs
 
 # Panels and Windows
 
-The `egui` chrome surrounding the 2D canvas: dynamic Observatory Star-Chart theme system (`theme.rs`), Theme & Surface Settings modal (`theme_dialog.rs`), top HUD bar (`top_bar.rs`), collapsible navigator (`sidebar.rs`), floating per-agent inspector/chat windows (`agent_window.rs`), modal dialogs (`lab_dialog.rs`), and workflow builder/history window (`workflow_panel.rs`).
+The `egui` chrome surrounding the 2D canvas: dynamic Observatory Star-Chart theme & typography system (`theme.rs`), collapsible right-side Settings panel (`settings_panel.rs`), top HUD bar (`top_bar.rs`), collapsible navigator (`sidebar.rs`), floating per-agent inspector/chat windows (`agent_window.rs`), modal dialogs (`lab_dialog.rs`), and workflow builder/history window (`workflow_panel.rs`).
 
 ## Why this shape
 
@@ -19,10 +19,10 @@ Every UI module stays stateless with respect to persistence and async I/O: widge
 
 ## Shape
 
-- `src/ui/theme.rs`: `ThemeConfig` (presets: `Observatory Void` default, `Phosphor CRT`, `Classic Blueprint`; persisted via `app_settings` key `theme_config_json`), `ThemePalette` (`theme::palette()`), `apply_theme(ctx, &config)`, calibrated `LAB_ACCENT_PALETTE` (6), `AVATAR_COLOR_PALETTE` (8), semantic color mappers, and `pill()` badge helper.
-- `src/ui/theme_dialog.rs`: `show_theme_dialog` modal (`ThemeDialogAction::Update` / `Close`) with presets, sRGB pickers for canvas/pane/grid, Grid Intensity & Text Brightness sliders, Grid Reticles toggle, and Reset to Default.
+- `src/ui/theme.rs`: `ThemeConfig` (presets: `Observatory Void` default, `Phosphor CRT`, `Classic Blueprint`, plus customizable brand accent & semantic colors; persisted via `app_settings` key `theme_config_json`), `AppSettings` (`TypographyConfig`, `UiDensity`, canvas/workspace toggles; persisted via `app_settings_json`), `ThemePalette` (`theme::palette()`), `apply_all(ctx, &theme, &settings)`, calibrated `LAB_ACCENT_PALETTE` (6), `AVATAR_COLOR_PALETTE` (8), semantic color mappers, and `pill()` badge helper.
+- `src/ui/settings_panel.rs`: `show_settings_panel` collapsible right `SidePanel` (`SettingsPanelAction::UpdateTheme` / `UpdateAppSettings` / `SetSchedulerEnabled` / `SetGlobalAutoWatch` / `Close`) with three tabs: `Theme & Colors`, `Typography`, and `Workspace`.
 - `src/ui/persona_dialog.rs`: `show_persona_dialog` modal (`Roles & Personalities`) for browsing built-in Roles/Personalities, duplicating them, and creating/editing/deleting custom ones; also exports reusable `show_role_picker` and `show_personality_picker` used by `lab_dialog.rs` (Add Agent & New Lab Overseer) and `agent_window.rs` (Config tab).
-- `src/ui/top_bar.rs`: `TopBarAction` (`NewLab`, `ConnectLabs`, `ToggleWorkflows`, `TogglePersonaManager`, `FitView`, `RefreshDiscovery`, `ToggleSidebar`, `ToggleThemeSettings`, `SetSchedulerEnabled`), Night Shift toggle, active/attention pills, Claude usage/rate-limit pill, and `format_agy_quota_pill()` (orders `5h` before `weekly`).
+- `src/ui/top_bar.rs`: `TopBarAction` (`NewLab`, `ConnectLabs`, `ToggleWorkflows`, `TogglePersonaManager`, `FitView`, `RefreshDiscovery`, `ToggleSidebar`, `ToggleSettings`, `SetSchedulerEnabled`), Night Shift toggle, active/attention pills, Claude usage/rate-limit pill, and `format_agy_quota_pill()` (orders `5h` before `weekly`).
   - Overseer: `show_top_bar` takes `pending_approvals`; when > 0 a `"N to approve"` button emits `TopBarAction::OpenApprovals`, which opens the first pending overseer's Actions tab.
 - `src/ui/sidebar.rs:9-272`: `SidebarAction` (`FocusLab`, `OpenAgent`, `OpenAddAgent`, `RunWorkflow`, `EditWorkflow`, `OpenWorkflowPanel`); lists Labs with their agents and attached workflows (`Workflow.lab_id`), then unassigned workflows, and 5 most recent runs. `workflow_row()` renders Run + clickable name (opens editor).
 - `src/ui/agent_window.rs:15-1101`: floating `egui::Window` per open agent (`520x560`, min `400x380`) with 5 tabs: `Chat` (streaming transcript + tool chips + approval bar + prompt box; Send disabled while a terminal is live), `Terminal` (`show_terminal_tab`, `src/ui/agent_window.rs:442`: start/stop/restart the interactive CLI, drawn by `src/ui/terminal_view.rs`; see [interactive-terminal.md](../runtime/interactive-terminal.md)), `Status & Activity` (live `ActivityEntry` feed), `Usage & Stats` (per-agent tokens + `agy` quota bars + Claude stats/rate limits), and `Config` (edits `AgentConfig` draft, provider, model, permission, effort, extra dirs, reset/delete). The draft is taken with a `config_baseline`; on save `merge_saved_agent` (`src/app.rs:101`) keeps the live `session_id` (dropped only on provider change or a Claude agent moving to a lab with a different folder) and keeps the live `permission_mode` unless the user changed it versus the baseline.
@@ -52,5 +52,5 @@ Every UI module stays stateless with respect to persistence and async I/O: widge
 
 ## See
 
-- Source: [src/ui/agent_window.rs](../../../src/ui/agent_window.rs), [src/ui/terminal_view.rs](../../../src/ui/terminal_view.rs), [src/ui/top_bar.rs](../../../src/ui/top_bar.rs), [src/ui/sidebar.rs](../../../src/ui/sidebar.rs), [src/ui/lab_dialog.rs](../../../src/ui/lab_dialog.rs), [src/ui/workflow_panel.rs](../../../src/ui/workflow_panel.rs), [src/ui/theme.rs](../../../src/ui/theme.rs), [src/ui/theme_dialog.rs](../../../src/ui/theme_dialog.rs)
+- Source: [src/ui/agent_window.rs](../../../src/ui/agent_window.rs), [src/ui/terminal_view.rs](../../../src/ui/terminal_view.rs), [src/ui/top_bar.rs](../../../src/ui/top_bar.rs), [src/ui/sidebar.rs](../../../src/ui/sidebar.rs), [src/ui/lab_dialog.rs](../../../src/ui/lab_dialog.rs), [src/ui/workflow_panel.rs](../../../src/ui/workflow_panel.rs), [src/ui/theme.rs](../../../src/ui/theme.rs), [src/ui/settings_panel.rs](../../../src/ui/settings_panel.rs)
 - Tests: [tests/ui_rendering.rs](../../../tests/ui_rendering.rs)

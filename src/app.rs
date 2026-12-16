@@ -30,9 +30,11 @@ use crate::ui::lab_dialog::{
 use crate::ui::persona_dialog::{
     show_persona_dialog, PersonaDialogAction, PersonaDialogState,
 };
+use crate::ui::settings_panel::{
+    show_settings_panel, SettingsPanelAction, SettingsPanelState,
+};
 use crate::ui::sidebar::{show_sidebar, SidebarAction};
-use crate::ui::theme::{self, ThemeConfig};
-use crate::ui::theme_dialog::{show_theme_dialog, ThemeDialogAction};
+use crate::ui::theme::{self, AppSettings, ThemeConfig};
 use crate::ui::top_bar::{show_top_bar, TopBarAction};
 use crate::ui::workflow_panel::{
     show_workflow_panel, WorkflowPanelAction, WorkflowPanelState, WorkflowPanelTab,
@@ -195,11 +197,15 @@ pub struct AgentLabApp {
     // UI chrome state
     sidebar_open: bool,
     workflows_open: bool,
-    theme_settings_open: bool,
+    settings_open: bool,
+    settings_panel_state: SettingsPanelState,
     theme_config: ThemeConfig,
+    app_settings: AppSettings,
     /// Theme edited since it was last written to SQLite. Saved once the pointer
-    /// is released (not on every slider tick) or when the dialog closes.
+    /// is released (not on every slider tick) or when the panel closes.
     theme_dirty: bool,
+    /// App settings edited since last written to SQLite.
+    settings_dirty: bool,
     scheduler_enabled: bool,
     open_agent_windows: Vec<Uuid>,
     agent_window_states: HashMap<Uuid, AgentWindowState>,
@@ -281,6 +287,14 @@ impl AgentLabApp {
             .and_then(|raw| serde_json::from_str::<ThemeConfig>(&raw).ok())
             .unwrap_or_default();
 
+        let app_settings: AppSettings = store
+            .get_setting(theme::APP_SETTINGS_KEY)
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str::<AppSettings>(&raw).ok())
+            .unwrap_or_default();
+        let sidebar_open = app_settings.sidebar_open_on_startup;
+
         Self {
             store,
             runtime,
@@ -305,11 +319,14 @@ impl AgentLabApp {
             canvas_interaction: CanvasInteraction::default(),
             last_frame: Instant::now(),
             initial_fit_done: false,
-            sidebar_open: true,
+            sidebar_open,
             workflows_open: false,
-            theme_settings_open: false,
+            settings_open: false,
+            settings_panel_state: SettingsPanelState::default(),
             theme_config,
+            app_settings,
             theme_dirty: false,
+            settings_dirty: false,
             scheduler_enabled,
             open_agent_windows: Vec::new(),
             agent_window_states: HashMap::new(),
@@ -1298,6 +1315,20 @@ impl AgentLabApp {
         }
     }
 
+    fn persist_app_settings_if_dirty(&mut self) {
+        if !self.settings_dirty {
+            return;
+        }
+        self.settings_dirty = false;
+        match serde_json::to_string(&self.app_settings) {
+            Ok(raw) => log_db(
+                "save app settings",
+                self.store.set_setting(theme::APP_SETTINGS_KEY, &raw),
+            ),
+            Err(e) => tracing::error!("Failed to serialize app settings: {e}"),
+        }
+    }
+
     /// Drops a deleted Lab from memory: its agents, links, git status, and
     /// references held by workflows and open dialogs. The caller deletes the row.
     fn forget_lab(&mut self, lab_id: Uuid) {
@@ -1394,7 +1425,7 @@ impl AgentLabApp {
 impl eframe::App for AgentLabApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if !self.repaint_registered {
-            theme::apply_theme(ctx, &self.theme_config);
+            theme::apply_all(ctx, &self.theme_config, &self.app_settings);
             self.runtime.set_repaint_ctx(ctx.clone());
             self.repaint_registered = true;
         }
@@ -1405,7 +1436,7 @@ impl eframe::App for AgentLabApp {
         if self.theme_reapply {
             // Set by an overseer SetTheme action (no egui context in the drain).
             self.theme_reapply = false;
-            theme::apply_theme(ctx, &self.theme_config);
+            theme::apply_all(ctx, &self.theme_config, &self.app_settings);
         }
         self.poll_auto_watch(Instant::now());
 
@@ -1422,11 +1453,13 @@ impl eframe::App for AgentLabApp {
             &self.links,
         );
 
-        // Request smooth animation repaints (60fps when active/animating, ~30fps calm idle breathing)
+        // Request smooth animation repaints (60fps when active/animating, calm idle breathing)
         let any_active =
             self.statuses.values().any(|s| s.is_busy()) || !self.sim.packets.is_empty();
         if any_active {
             ctx.request_repaint_after(Duration::from_millis(16));
+        } else if self.app_settings.low_power_idle {
+            ctx.request_repaint_after(Duration::from_millis(100));
         } else {
             ctx.request_repaint_after(Duration::from_millis(40));
         }
@@ -1437,6 +1470,7 @@ impl eframe::App for AgentLabApp {
             self.sidebar_open,
             self.workflows_open,
             self.persona_dialog.is_some(),
+            self.settings_open,
             self.scheduler_enabled,
             &self.statuses,
             self.agy_quota.as_ref(),
@@ -1471,8 +1505,8 @@ impl eframe::App for AgentLabApp {
                 TopBarAction::ToggleSidebar => {
                     self.sidebar_open = !self.sidebar_open;
                 }
-                TopBarAction::ToggleThemeSettings => {
-                    self.theme_settings_open = !self.theme_settings_open;
+                TopBarAction::ToggleSettings => {
+                    self.settings_open = !self.settings_open;
                 }
                 TopBarAction::TogglePersonaManager => {
                     if self.persona_dialog.is_some() {
@@ -1550,6 +1584,53 @@ impl eframe::App for AgentLabApp {
                     }
                     SidebarAction::OpenWorkflowPanel => {
                         self.workflows_open = true;
+                    }
+                }
+            }
+        }
+
+        // 4b. Collapsible Right Settings Panel (must be added before CentralPanel)
+        if self.settings_open {
+            let settings_actions = show_settings_panel(
+                ctx,
+                &mut self.settings_panel_state,
+                &mut self.theme_config,
+                &mut self.app_settings,
+                self.scheduler_enabled,
+                self.auto_watch_default,
+            );
+            for act in settings_actions {
+                match act {
+                    SettingsPanelAction::UpdateTheme(cfg) => {
+                        self.theme_config = cfg;
+                        theme::apply_all(ctx, &self.theme_config, &self.app_settings);
+                        self.theme_dirty = true;
+                    }
+                    SettingsPanelAction::UpdateAppSettings(cfg) => {
+                        self.app_settings = cfg;
+                        theme::apply_all(ctx, &self.theme_config, &self.app_settings);
+                        self.settings_dirty = true;
+                    }
+                    SettingsPanelAction::SetSchedulerEnabled(val) => {
+                        self.scheduler_enabled = val;
+                        log_db(
+                            "save scheduler setting",
+                            self.store
+                                .set_setting("scheduler_enabled", if val { "true" } else { "false" }),
+                        );
+                        self.runtime.send(RuntimeCommand::SetSchedulerEnabled(val));
+                    }
+                    SettingsPanelAction::SetGlobalAutoWatch(on) => {
+                        self.auto_watch_default = on;
+                        log_db(
+                            "save auto-watch default",
+                            self.store.set_auto_watch_default(on),
+                        );
+                    }
+                    SettingsPanelAction::Close => {
+                        self.settings_open = false;
+                        self.persist_theme_if_dirty();
+                        self.persist_app_settings_if_dirty();
                     }
                 }
             }
@@ -1981,24 +2062,14 @@ impl eframe::App for AgentLabApp {
             }
         }
 
-        // 11. Theme & Surface Settings Window
-        if self.theme_settings_open {
-            if let Some(act) = show_theme_dialog(ctx, &mut self.theme_config) {
-                match act {
-                    ThemeDialogAction::Update(cfg) => {
-                        theme::apply_theme(ctx, &cfg);
-                        self.theme_dirty = true;
-                    }
-                    ThemeDialogAction::Close => {
-                        self.theme_settings_open = false;
-                        self.persist_theme_if_dirty();
-                    }
-                }
+        // 11. Flush slider-edited theme & app settings once pointer is released
+        if !ctx.input(|i| i.pointer.any_down()) {
+            if self.theme_dirty {
+                self.persist_theme_if_dirty();
             }
-        }
-        // Slider drags emit an update every frame; write once the pointer is up.
-        if self.theme_dirty && !ctx.input(|i| i.pointer.any_down()) {
-            self.persist_theme_if_dirty();
+            if self.settings_dirty {
+                self.persist_app_settings_if_dirty();
+            }
         }
 
         // 12. Roles & Personalities Manager Window

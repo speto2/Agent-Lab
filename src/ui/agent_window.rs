@@ -415,12 +415,13 @@ fn show_chat_tab(
                         }
 
                         if !msg.content.is_empty() {
+                            let chat_size = theme::typography().chat_font_size.clamp(10.0, 22.0);
                             ui.add_space(4.0);
                             ui.add(
                                 egui::Label::new(
                                     RichText::new(&msg.content)
                                         .color(pal.text_primary)
-                                        .size(12.5),
+                                        .size(chat_size),
                                 )
                                 .wrap()
                                 .selectable(true),

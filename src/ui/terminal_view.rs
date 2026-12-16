@@ -10,8 +10,6 @@ use eframe::egui::{self, Color32, FontId, Pos2, Rect, Sense, Stroke, Vec2};
 use crate::runtime::terminal::{GridSize, TerminalSession};
 use crate::ui::theme;
 
-const FONT_SIZE: f32 = 13.0;
-
 /// Draws the terminal into all remaining space of `ui` and handles its input.
 pub fn show_terminal(
     ui: &mut egui::Ui,
@@ -19,7 +17,8 @@ pub fn show_terminal(
     id_salt: impl std::hash::Hash,
 ) {
     let pal = theme::palette();
-    let font = FontId::monospace(FONT_SIZE);
+    let font_size = theme::typography().terminal_font_size.clamp(9.0, 22.0);
+    let font = FontId::monospace(font_size);
     let cell_w = ui.fonts(|f| f.glyph_width(&font, 'M')).max(1.0);
     let cell_h = ui.fonts(|f| f.row_height(&font)).max(1.0);
 
