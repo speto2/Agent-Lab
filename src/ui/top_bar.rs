@@ -178,12 +178,12 @@ pub fn show_top_bar(
                                     format!(
                                         "{}:{:.0}%",
                                         rl.short_window_label(),
-                                        rl.remaining_percent()
+                                        rl.used_percent()
                                     )
                                 })
                                 .collect();
                             parts.sort();
-                            format!("CLAUDE left: {}", parts.join(" "))
+                            format!("CLAUDE used: {}", parts.join(" "))
                         } else {
                             format!(
                                 "CLAUDE {} today · {}/7d",
@@ -201,7 +201,7 @@ pub fn show_top_bar(
                             if !active_rls.is_empty() {
                                 ui.add_space(4.0);
                                 ui.label(
-                                    RichText::new("Live Rate-Limit Windows (Remaining)")
+                                    RichText::new("Live Rate-Limit Windows (Used)")
                                         .strong()
                                         .size(11.0),
                                 );
@@ -217,13 +217,13 @@ pub fn show_top_bar(
                                     };
                                     ui.horizontal(|ui| {
                                         ui.label(
-                                            RichText::new(format!("{:.0}% left", rem))
+                                            RichText::new(format!("{:.0}% used", used))
                                                 .color(col)
                                                 .strong(),
                                         );
                                         ui.label(format!(
-                                            "({:.0}% used) — {}",
-                                            used, rl.window
+                                            "({:.0}% left) — {}",
+                                            rem, rl.window
                                         ));
                                     });
                                 }
@@ -278,27 +278,27 @@ pub fn show_top_bar(
                                 .strong(),
                         );
                         resp.on_hover_ui(|ui| {
-                            ui.strong("Antigravity Subscription Quota (Remaining)");
+                            ui.strong("Antigravity Subscription Quota (Used)");
                             for g in &q.groups {
                                 ui.add_space(4.0);
                                 ui.label(RichText::new(&g.name).strong().color(pal.text_primary));
                                 for b in &g.buckets {
-                                    let pct = b.remaining_percent();
+                                    let rem = b.remaining_percent();
                                     let used = b.used_percent();
-                                    let col = if pct > 35.0 {
+                                    let col = if rem > 35.0 {
                                         pal.color_running
-                                    } else if pct > 15.0 {
+                                    } else if rem > 15.0 {
                                         pal.color_warn
                                     } else {
                                         pal.color_error
                                     };
                                     ui.horizontal(|ui| {
                                         ui.label(
-                                            RichText::new(format!("{:.0}% left", pct))
+                                            RichText::new(format!("{:.0}% used", used))
                                                 .color(col)
                                                 .strong(),
                                         );
-                                        ui.label(format!("({:.0}% used) — {}", used, b.name));
+                                        ui.label(format!("({:.0}% left) — {}", rem, b.name));
                                     });
                                     if let Some(ref desc) = b.description {
                                         ui.label(
@@ -361,7 +361,7 @@ fn format_agy_quota_pill(q: &AgyQuotaSnapshot) -> String {
                 "weekly" => "Wk",
                 other => other,
             };
-            bparts.push(format!("{}:{:.0}%", tag, b.remaining_percent()));
+            bparts.push(format!("{}:{:.0}%", tag, b.used_percent()));
         }
         if !bparts.is_empty() {
             parts.push(format!("{} {}", short, bparts.join("/")));
@@ -370,6 +370,6 @@ fn format_agy_quota_pill(q: &AgyQuotaSnapshot) -> String {
     if parts.is_empty() {
         "AGY: Ready".to_string()
     } else {
-        format!("AGY left: {}", parts.join(" · "))
+        format!("AGY used: {}", parts.join(" · "))
     }
 }

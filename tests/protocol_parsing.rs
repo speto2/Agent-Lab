@@ -126,6 +126,27 @@ fn parses_claude_rate_limit_stream_event() {
 }
 
 #[test]
+fn parses_claude_unified_windows_rate_limit_event() {
+    // Real payload captured from claude 2.1.348: no top-level utilization.
+    let line = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":1797406200,"rateLimitType":"five_hour","overageStatus":"allowed","overageResetsAt":1798761600,"isUsingOverage":false,"unifiedWindows":{"five_hour":{"utilization":0.3,"resetsAt":1797406200,"status":"allowed"},"seven_day":{"utilization":0.13,"resetsAt":1797915600,"status":"allowed_warning"}},"usageScopes":{"others":{}}}}"#;
+    let items = parse_stream_json_line(line);
+    let windows: Vec<_> = items
+        .iter()
+        .filter_map(|i| match i {
+            ParsedStreamItem::RateLimit(rl) => Some(rl),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(windows.len(), 2);
+    let five = windows.iter().find(|w| w.window == "five_hour").unwrap();
+    assert!((five.remaining_percent() - 70.0).abs() < 0.01);
+    assert!(five.resets_at.is_some());
+    let seven = windows.iter().find(|w| w.window == "seven_day").unwrap();
+    assert!((seven.remaining_percent() - 87.0).abs() < 0.01);
+    assert_eq!(seven.status, "allowed_warning");
+}
+
+#[test]
 fn parses_claude_and_agy_stream_json_events() {
     let init = r#"{"type":"system","subtype":"init","session_id":"sess-123"}"#;
     assert!(matches!(

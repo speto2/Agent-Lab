@@ -852,13 +852,9 @@ fn show_usage_tab(
                     for g in &q.groups {
                         ui.strong(&g.name);
                         for b in &g.buckets {
-                            let frac = if b.remaining_fraction.is_finite() {
-                                b.remaining_fraction.clamp(0.0, 1.0) as f32
-                            } else {
-                                0.0
-                            };
                             let rem_pct = b.remaining_percent();
                             let used_pct = b.used_percent();
+                            let frac = (used_pct / 100.0).clamp(0.0, 1.0);
                             let bar_col = if rem_pct > 35.0 {
                                 pal.color_running
                             } else if rem_pct > 15.0 {
@@ -868,8 +864,8 @@ fn show_usage_tab(
                             };
                             ui.label(
                                 RichText::new(format!(
-                                    "{} — {:.0}% remaining ({:.0}% used)",
-                                    b.name, rem_pct, used_pct
+                                    "{} — {:.0}% used ({:.0}% remaining)",
+                                    b.name, used_pct, rem_pct
                                 ))
                                 .size(11.5),
                             );
@@ -919,7 +915,7 @@ fn show_usage_tab(
                         for rl in &active_rls {
                             let rem = rl.remaining_percent();
                             let used = rl.used_percent();
-                            let frac = (rem / 100.0).clamp(0.0, 1.0);
+                            let frac = (used / 100.0).clamp(0.0, 1.0);
                             let bar_col = if rem > 35.0 {
                                 pal.color_running
                             } else if rem > 15.0 {
@@ -929,8 +925,8 @@ fn show_usage_tab(
                             };
                             ui.label(
                                 RichText::new(format!(
-                                    "{} — {:.0}% remaining ({:.0}% used)",
-                                    rl.window, rem, used
+                                    "{} — {:.0}% used ({:.0}% remaining)",
+                                    rl.window, used, rem
                                 ))
                                 .size(11.5),
                             );
