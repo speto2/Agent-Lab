@@ -22,42 +22,54 @@ use crate::runtime::protocol::{
 pub fn build_agy_args(req: &TurnRequest) -> Vec<OsString> {
     let mut args: Vec<OsString> = vec!["--output-format".into(), "stream-json".into()];
 
-    if let Some(ref sid) = req.agent.session_id {
-        if !sid.is_empty() {
-            args.push("--conversation".into());
-            args.push(sid.into());
-        }
+    let has_session = req
+        .agent
+        .session_id
+        .as_deref()
+        .is_some_and(|s| !s.is_empty());
+
+    if let Some(sid) = req.agent.session_id.as_deref().filter(|s| !s.is_empty()) {
+        args.push("--conversation".into());
+        args.push(sid.into());
     }
 
     args.extend(agy_session_flags(req));
 
     // agy has no system-prompt flag, so the full system prompt (including any
-    // overseer pack) rides on the first prompt of a conversation, while a
-    // compact Role & Personality reminder rides on resumed turns when set.
-    let prompt_text =
-        if req.agent.session_id.is_none() && !req.agent.system_prompt.trim().is_empty() {
-            format!(
-                "[System Persona & Instructions]\n{}\n\n[User Request]\n{}",
-                req.agent.system_prompt.trim(),
-                req.prompt
-            )
-        } else if req.agent.session_id.is_some() {
-            if let Some(reminder) = req
-                .behavior_reminder
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                format!(
-                    "[Active Role & Personality]\n{}\n\n[User Request]\n{}",
-                    reminder, req.prompt
-                )
-            } else {
-                req.prompt.clone()
-            }
-        } else {
+    // overseer or worker pack) rides on the first prompt of a conversation,
+    // while compact reminders ride on resumed turns when set.
+    let prompt_text = if !has_session && !req.agent.system_prompt.trim().is_empty() {
+        format!(
+            "[System Persona & Instructions]\n{}\n\n[User Request]\n{}",
+            req.agent.system_prompt.trim(),
+            req.prompt
+        )
+    } else if has_session {
+        let mut headers = Vec::new();
+        if let Some(reminder) = req
+            .behavior_reminder
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            headers.push(format!("[Active Role & Personality]\n{reminder}"));
+        }
+        if let Some(reminder) = req
+            .worker_reminder
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            headers.push(format!("[Agent Lab]\n{reminder}"));
+        }
+        if headers.is_empty() {
             req.prompt.clone()
-        };
+        } else {
+            format!("{}\n\n[User Request]\n{}", headers.join("\n\n"), req.prompt)
+        }
+    } else {
+        req.prompt.clone()
+    };
     // `-p` / `--print` takes the prompt as its value in `agy`, so place it
     // directly before the prompt instead of before other flags.
     args.push("-p".into());

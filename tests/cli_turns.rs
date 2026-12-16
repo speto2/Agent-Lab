@@ -29,6 +29,7 @@ fn request(provider: Provider, root: PathBuf) -> TurnRequest {
         timeout_secs: None,
         is_workflow: false,
         behavior_reminder: None,
+        worker_reminder: None,
     }
 }
 
@@ -724,4 +725,72 @@ fn role_and_personality_persist_across_resumed_agy_and_claude_turns() {
     assert!(prompt_arg.contains("## Role: Researcher"));
     assert!(prompt_arg.contains("## Personality: Creative"));
     assert!(prompt_arg.ends_with("do the thing"));
+}
+
+#[test]
+fn agy_worker_gets_pack_on_first_turn_and_reminder_on_resumed_turns() {
+    use agent_lab::overseer::knowledge::{
+        active_behavior_reminder, effective_system_prompt, worker_reminder, WorkerContext,
+    };
+
+    let lab = Lab::new("Backend", PathBuf::from("/tmp"), [0.0, 0.0]);
+    let lo = AgentConfig::new_lab_overseer(lab.id, Provider::Agy);
+    let mut worker = AgentConfig::new(lab.id, "Nova", "Researcher", Provider::Agy);
+    worker.role_id = Some("role:researcher".into());
+    worker.personality_id = Some("personality:strict".into());
+    let ctx = WorkerContext::for_agent(&worker, &[lab.clone()], &[worker.clone(), lo.clone()])
+        .expect("worker context");
+
+    let sys = effective_system_prompt(&worker, &[], Some(&ctx));
+    let behavior = active_behavior_reminder(&worker, &[]);
+    let reminder = Some(worker_reminder(&ctx));
+
+    // 1. Fresh agy worker turn: full worker pack rides in [System Persona & Instructions].
+    let mut first = request(Provider::Agy, PathBuf::from("/tmp"));
+    first.agent = worker.clone();
+    first.agent.system_prompt = sys.clone();
+    first.behavior_reminder = behavior.clone();
+    first.worker_reminder = reminder.clone();
+    let args = strings(&build_agy_args(&first));
+    assert!(!args.iter().any(|a| a == "--conversation"));
+    let prompt = args.last().unwrap();
+    assert!(prompt.starts_with("[System Persona & Instructions]\n"));
+    assert!(prompt.contains("```agentlab-actions"));
+    assert!(prompt.contains("ReportToOverseer"));
+    assert!(prompt.contains(&format!("Your Lab Overseer is **{}**", lo.name)));
+    assert!(!prompt.contains("[Agent Lab]\n"));
+    assert!(prompt.ends_with("[User Request]\ndo the thing"));
+
+    // 2. Empty session_id ("") behaves identically to None (no pack+reminder drop).
+    let mut empty_sid = first.clone();
+    empty_sid.agent.session_id = Some(String::new());
+    let empty_args = strings(&build_agy_args(&empty_sid));
+    assert!(!empty_args.iter().any(|a| a == "--conversation"));
+    assert_eq!(empty_args.last(), args.last());
+
+    // 3. Resumed agy worker turn with Role/Personality preset: both reminders are
+    // sibling top-level sections before [User Request], not nested inside it.
+    let mut resumed = first.clone();
+    resumed.agent.session_id = Some("conv-worker-1".into());
+    let r_args = strings(&build_agy_args(&resumed));
+    assert!(has_pair(&r_args, "--conversation", "conv-worker-1"));
+    let r_prompt = r_args.last().unwrap();
+    let role_pos = r_prompt
+        .find("[Active Role & Personality]")
+        .expect("role reminder");
+    let lab_pos = r_prompt.find("[Agent Lab]").expect("worker reminder");
+    let req_pos = r_prompt.find("[User Request]").expect("user request");
+    assert!(role_pos < lab_pos && lab_pos < req_pos, "{r_prompt}");
+    assert!(r_prompt.contains(&lo.name));
+    assert!(r_prompt.contains("ReportToOverseer"));
+    assert!(r_prompt.contains("only channel"));
+    assert!(r_prompt.contains("after your last tool call"));
+    assert!(r_prompt.ends_with("[User Request]\ndo the thing"));
+
+    // 4. Resumed agy worker without a Role/Personality preset still gets [Agent Lab].
+    let mut plain_resumed = resumed;
+    plain_resumed.behavior_reminder = None;
+    let p_prompt = strings(&build_agy_args(&plain_resumed)).pop().unwrap();
+    assert!(p_prompt.starts_with("[Agent Lab]\n"), "{p_prompt}");
+    assert!(p_prompt.ends_with("[User Request]\ndo the thing"));
 }

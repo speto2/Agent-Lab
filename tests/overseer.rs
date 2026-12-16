@@ -1002,3 +1002,51 @@ fn overseer_actions_and_snapshots_support_role_and_personality_presets() {
     assert!(snap.contains("role=\"Researcher\""), "{snap}");
     assert!(snap.contains("personality=\"Strict\""), "{snap}");
 }
+
+#[test]
+fn agy_worker_reports_to_agy_lab_overseer_and_pre_tool_blocks_are_skipped() {
+    let mut fx = Fx::new();
+    let backend = fx.lab("Backend");
+    // Switch Backend's LO to agy and add an agy worker in the same Lab.
+    let lo_id = fx.lo("Backend");
+    fx.agents
+        .iter_mut()
+        .find(|a| a.id == lo_id)
+        .unwrap()
+        .provider = Provider::Agy;
+    let mut agy_worker = AgentConfig::new(backend, "Nova", "Engineer", Provider::Agy);
+    agy_worker.session_id = Some("conv-nova".into());
+    let worker_id = agy_worker.id;
+    fx.agents.push(agy_worker.clone());
+
+    let ctx = WorkerContext::for_agent(&agy_worker, &fx.labs, &fx.agents).unwrap();
+    let rem = worker_reminder(&ctx);
+    assert!(rem.contains("ReportToOverseer"), "{rem}");
+    assert!(rem.contains("only channel"), "{rem}");
+    assert!(rem.contains("after your last tool call"), "{rem}");
+
+    // Simulate a turn where the worker quoted a report block before running a
+    // tool, and then emitted the real report after the last tool call.
+    let pre_tool = "Checking tests first.\n```agentlab-actions\n{\"action\":\"ReportToOverseer\",\"summary\":\"DRAFT - should be ignored\"}\n```\n";
+    let post_tool = "All done.\n```agentlab-actions\n{\"action\":\"ReportToOverseer\",\"summary\":\"Parser fixed by agy worker\"}\n```\n";
+    let full = format!("{pre_tool}{post_tool}");
+    let offset = pre_tool.len();
+
+    let (mut world, guard) = fx.world();
+    let report = process_reply(
+        &mut world,
+        guard,
+        worker_id,
+        final_reply(&full, offset),
+        Instant::now(),
+    );
+    assert!(report.parse_errors.is_empty(), "{:?}", report.parse_errors);
+    assert_eq!(report.results.len(), 1, "only post-tool block should run");
+    assert!(matches!(report.results[0].1, ActionOutcome::Applied(_)));
+    assert!(report.effects.iter().any(|e| matches!(
+        e,
+        Effect::Report { from, to, summary, .. }
+            if *from == worker_id && *to == lo_id && summary == "Parser fixed by agy worker"
+    )));
+    let _ = std::fs::remove_dir_all(fx.root.parent().unwrap());
+}

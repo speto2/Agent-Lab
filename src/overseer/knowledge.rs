@@ -156,13 +156,16 @@ pub fn active_behavior_reminder(
     format_role_and_personality(role.as_ref(), personality.as_ref())
 }
 
-/// One-line reminder of how a worker reports, for resumed `agy` turns (agy
+/// Compact reminder of how a worker reports, for resumed `agy` turns (agy
 /// sees the system prompt only on a conversation's first turn).
 pub fn worker_reminder(ctx: &WorkerContext) -> String {
     match &ctx.lab_overseer {
         Some(lo) => format!(
-            "To report to your Lab Overseer ({lo}), end your final reply with a fenced \
-             `agentlab-actions` block: {{\"action\": \"ReportToOverseer\", \"summary\": \"...\"}}"
+            "To report to your Lab Overseer ({lo}), end your final reply (after your last tool \
+             call) with a fenced `agentlab-actions` block: \
+             {{\"action\": \"ReportToOverseer\", \"summary\": \"...\"}}. \
+             This block is the only channel to your LO; do not use other messaging tools, \
+             terminals, or files to reach it."
         ),
         None => format!(
             "Your Lab ({}) has no Lab Overseer right now; a report would be rejected.",

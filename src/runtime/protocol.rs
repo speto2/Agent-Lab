@@ -23,6 +23,9 @@ pub struct TurnRequest {
     /// Optional compact Role + Personality instructions re-injected on resumed
     /// `agy` turns (since `agy` has no `--append-system-prompt` flag).
     pub behavior_reminder: Option<String>,
+    /// Optional compact worker-reporting reminder re-injected on resumed `agy`
+    /// worker chat turns (where the app parses `ReportToOverseer` blocks).
+    pub worker_reminder: Option<String>,
 }
 
 impl TurnRequest {
