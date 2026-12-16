@@ -40,6 +40,7 @@ pub enum InlineSpan {
     Text(String),
     Strong(String),
     Emphasis(String),
+    StrongEmphasis(String),
     Code(String),
     Link { label: String, url: String },
 }
@@ -60,16 +61,21 @@ pub fn parse_blocks(input: &str) -> Vec<MdBlock> {
             continue;
         }
 
-        // Fenced code block (``` or ~~~)
-        if let Some(fence) = fence_prefix(trimmed) {
-            let lang = trimmed[fence.len()..].trim().to_string();
+        // Fenced code block (3+ backticks or tildes)
+        if let Some((fence_ch, fence_len)) = fence_prefix(trimmed) {
+            let lang = trimmed[fence_len..].trim().to_string();
             i += 1;
             let mut code_lines = Vec::new();
             while i < lines.len() {
                 let l_trim = lines[i].trim();
-                if l_trim.starts_with(fence) && l_trim[fence.len()..].trim().is_empty() {
-                    i += 1;
-                    break;
+                if let Some((close_ch, close_len)) = fence_prefix(l_trim) {
+                    if close_ch == fence_ch
+                        && close_len >= fence_len
+                        && l_trim[close_len..].trim().is_empty()
+                    {
+                        i += 1;
+                        break;
+                    }
                 }
                 code_lines.push(lines[i]);
                 i += 1;
@@ -154,11 +160,14 @@ pub fn parse_blocks(input: &str) -> Vec<MdBlock> {
     blocks
 }
 
-fn fence_prefix(trimmed: &str) -> Option<&'static str> {
-    if trimmed.starts_with("```") {
-        Some("```")
-    } else if trimmed.starts_with("~~~") {
-        Some("~~~")
+fn fence_prefix(trimmed: &str) -> Option<(u8, usize)> {
+    let first = *trimmed.as_bytes().first()?;
+    if first != b'`' && first != b'~' {
+        return None;
+    }
+    let count = trimmed.bytes().take_while(|&b| b == first).count();
+    if count >= 3 {
+        Some((first, count))
     } else {
         None
     }
@@ -187,7 +196,7 @@ fn is_horizontal_rule(trimmed: &str) -> bool {
 
 fn parse_heading(trimmed: &str) -> Option<(u8, &str)> {
     let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
-    if (1..=4).contains(&hashes) {
+    if (1..=6).contains(&hashes) {
         let rest = &trimmed[hashes..];
         if rest.starts_with(' ') || rest.starts_with('\t') {
             return Some((hashes as u8, rest.trim()));
@@ -240,15 +249,37 @@ pub fn parse_inline(input: &str) -> Vec<InlineSpan> {
     };
 
     while i < bytes.len() {
-        // Inline code: `...`
+        // Inline code: `...` or ``...`` (match exact opening run length)
         if bytes[i] == b'`' {
-            if let Some(rel_end) = input[i + 1..].find('`') {
-                let end = i + 1 + rel_end;
-                flush_plain(&mut spans, plain_start, i);
-                spans.push(InlineSpan::Code(input[i + 1..end].to_string()));
-                i = end + 1;
-                plain_start = i;
-                continue;
+            let run = bytes[i..].iter().take_while(|&&b| b == b'`').count();
+            let content_start = i + run;
+            if let Some(close_pos) = find_exact_backtick_run(bytes, content_start, run) {
+                let raw_code = &input[content_start..close_pos];
+                let code = if run > 1 { raw_code.trim() } else { raw_code };
+                if !code.is_empty() {
+                    flush_plain(&mut spans, plain_start, i);
+                    spans.push(InlineSpan::Code(code.to_string()));
+                    i = close_pos + run;
+                    plain_start = i;
+                    continue;
+                }
+            }
+            // No matching closing run; advance past the entire run as plain text
+            i += run;
+            continue;
+        }
+
+        // Bold + Italic: ***...***
+        if bytes[i] == b'*' && i + 2 < bytes.len() && bytes[i + 1] == b'*' && bytes[i + 2] == b'*' {
+            if let Some(rel_end) = input[i + 3..].find("***") {
+                if rel_end > 0 {
+                    let end = i + 3 + rel_end;
+                    flush_plain(&mut spans, plain_start, i);
+                    spans.push(InlineSpan::StrongEmphasis(input[i + 3..end].to_string()));
+                    i = end + 3;
+                    plain_start = i;
+                    continue;
+                }
             }
         }
 
@@ -284,23 +315,25 @@ pub fn parse_inline(input: &str) -> Vec<InlineSpan> {
             }
         }
 
-        // Markdown link: [label](url)
+        // Markdown link: [label](url) (reject nested brackets/newlines in label)
         if bytes[i] == b'[' {
             if let Some(close_br) = input[i + 1..].find("](") {
                 let mid = i + 1 + close_br;
-                if let Some(close_par) = input[mid + 2..].find(')') {
-                    let end = mid + 2 + close_par;
-                    let label = &input[i + 1..mid];
-                    let url = &input[mid + 2..end];
-                    if !label.is_empty() && !url.is_empty() {
-                        flush_plain(&mut spans, plain_start, i);
-                        spans.push(InlineSpan::Link {
-                            label: label.to_string(),
-                            url: url.to_string(),
-                        });
-                        i = end + 1;
-                        plain_start = i;
-                        continue;
+                let label = &input[i + 1..mid];
+                if !label.is_empty() && !label.contains('[') && !label.contains(']') && !label.contains('\n') {
+                    if let Some(close_par) = input[mid + 2..].find(')') {
+                        let end = mid + 2 + close_par;
+                        let url = &input[mid + 2..end];
+                        if !url.is_empty() && !url.contains('\n') && !url.contains(' ') {
+                            flush_plain(&mut spans, plain_start, i);
+                            spans.push(InlineSpan::Link {
+                                label: label.to_string(),
+                                url: url.to_string(),
+                            });
+                            i = end + 1;
+                            plain_start = i;
+                            continue;
+                        }
                     }
                 }
             }
@@ -315,12 +348,33 @@ pub fn parse_inline(input: &str) -> Vec<InlineSpan> {
     spans
 }
 
+fn find_exact_backtick_run(bytes: &[u8], start: usize, target_len: usize) -> Option<usize> {
+    let mut i = start;
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            let run = bytes[i..].iter().take_while(|&&b| b == b'`').count();
+            if run == target_len {
+                return Some(i);
+            }
+            i += run;
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+fn lift_emphasis_color(base: Color32) -> Color32 {
+    // Proportional lift preserving active theme hue & text_brightness while staying < 220/ch.
+    let lift = |v: u8| -> u8 { ((v as f32 * 1.14).round().min(218.0)) as u8 };
+    Color32::from_rgb(lift(base.r()), lift(base.g()), lift(base.b()))
+}
+
 fn build_inline_job(text: &str, font_size: f32, base_color: Color32, pal: &theme::ThemePalette) -> LayoutJob {
     let mut job = LayoutJob::default();
     let spans = parse_inline(text);
 
-    // Subtle bright-ash emphasis staying strictly below pure white (< 220/channel).
-    let strong_color = theme::blend(pal.text_primary, Color32::from_rgb(216, 222, 218), 0.50);
+    let strong_color = lift_emphasis_color(pal.text_primary);
     let code_bg = pal.bg_widget_inactive;
     let code_fg = theme::blend(pal.accent_brand, pal.text_primary, 0.35);
 
@@ -360,6 +414,18 @@ fn build_inline_job(text: &str, font_size: f32, base_color: Color32, pal: &theme
                     },
                 );
             }
+            InlineSpan::StrongEmphasis(t) => {
+                job.append(
+                    &t,
+                    0.0,
+                    TextFormat {
+                        font_id: FontId::new((font_size + 0.3).min(24.0), FontFamily::Proportional),
+                        color: strong_color,
+                        italics: true,
+                        ..Default::default()
+                    },
+                );
+            }
             InlineSpan::Code(t) => {
                 job.append(
                     &format!(" {t} "),
@@ -372,7 +438,7 @@ fn build_inline_job(text: &str, font_size: f32, base_color: Color32, pal: &theme
                     },
                 );
             }
-            InlineSpan::Link { label, .. } => {
+            InlineSpan::Link { label, url } => {
                 job.append(
                     &label,
                     0.0,
@@ -383,6 +449,17 @@ fn build_inline_job(text: &str, font_size: f32, base_color: Color32, pal: &theme
                         ..Default::default()
                     },
                 );
+                if label != url {
+                    job.append(
+                        &format!(" ({url})"),
+                        0.0,
+                        TextFormat {
+                            font_id: FontId::new((font_size * 0.85).clamp(9.0, 18.0), FontFamily::Monospace),
+                            color: pal.text_muted,
+                            ..Default::default()
+                        },
+                    );
+                }
             }
         }
     }

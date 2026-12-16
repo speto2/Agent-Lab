@@ -289,11 +289,14 @@ fn show_dossier_header(
                             meta_parts.push(m.clone());
                         }
                     }
-                    ui.label(
-                        RichText::new(meta_parts.join(" · "))
-                            .monospace()
-                            .size(typo.scaled_mono(10.0))
-                            .color(pal.text_muted),
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(meta_parts.join(" · "))
+                                .monospace()
+                                .size(typo.scaled_mono(10.0))
+                                .color(pal.text_muted),
+                        )
+                        .truncate(),
                     );
                 });
 
@@ -468,13 +471,26 @@ fn draw_dossier_tab(
     live_dot: Option<Color32>,
 ) -> egui::Response {
     let pal = theme::palette();
+    let tab_id = ui.id().with(("dossier_tab", label));
+    let hover_id = tab_id.with("hovered");
+    let was_hovered: bool = ui.ctx().data(|d| d.get_temp(hover_id)).unwrap_or(false);
+
     let fg = if active {
         pal.text_primary
+    } else if was_hovered {
+        pal.text_secondary
     } else {
         pal.text_muted
     };
     let bg = if active {
         pal.bg_lab
+    } else if was_hovered {
+        Color32::from_rgba_unmultiplied(
+            pal.bg_widget_hover.r(),
+            pal.bg_widget_hover.g(),
+            pal.bg_widget_hover.b(),
+            90,
+        )
     } else {
         Color32::TRANSPARENT
     };
@@ -520,23 +536,10 @@ fn draw_dossier_tab(
         });
 
     let rect = frame_resp.response.rect;
-    let resp = ui.interact(rect, ui.id().with(("dossier_tab", label)), egui::Sense::click());
-    if resp.hovered() && !active {
-        ui.painter().rect_filled(
-            rect,
-            CornerRadius {
-                nw: 3,
-                ne: 3,
-                sw: 0,
-                se: 0,
-            },
-            Color32::from_rgba_unmultiplied(
-                pal.bg_widget_hover.r(),
-                pal.bg_widget_hover.g(),
-                pal.bg_widget_hover.b(),
-                90,
-            ),
-        );
+    let resp = ui.interact(rect, tab_id, egui::Sense::click());
+    let hovered = resp.hovered();
+    if hovered != was_hovered {
+        ui.ctx().data_mut(|d| d.insert_temp(hover_id, hovered));
     }
     if active {
         ui.painter().line_segment(
@@ -568,7 +571,7 @@ fn show_telemetry_ribbon(
         .inner_margin(egui::Margin::symmetric(8, 3))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
 
                 // Station
@@ -594,46 +597,44 @@ fn show_telemetry_ribbon(
                 ui.label(RichText::new("·").monospace().size(sz).color(pal.border_strong));
 
                 // Tokens with hover breakdown
-                let tok_resp = ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    ui.label(RichText::new("TOK").monospace().size(sz).color(pal.text_muted));
-                    ui.label(
-                        RichText::new(format_num(total_tokens))
-                            .monospace()
-                            .size(sz)
-                            .color(pal.text_secondary),
-                    );
-                });
-                tok_resp.response.on_hover_text(format!(
+                let tok_hover = format!(
                     "Input: {} · Output: {} · Thinking: {} · Cache: {}",
                     format_num(stats.input_tokens),
                     format_num(stats.output_tokens),
                     format_num(stats.thinking_tokens),
                     format_num(stats.cache_read_tokens),
-                ));
+                );
+                ui.label(RichText::new("TOK").monospace().size(sz).color(pal.text_muted))
+                    .on_hover_text(&tok_hover);
+                ui.label(
+                    RichText::new(format_num(total_tokens))
+                        .monospace()
+                        .size(sz)
+                        .color(pal.text_secondary),
+                )
+                .on_hover_text(tok_hover);
 
-                // Right-aligned permission mode & session short ID
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    let sess = agent
-                        .session_id
-                        .as_deref()
-                        .map(|s| crate::runtime::protocol::truncate_str(s, 10))
-                        .unwrap_or_else(|| "new".to_string());
-                    ui.label(
-                        RichText::new(format!("SES:{sess}"))
-                            .monospace()
-                            .size(sz)
-                            .color(pal.text_muted),
-                    );
-                    ui.label(RichText::new("·").monospace().size(sz).color(pal.border_strong));
-                    ui.label(
-                        RichText::new(agent.permission_mode.short_label().to_ascii_uppercase())
-                            .monospace()
-                            .size(sz)
-                            .color(theme::permission_color(agent.permission_mode)),
-                    );
-                });
+                ui.label(RichText::new("·").monospace().size(sz).color(pal.border_strong));
+
+                // Permission mode & session short ID
+                ui.label(
+                    RichText::new(agent.permission_mode.short_label().to_ascii_uppercase())
+                        .monospace()
+                        .size(sz)
+                        .color(theme::permission_color(agent.permission_mode)),
+                );
+                ui.label(RichText::new("·").monospace().size(sz).color(pal.border_strong));
+                let sess = agent
+                    .session_id
+                    .as_deref()
+                    .map(|s| crate::runtime::protocol::truncate_str(s, 10))
+                    .unwrap_or_else(|| "new".to_string());
+                ui.label(
+                    RichText::new(format!("SES:{sess}"))
+                        .monospace()
+                        .size(sz)
+                        .color(pal.text_muted),
+                );
             });
         });
 }
@@ -735,22 +736,31 @@ fn show_chat_tab(
         ui.add_space(5.0);
     }
 
-    // Transient scroll-to-bottom tracking per agent window
+    // Transient scroll-to-bottom & dock height tracking per agent window
     let scrolled_up_id = ui.id().with(("chat_scrolled_up", agent.id));
     let jump_req_id = ui.id().with(("chat_jump_bottom", agent.id));
+    let dock_h_id = ui.id().with(("chat_dock_h", agent.id));
+    let default_dock_h = (typo.ui_font_size * 2.8 + 88.0).max(120.0);
     let is_scrolled_up: bool = ui.ctx().data(|d| d.get_temp(scrolled_up_id)).unwrap_or(false);
     let jump_requested: bool = ui.ctx().data(|d| d.get_temp(jump_req_id)).unwrap_or(false);
+    let measured_dock_h: f32 = ui
+        .ctx()
+        .data(|d| d.get_temp(dock_h_id))
+        .unwrap_or(default_dock_h);
     if jump_requested {
         ui.ctx().data_mut(|d| d.insert_temp(jump_req_id, false));
     }
 
-    let jump_bar_h = if is_scrolled_up && !messages.is_empty() {
-        26.0
+    let spacing_y = ui.spacing().item_spacing.y;
+    let show_jump_bar = is_scrolled_up && !messages.is_empty();
+    let jump_bar_h = if show_jump_bar {
+        28.0 + spacing_y
     } else {
         0.0
     };
-    let composer_h = 98.0;
-    let scroll_h = (ui.available_height() - composer_h - jump_bar_h).max(120.0);
+    let reserve_h = measured_dock_h + jump_bar_h + spacing_y * 2.0 + 12.0;
+    let scroll_h = (ui.available_height() - reserve_h).max(100.0);
+    let scroll_inner_w = (ui.available_width() - 16.0).max(180.0);
 
     let scroll_out = egui::ScrollArea::vertical()
         .id_salt(("chat_scroll", agent.id))
@@ -758,6 +768,7 @@ fn show_chat_tab(
         .auto_shrink([false, false])
         .stick_to_bottom(true)
         .show(ui, |ui| {
+            ui.set_max_width(scroll_inner_w);
             if messages.is_empty() {
                 show_chat_empty_state(ui, agent, role_name);
             } else {
@@ -772,7 +783,7 @@ fn show_chat_tab(
             }
 
             // Invisible bottom anchor for one-click Jump to Latest
-            let anchor_w = ui.available_width().clamp(0.0, 2000.0);
+            let anchor_w = ui.available_width().clamp(0.0, scroll_inner_w);
             let (_, anchor_resp) =
                 ui.allocate_exact_size(egui::vec2(anchor_w, 1.0), egui::Sense::hover());
             if jump_requested {
@@ -784,10 +795,15 @@ fn show_chat_tab(
     let max_scroll = (scroll_out.content_size.y - scroll_out.inner_rect.height()).max(0.0);
     let dist_from_bottom = (max_scroll - scroll_out.state.offset.y).max(0.0);
     let now_scrolled_up = max_scroll > 40.0 && dist_from_bottom > 48.0;
-    ui.ctx()
-        .data_mut(|d| d.insert_temp(scrolled_up_id, now_scrolled_up));
+    if now_scrolled_up != is_scrolled_up {
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(scrolled_up_id, now_scrolled_up));
+        ui.ctx().request_repaint();
+    }
 
-    if now_scrolled_up && !messages.is_empty() {
+    // Gate on `show_jump_bar` (matching `jump_bar_h` reserved above) so appearing
+    // never overflows `available_height()` on its first frame.
+    if show_jump_bar {
         ui.add_space(2.0);
         ui.horizontal(|ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -810,7 +826,10 @@ fn show_chat_tab(
     ui.add_space(4.0);
 
     // Framed Command Dock (Composer)
-    show_command_dock(ui, agent, status, terminal_live, win_state, actions);
+    let dock_h = show_command_dock(ui, agent, status, terminal_live, win_state, actions);
+    if dock_h.is_finite() && dock_h > 40.0 {
+        ui.ctx().data_mut(|d| d.insert_temp(dock_h_id, dock_h));
+    }
 }
 
 fn show_chat_empty_state(ui: &mut egui::Ui, agent: &AgentConfig, role_name: &str) {
@@ -1345,7 +1364,7 @@ fn show_command_dock(
     terminal_live: bool,
     win_state: &mut AgentWindowState,
     actions: &mut Vec<AgentWindowAction>,
-) {
+) -> f32 {
     let pal = theme::palette();
     let typo = theme::typography();
     let focus_id = ui.id().with(("composer_focused", agent.id));
@@ -1359,32 +1378,41 @@ fn show_command_dock(
 
     let mut enter_send = false;
 
-    let dock_w = ui.available_width().clamp(160.0, 2000.0);
-    egui::Frame::NONE
+    let dock_w = (ui.available_width() - 2.0).clamp(160.0, 2000.0);
+    let frame_resp = egui::Frame::NONE
         .fill(pal.bg_input)
         .stroke(dock_stroke)
         .corner_radius(CornerRadius::same(5))
         .inner_margin(egui::Margin::symmetric(9, 6))
         .show(ui, |ui| {
-            let inner_w = (dock_w - 18.0).max(120.0);
+            let inner_w = (dock_w - 20.0).max(120.0);
+            ui.set_max_width(inner_w);
             ui.set_min_width(inner_w);
 
             // Explicit id: banners above come and go, which would shift an auto id
-            // and drop focus/cursor mid-typing.
-            let text_edit = egui::TextEdit::multiline(&mut win_state.prompt_draft)
-                .id_salt(("prompt_draft", agent.id))
-                .frame(false)
-                .desired_rows(2)
-                .desired_width(inner_w)
-                .hint_text(format!(
-                    "Message {}... (Enter to send, Shift+Enter for newline)",
-                    agent.name
-                ))
-                .return_key(egui::KeyboardShortcut::new(
-                    egui::Modifiers::SHIFT,
-                    egui::Key::Enter,
-                ));
-            let resp = ui.add(text_edit);
+            // and drop focus/cursor mid-typing. Bounded vertical ScrollArea prevents
+            // multi-line pastes from stretching the floating window.
+            let resp = egui::ScrollArea::vertical()
+                .id_salt(("composer_scroll", agent.id))
+                .max_height(104.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    let text_edit = egui::TextEdit::multiline(&mut win_state.prompt_draft)
+                        .id_salt(("prompt_draft", agent.id))
+                        .frame(false)
+                        .desired_rows(2)
+                        .desired_width((inner_w - 8.0).max(100.0))
+                        .hint_text(format!(
+                            "Message {}... (Enter to send, Shift+Enter for newline)",
+                            agent.name
+                        ))
+                        .return_key(egui::KeyboardShortcut::new(
+                            egui::Modifiers::SHIFT,
+                            egui::Key::Enter,
+                        ));
+                    ui.add(text_edit)
+                })
+                .inner;
             let focused = resp.has_focus();
             ui.ctx().data_mut(|d| d.insert_temp(focus_id, focused));
             enter_send =
@@ -1486,15 +1514,19 @@ fn show_command_dock(
                         }
                     }
 
-                    ui.label(
-                        RichText::new("Enter")
-                            .monospace()
-                            .size(typo.scaled_mono(9.5))
-                            .color(pal.text_muted),
-                    );
+                    if !status.is_busy() && !terminal_live {
+                        ui.label(
+                            RichText::new("Enter")
+                                .monospace()
+                                .size(typo.scaled_mono(9.5))
+                                .color(pal.text_muted),
+                        );
+                    }
                 });
             });
         });
+
+    frame_resp.response.rect.height()
 }
 
 fn show_terminal_tab(
@@ -1681,11 +1713,14 @@ fn show_terminal_tab(
                 });
             });
             ui.add_space(2.0);
-            ui.label(
-                RichText::new(&term.command_line)
-                    .size(typo.scaled_mono(9.8))
-                    .monospace()
-                    .color(pal.text_muted),
+            ui.add(
+                egui::Label::new(
+                    RichText::new(&term.command_line)
+                        .size(typo.scaled_mono(9.8))
+                        .monospace()
+                        .color(pal.text_muted),
+                )
+                .truncate(),
             )
             .on_hover_text(&term.command_line);
         });
@@ -1730,10 +1765,12 @@ fn show_actions_tab(
         return;
     }
 
+    let scroll_inner_w = (ui.available_width() - 16.0).max(180.0);
     egui::ScrollArea::vertical()
         .id_salt(("actions_scroll", agent.id))
         .auto_shrink([false, false])
         .show(ui, |ui| {
+            ui.set_max_width(scroll_inner_w);
             // Pending first, then newest first.
             let mut ordered = mine;
             ordered.sort_by_key(|e| (!e.is_pending(), std::cmp::Reverse(e.at)));
@@ -1755,13 +1792,8 @@ fn show_actions_tab(
                     .inner_margin(egui::Margin::symmetric(9, 7))
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
-                        ui.horizontal_wrapped(|ui| {
+                        ui.horizontal(|ui| {
                             theme::pill(ui, label, color);
-                            ui.label(
-                                RichText::new(entry.action.describe())
-                                    .strong()
-                                    .color(pal.text_primary),
-                            );
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
@@ -1780,6 +1812,15 @@ fn show_actions_tab(
                                 },
                             );
                         });
+                        ui.add_space(3.0);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(entry.action.describe())
+                                    .strong()
+                                    .color(pal.text_primary),
+                            )
+                            .wrap(),
+                        );
                         if !detail.is_empty() {
                             ui.add_space(3.0);
                             ui.label(
@@ -1973,10 +2014,12 @@ fn show_status_tab(
     });
     ui.add_space(4.0);
 
+    let scroll_inner_w = (ui.available_width() - 16.0).max(180.0);
     egui::ScrollArea::vertical()
         .id_salt(("activity_scroll", agent.id))
         .auto_shrink([false, false])
         .show(ui, |ui| {
+            ui.set_max_width(scroll_inner_w);
             if activities.is_empty() {
                 ui.label(
                     RichText::new("No activity recorded yet in this session.")
@@ -2038,10 +2081,12 @@ fn show_usage_tab(
     let pal = theme::palette();
     let typo = theme::typography();
 
+    let scroll_inner_w = (ui.available_width() - 16.0).max(180.0);
     egui::ScrollArea::vertical()
         .id_salt(("usage_scroll", agent.id))
         .auto_shrink([false, false])
         .show(ui, |ui| {
+            ui.set_max_width(scroll_inner_w);
             ui.label(
                 RichText::new("AGENT TRACKED USAGE")
                     .monospace()
@@ -2051,12 +2096,12 @@ fn show_usage_tab(
             );
             ui.add_space(6.0);
 
-            // 4-up compact KPI strip
+            // Responsive KPI strip: 4-up on standard widths, 2x2 on narrow or large-font views
             let total_tok = stats.input_tokens + stats.output_tokens;
             let kpis = [
                 ("TURNS", stats.total_turns.to_string(), pal.text_primary),
                 (
-                    "TOOL CALLS",
+                    "TOOLS",
                     stats.total_tool_calls.to_string(),
                     pal.color_thinking,
                 ),
@@ -2067,36 +2112,54 @@ fn show_usage_tab(
                     pal.text_primary,
                 ),
             ];
-            let avail_w = ui.available_width().max(240.0);
-            let tile_w = ((avail_w - 18.0) / 4.0).max(60.0);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                for (label, val, val_col) in kpis {
-                    egui::Frame::NONE
-                        .fill(pal.bg_lab)
-                        .stroke(Stroke::new(1.0_f32, pal.border_subtle))
-                        .corner_radius(CornerRadius::same(4))
-                        .inner_margin(egui::Margin::symmetric(8, 6))
-                        .show(ui, |ui| {
-                            ui.set_min_width((tile_w - 16.0).max(40.0));
-                            ui.vertical(|ui| {
-                                ui.label(
-                                    RichText::new(label)
-                                        .monospace()
-                                        .size(typo.scaled_mono(9.2))
-                                        .color(pal.text_muted),
-                                );
-                                ui.label(
-                                    RichText::new(val)
-                                        .monospace()
-                                        .size(typo.scaled_mono(13.0))
-                                        .strong()
-                                        .color(val_col),
-                                );
+            let cols = if scroll_inner_w < 380.0 || typo.mono_font_size > 13.5 {
+                2usize
+            } else {
+                4usize
+            };
+            let gap = 6.0;
+            let tile_w = ((scroll_inner_w - gap * (cols as f32 - 1.0) - 4.0) / cols as f32).max(72.0);
+            for row in kpis.chunks(cols) {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    for (label, val, val_col) in row {
+                        egui::Frame::NONE
+                            .fill(pal.bg_lab)
+                            .stroke(Stroke::new(1.0_f32, pal.border_subtle))
+                            .corner_radius(CornerRadius::same(4))
+                            .inner_margin(egui::Margin::symmetric(8, 6))
+                            .show(ui, |ui| {
+                                let inner_tile_w = (tile_w - 18.0).max(40.0);
+                                ui.set_min_width(inner_tile_w);
+                                ui.set_max_width(inner_tile_w);
+                                ui.vertical(|ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(*label)
+                                                .monospace()
+                                                .size(typo.scaled_mono(9.2))
+                                                .color(pal.text_muted),
+                                        )
+                                        .truncate(),
+                                    );
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(val)
+                                                .monospace()
+                                                .size(typo.scaled_mono(13.0))
+                                                .strong()
+                                                .color(*val_col),
+                                        )
+                                        .truncate(),
+                                    );
+                                });
                             });
-                        });
+                    }
+                });
+                if cols == 2 {
+                    ui.add_space(4.0);
                 }
-            });
+            }
 
             ui.add_space(8.0);
 
@@ -2445,17 +2508,21 @@ fn show_config_tab(
     let typo = theme::typography();
     if win_state.config_draft.is_none() {
         win_state.config_baseline = Some(agent.clone());
+        win_state.custom_model_input = agent.model.clone().unwrap_or_default();
     }
     let draft = win_state.config_draft.get_or_insert_with(|| agent.clone());
 
-    let footer_h = 44.0;
+    let spacing_y = ui.spacing().item_spacing.y;
+    let footer_h = 44.0 + spacing_y * 2.0 + 10.0;
     let scroll_h = (ui.available_height() - footer_h).max(120.0);
+    let scroll_inner_w = (ui.available_width() - 16.0).max(180.0);
 
     egui::ScrollArea::vertical()
         .id_salt(("config_scroll", agent.id))
         .max_height(scroll_h)
         .auto_shrink([false, false])
         .show(ui, |ui| {
+            ui.set_max_width(scroll_inner_w);
             // Section 1: Identity
             config_section(ui, "IDENTITY", |ui| {
                 egui::Grid::new(("agent_cfg_identity", agent.id))
@@ -2511,7 +2578,7 @@ fn show_config_tab(
                         ui.end_row();
 
                         ui.label("Avatar Shape:");
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             for shape in AvatarShape::ALL {
                                 ui.selectable_value(&mut draft.avatar_shape, shape, shape.label());
                             }
@@ -2519,7 +2586,7 @@ fn show_config_tab(
                         ui.end_row();
 
                         ui.label("Avatar Color:");
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             for c in theme::AVATAR_COLOR_PALETTE {
                                 let col = theme::rgb(c);
                                 let selected = draft.avatar_color == c;
@@ -2553,7 +2620,7 @@ fn show_config_tab(
                     .spacing([12.0, 7.0])
                     .show(ui, |ui| {
                         ui.label("Backend CLI:");
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.selectable_value(
                                 &mut draft.provider,
                                 Provider::Agy,
@@ -2728,7 +2795,8 @@ fn show_config_tab(
     paint_hairline(ui, pal.border_subtle);
     ui.add_space(6.0);
 
-    let is_dirty = is_config_dirty(agent, draft);
+    let baseline = win_state.config_baseline.as_ref().unwrap_or(agent);
+    let is_dirty = is_config_dirty(baseline, draft);
     ui.horizontal(|ui| {
         let save_btn = egui::Button::new(
             RichText::new("Save Changes")
@@ -2964,7 +3032,7 @@ fn quota_bar_color(rem_pct: f32, pal: &theme::ThemePalette) -> Color32 {
 
 fn paint_quota_bar(ui: &mut egui::Ui, used_frac: f32, fill_col: Color32) {
     let pal = theme::palette();
-    let w = ui.available_width().clamp(80.0, 1200.0);
+    let w = (ui.available_width() - 2.0).clamp(80.0, 1200.0);
     let (rect, _) = ui.allocate_exact_size(egui::vec2(w, 10.0), egui::Sense::hover());
     let p = ui.painter();
 
