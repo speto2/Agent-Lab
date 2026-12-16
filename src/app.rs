@@ -623,15 +623,8 @@ impl AgentLabApp {
                         );
                     }
                     let detail = format!("{} -> {}", summary, station.short_label());
-                    let is_overseer = self
-                        .agents
-                        .iter()
-                        .any(|a| a.id == agent_id && a.is_overseer());
-                    let msg = self.ensure_streaming_assistant_message(agent_id);
-                    let reply_len = msg.content.len();
-                    if is_overseer {
-                        self.reply_offsets.insert(agent_id, reply_len);
-                    }
+                    let reply_len = self.ensure_streaming_assistant_message(agent_id).content.len();
+                    self.reply_offsets.insert(agent_id, reply_len);
                     let msg = self.ensure_streaming_assistant_message(agent_id);
                     // The runtime may re-report a call id with richer input; update
                     // the existing record instead of listing the tool twice.
@@ -1129,20 +1122,9 @@ impl AgentLabApp {
         };
         let worker_ctx =
             crate::overseer::knowledge::WorkerContext::for_agent(&agent, &self.labs, &self.agents);
-        // agy only sees the system prompt on a conversation's first turn, so a
-        // resumed agy worker gets a one-line reminder of how to report.
-        let prompt = match &worker_ctx {
-            Some(ctx)
-                if agent.provider == crate::model::Provider::Agy
-                    && agent.session_id.as_deref().is_some_and(|s| !s.is_empty()) =>
-            {
-                format!(
-                    "[Agent Lab]\n{}\n\n{prompt}",
-                    crate::overseer::knowledge::worker_reminder(ctx)
-                )
-            }
-            _ => prompt,
-        };
+        let worker_reminder = worker_ctx
+            .as_ref()
+            .map(crate::overseer::knowledge::worker_reminder);
         agent.system_prompt = crate::overseer::knowledge::effective_system_prompt(
             &agent,
             &self.custom_presets,
@@ -1161,6 +1143,7 @@ impl AgentLabApp {
                 timeout_secs: None,
                 is_workflow: false,
                 behavior_reminder,
+                worker_reminder,
             }),
         });
     }
@@ -1207,6 +1190,7 @@ impl AgentLabApp {
             timeout_secs: None,
             is_workflow: false,
             behavior_reminder,
+            worker_reminder: None,
         };
 
         let has_session = agent.session_id.as_deref().is_some_and(|s| !s.is_empty());

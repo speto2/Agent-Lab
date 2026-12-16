@@ -323,6 +323,7 @@ pub async fn execute_workflow<E: StepExecutor>(
             timeout_secs: Some(step.timeout_secs.max(15)),
             is_workflow: true,
             behavior_reminder,
+            worker_reminder: None,
         };
 
         let result = executor.execute_step(req).await;
