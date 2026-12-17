@@ -1581,3 +1581,328 @@ fn agy_usage_displays_used_percent_in_top_bar_and_usage_tab() {
         "{win_texts}"
     );
 }
+
+#[test]
+fn redesigned_agent_window_renders_markdown_tool_timeline_and_all_tabs() {
+    use agent_lab::model::{
+        ActivityEntry, ChatMessage, MessageRole, StationKind, ToolCallRecord, ToolCallStatus,
+    };
+    use agent_lab::ui::markdown::{parse_blocks, parse_inline, InlineSpan, MdBlock};
+
+    // 1. Markdown block & inline parser handles code blocks, lists, headings, and unclosed fences.
+    let sample_md = "\
+## Summary\n\
+Updated `canvas.rs` with **priority** corners and *clean* edges.\n\
+\n\
+```rust\n\
+if dist <= 12.0 { return Some(ResizeEdge::Nw); }\n\
+```\n\
+\n\
+- Corner zone: 12px\n\
+- Edge zone: 8px\n\
+\n\
+> Verified on all zoom levels.\n\
+\n\
+```bash\n\
+cargo test";
+    let blocks = parse_blocks(sample_md);
+    assert!(blocks.iter().any(|b| matches!(b, MdBlock::Heading { level: 2, .. })));
+    assert!(blocks.iter().any(|b| matches!(b, MdBlock::CodeBlock { lang, .. } if lang == "rust")));
+    assert!(blocks.iter().any(|b| matches!(b, MdBlock::CodeBlock { lang, code } if lang == "bash" && code == "cargo test")));
+    assert!(blocks.iter().any(|b| matches!(b, MdBlock::ListItem { .. })));
+    assert!(blocks.iter().any(|b| matches!(b, MdBlock::Blockquote { .. })));
+
+    let spans = parse_inline(
+        "Use `cargo test` and ``foo `bar` `` for **fast** *checks* ***both*** [1] and [docs](https://example.com)",
+    );
+    assert!(spans.iter().any(|s| matches!(s, InlineSpan::Code(c) if c == "cargo test")));
+    assert!(spans.iter().any(|s| matches!(s, InlineSpan::Code(c) if c == "foo `bar`")));
+    assert!(spans.iter().any(|s| matches!(s, InlineSpan::Strong(t) if t == "fast")));
+    assert!(spans.iter().any(|s| matches!(s, InlineSpan::Emphasis(t) if t == "checks")));
+    assert!(spans.iter().any(|s| matches!(s, InlineSpan::StrongEmphasis(t) if t == "both")));
+    assert!(spans.iter().any(|s| matches!(s, InlineSpan::Link { label, url } if label == "docs" && url == "https://example.com")));
+
+    // 4-backtick fence containing inner 3-backtick fence + H5 heading
+    let nested_fence = "##### Deep Heading\n````markdown\n```rust\nfn main() {}\n```\n````";
+    let nested_blocks = parse_blocks(nested_fence);
+    assert!(nested_blocks.iter().any(|b| matches!(b, MdBlock::Heading { level: 5, .. })));
+    assert!(nested_blocks.iter().any(|b| matches!(
+        b,
+        MdBlock::CodeBlock { lang, code } if lang == "markdown" && code.contains("```rust")
+    )));
+
+    // 2. Headless render of redesigned AgentWindow with rich chat, tool timeline, and telemetry.
+    let ctx = egui::Context::default();
+    theme::apply_theme(&ctx, &ThemeConfig::default());
+
+    let lab = Lab::new("Backend Lab", PathBuf::from("/tmp/backend"), [40.0, 40.0]);
+    let mut agent = AgentConfig::new(lab.id, "Nova", "Architect", Provider::Agy);
+    agent.model = Some("gemini-3.1-pro".to_string());
+    agent.session_id = Some("sess-a8f3c190".to_string());
+
+    let mut assistant_msg = ChatMessage::new(agent.id, MessageRole::Assistant, sample_md);
+    assistant_msg.streaming = true;
+    assistant_msg.tool_calls = vec![
+        ToolCallRecord {
+            id: "tc1".to_string(),
+            name: "edit_file".to_string(),
+            summary: "edit_file: src/ui/canvas.rs".to_string(),
+            station: StationKind::ToolCode,
+            status: ToolCallStatus::Completed,
+            started_at: Utc::now() - Duration::seconds(2),
+            finished_at: Some(Utc::now() - Duration::seconds(1)),
+        },
+        ToolCallRecord {
+            id: "tc2".to_string(),
+            name: "run_command".to_string(),
+            summary: "cargo test --test ui_rendering".to_string(),
+            station: StationKind::ToolTerminal,
+            status: ToolCallStatus::Running,
+            started_at: Utc::now() - Duration::seconds(1),
+            finished_at: None,
+        },
+    ];
+
+    let messages = vec![
+        ChatMessage::new(agent.id, MessageRole::User, "Refactor resize hit-testing."),
+        assistant_msg,
+        ChatMessage::new(agent.id, MessageRole::WorkflowHandoff, "Handoff from Scout."),
+        ChatMessage::new(agent.id, MessageRole::System, "Rate limit warning."),
+    ];
+    let activities = vec![ActivityEntry {
+        timestamp: Utc::now(),
+        kind: "ToolCode".to_string(),
+        detail: "Edited src/ui/canvas.rs".to_string(),
+        station: Some(StationKind::ToolCode),
+    }];
+    let stats = AgentUsageStats::empty(agent.id);
+    let labs = vec![lab];
+    let status = AgentStatus::NeedsApproval {
+        reason: "Write outside workspace".to_string(),
+        pending_prompt: "continue".to_string(),
+    };
+
+    let mut win_state = AgentWindowState {
+        active_tab: AgentTab::Chat,
+        ..Default::default()
+    };
+
+    let texts = frame_texts(&ctx, |ctx| {
+        let _ = show_agent_window(
+            ctx,
+            &agent,
+            &labs,
+            &status,
+            &messages,
+            &activities,
+            &stats,
+            None,
+            &[],
+            None,
+            &mut win_state,
+            None,
+            &[],
+            &[],
+        );
+    })
+    .join("\n");
+
+    assert!(texts.contains("Nova"), "{texts}");
+    assert!(texts.contains("PERMISSION APPROVAL NEEDED"), "{texts}");
+    assert!(texts.contains("BASH"), "{texts}");
+    assert!(texts.contains("WORKFLOW HANDOFF"), "{texts}");
+    assert!(texts.contains("Copy"), "{texts}");
+
+    // Render single assistant message so the top of the message (tool trace + Rust fence) is visible.
+    let single_msg = vec![messages[1].clone()];
+    let single_texts = frame_texts(&ctx, |ctx| {
+        let _ = show_agent_window(
+            ctx,
+            &agent,
+            &labs,
+            &AgentStatus::Idle,
+            &single_msg,
+            &activities,
+            &stats,
+            None,
+            &[],
+            None,
+            &mut win_state,
+            None,
+            &[],
+            &[],
+        );
+    })
+    .join("\n");
+    assert!(single_texts.contains("TRACE · 2 tools"), "{single_texts}");
+    assert!(single_texts.contains("RUST"), "{single_texts}");
+}
+
+#[test]
+fn agent_window_size_stays_stable_across_frames_on_all_tabs() {
+    use agent_lab::model::{
+        ActivityEntry, ChatMessage, MessageRole, StationKind, ToolCallRecord, ToolCallStatus,
+    };
+
+    let lab = Lab::new("Stability Lab", PathBuf::from("/tmp/stab"), [40.0, 40.0]);
+    let mut agy_agent = AgentConfig::new(lab.id, "Nova", "Architect", Provider::Agy);
+    agy_agent.model = Some("gemini-3.1-pro".to_string());
+    let claude_agent = AgentConfig::new(lab.id, "Atlas", "Engineer", Provider::Claude);
+
+    let agy_quota = AgyQuotaSnapshot {
+        fetched_at: Utc::now(),
+        groups: vec![QuotaGroup {
+            name: "Gemini Models".to_string(),
+            description: "Gemini".to_string(),
+            buckets: vec![QuotaBucket {
+                id: "gemini-5h".to_string(),
+                name: "Five Hour Limit Remaining".to_string(),
+                window: "5h".to_string(),
+                remaining_fraction: 0.72,
+                reset_time: None,
+                description: Some("Refreshes in 2 hours.".to_string()),
+            }],
+        }],
+    };
+    let claude_stats = ClaudeUsageSnapshot {
+        fetched_at: Utc::now(),
+        source: "history.jsonl".to_string(),
+        last_computed_date: Some("2026-12-14".to_string()),
+        prompts_today: 24,
+        sessions_today: 3,
+        prompts_7d: 180,
+        sessions_7d: 15,
+        latest_messages: 24,
+        latest_sessions: 3,
+        latest_tool_calls: 12,
+        total_messages_7d: 180,
+        total_tool_calls_7d: 60,
+        recent_days: vec![ClaudeDailyActivity {
+            date: "2026-12-14".to_string(),
+            message_count: 24,
+            session_count: 3,
+            tool_call_count: 12,
+        }],
+        rate_limits: vec![ClaudeRateLimitWindow {
+            window: "five_hour".to_string(),
+            utilization: 0.35,
+            resets_at: Some(Utc::now() + Duration::hours(3)),
+            status: "allowed".to_string(),
+        }],
+    };
+
+    let mut msg = ChatMessage::new(
+        agy_agent.id,
+        MessageRole::Assistant,
+        "## Plan\n- Check layout\n```rust\nlet x = 1;\n```",
+    );
+    msg.tool_calls = vec![ToolCallRecord {
+        id: "t1".to_string(),
+        name: "read_file".to_string(),
+        summary: "read_file: src/ui/agent_window.rs".to_string(),
+        station: StationKind::ToolCode,
+        status: ToolCallStatus::Completed,
+        started_at: Utc::now() - Duration::seconds(2),
+        finished_at: Some(Utc::now() - Duration::seconds(1)),
+    }];
+    let messages = vec![
+        ChatMessage::new(agy_agent.id, MessageRole::User, "Audit layout stability."),
+        msg,
+    ];
+    let activities = vec![ActivityEntry {
+        timestamp: Utc::now(),
+        kind: "ToolCode".to_string(),
+        detail: "Checked window bounds".to_string(),
+        station: Some(StationKind::ToolCode),
+    }];
+    let labs = vec![lab];
+
+    let mut comfortable_large = AppSettings::default();
+    comfortable_large.density = UiDensity::Comfortable;
+    comfortable_large.typography.ui_font_size = 18.0;
+    comfortable_large.typography.mono_font_size = 16.0;
+    comfortable_large.typography.chat_font_size = 18.0;
+
+    for settings_variant in [AppSettings::default(), comfortable_large] {
+        for (agent, msgs) in [
+            (&agy_agent, messages.as_slice()),
+            (&agy_agent, &[] as &[ChatMessage]),
+            (&claude_agent, &[] as &[ChatMessage]),
+        ] {
+            for tab in [
+                AgentTab::Chat,
+                AgentTab::Terminal,
+                AgentTab::Status,
+                AgentTab::Usage,
+                AgentTab::Config,
+            ] {
+                let ctx = egui::Context::default();
+                theme::apply_all(&ctx, &ThemeConfig::default(), &settings_variant);
+                let mut win_state = AgentWindowState {
+                    active_tab: tab,
+                    prompt_draft: "line 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8"
+                        .to_string(),
+                    ..Default::default()
+                };
+                let stats = AgentUsageStats::empty(agent.id);
+                let win_id = egui::Id::new(("agent_win", agent.id));
+
+                let mut rect_frame5 = None;
+                let mut rect_frame20 = None;
+                for frame in 0..20 {
+                    let raw_input = egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(1400.0, 900.0),
+                        )),
+                        time: Some(frame as f64 * 0.05),
+                        ..Default::default()
+                    };
+                    let _ = ctx.run(raw_input, |ctx| {
+                        let _ = show_agent_window(
+                            ctx,
+                            agent,
+                            &labs,
+                            &AgentStatus::Idle,
+                            msgs,
+                            &activities,
+                            &stats,
+                            Some(&agy_quota),
+                            &[],
+                            Some(&claude_stats),
+                            &mut win_state,
+                            None,
+                            &[],
+                            &[],
+                        );
+                    });
+                    let cur = ctx.memory(|m| m.area_rect(win_id));
+                    if frame == 5 {
+                        rect_frame5 = cur;
+                    }
+                    if frame == 19 {
+                        rect_frame20 = cur;
+                    }
+                }
+
+                let r5 = rect_frame5.expect("window rect on frame 5");
+                let r20 = rect_frame20.expect("window rect on frame 20");
+                assert!(
+                    (r20.width() - r5.width()).abs() < 0.5
+                        && (r20.height() - r5.height()).abs() < 0.5,
+                    "window size drifted on {:?} {:?} (density={:?}, msgs={}): frame5={:?} -> frame20={:?}",
+                    agent.provider,
+                    tab,
+                    settings_variant.density,
+                    msgs.len(),
+                    r5.size(),
+                    r20.size()
+                );
+            }
+        }
+    }
+
+    // Restore global defaults so other parallel tests are unaffected.
+    let reset_ctx = egui::Context::default();
+    theme::apply_all(&reset_ctx, &ThemeConfig::default(), &AppSettings::default());
+}

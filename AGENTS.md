@@ -25,3 +25,7 @@ Native Linux desktop multi-agent workspace harness in Rust (`eframe`/`egui`, `to
 ## The one rule
 
 Load only the cards for your edit slice (entry + cluster index + target card(s), staying under ~8k tokens). Source code in `src/` is the source of truth; update affected cards in `map/` when structure changes.
+
+## Git workflow
+
+Always make changes, updates, or fixes on a new git branch (never directly on `main`).
