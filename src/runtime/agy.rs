@@ -283,6 +283,8 @@ pub async fn run_agy_turn(
                                 ParsedStreamItem::RateLimit(rl) => {
                                     let _ = event_tx.send(RuntimeEvent::ClaudeRateLimitUpdated(rl));
                                 }
+                                // Claude-only today: agy streams carry no command list.
+                                ParsedStreamItem::SlashCommands(_) => {}
                                 ParsedStreamItem::FinalResult {
                                     text,
                                     session_id,

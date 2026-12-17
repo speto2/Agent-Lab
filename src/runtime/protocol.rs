@@ -135,6 +135,13 @@ pub enum RuntimeEvent {
         workflow_name: String,
     },
     LabGitStatusesUpdated(HashMap<Uuid, LabGitStatus>),
+    /// Slash commands and skills available to a Claude agent, from its
+    /// stream's `system/init` line (`from_cli`) or a folder scan.
+    SlashCommandsDiscovered {
+        agent_id: Uuid,
+        commands: Vec<crate::runtime::slash::SlashCommandInfo>,
+        from_cli: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -154,6 +161,8 @@ pub enum ParsedStreamItem {
     },
     PermissionBlocked(String),
     RateLimit(ClaudeRateLimitWindow),
+    /// Commands listed by a Claude `system/init` line.
+    SlashCommands(Vec<crate::runtime::slash::SlashCommandInfo>),
     FinalResult {
         text: Option<String>,
         session_id: Option<String>,
@@ -605,7 +614,13 @@ pub fn parse_stream_json_line(line: &str) -> Vec<ParsedStreamItem> {
 
     match msg_type {
         "system" => {
-            // Init message already captured session_id above
+            // Init message: session_id already captured above.
+            if v.get("subtype").and_then(|x| x.as_str()) == Some("init") {
+                let commands = crate::runtime::slash::commands_from_init(&v);
+                if !commands.is_empty() {
+                    items.push(ParsedStreamItem::SlashCommands(commands));
+                }
+            }
         }
         "stream_event" => {
             if let Some(ev) = v.get("event") {

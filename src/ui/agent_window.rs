@@ -10,7 +10,9 @@ use crate::model::{
     ToolCallStatus,
 };
 use crate::overseer::log::{pending_count, ActionLogEntry, ActionStatus, LogTarget};
+use crate::runtime::slash::SlashCommandInfo;
 use crate::runtime::terminal::TerminalSession;
+use crate::ui::slash_popup::{self, SlashPopupState};
 use crate::ui::{markdown, persona_dialog, terminal_view, theme};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -35,6 +37,7 @@ pub struct AgentWindowState {
     pub config_baseline: Option<AgentConfig>,
     pub new_extra_dir: String,
     pub custom_model_input: String,
+    pub slash_popup: SlashPopupState,
 }
 
 impl Default for AgentWindowState {
@@ -46,6 +49,7 @@ impl Default for AgentWindowState {
             config_baseline: None,
             new_extra_dir: String::new(),
             custom_model_input: String::new(),
+            slash_popup: SlashPopupState::default(),
         }
     }
 }
@@ -81,6 +85,14 @@ pub enum AgentWindowAction {
     JumpToTarget(LogTarget),
     /// Open the Roles & Personalities manager on the requested tab.
     OpenPersonaManager(PresetKind),
+    /// The composer needs this Claude agent's slash commands (folder scan).
+    RequestSlashCommands(Uuid),
+}
+
+/// Widget id of an agent's chat composer text field (stable across frames
+/// and layouts, so focus survives banners coming and going).
+pub fn composer_id(agent_id: Uuid) -> egui::Id {
+    egui::Id::new(("prompt_draft", agent_id))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -99,6 +111,7 @@ pub fn show_agent_window(
     terminal: Option<&mut TerminalSession>,
     action_log: &[ActionLogEntry],
     custom_presets: &[BehaviorPreset],
+    slash_commands: &[SlashCommandInfo],
 ) -> Vec<AgentWindowAction> {
     let mut actions = Vec::new();
     let mut is_open = true;
@@ -163,6 +176,7 @@ pub fn show_agent_window(
                         messages,
                         terminal_live,
                         win_state,
+                        slash_commands,
                         &mut actions,
                     );
                 }
@@ -648,6 +662,7 @@ fn show_chat_tab(
     messages: &[ChatMessage],
     terminal_live: bool,
     win_state: &mut AgentWindowState,
+    slash_commands: &[SlashCommandInfo],
     actions: &mut Vec<AgentWindowAction>,
 ) {
     let pal = theme::palette();
@@ -826,7 +841,15 @@ fn show_chat_tab(
     ui.add_space(4.0);
 
     // Framed Command Dock (Composer)
-    let dock_h = show_command_dock(ui, agent, status, terminal_live, win_state, actions);
+    let dock_h = show_command_dock(
+        ui,
+        agent,
+        status,
+        terminal_live,
+        win_state,
+        slash_commands,
+        actions,
+    );
     if dock_h.is_finite() && dock_h > 40.0 {
         ui.ctx().data_mut(|d| d.insert_temp(dock_h_id, dock_h));
     }
@@ -1363,6 +1386,7 @@ fn show_command_dock(
     status: &AgentStatus,
     terminal_live: bool,
     win_state: &mut AgentWindowState,
+    slash_commands: &[SlashCommandInfo],
     actions: &mut Vec<AgentWindowAction>,
 ) -> f32 {
     let pal = theme::palette();
@@ -1392,20 +1416,60 @@ fn show_command_dock(
             // Explicit id: banners above come and go, which would shift an auto id
             // and drop focus/cursor mid-typing. Bounded vertical ScrollArea prevents
             // multi-line pastes from stretching the floating window.
+            // Slash command suggestions (Claude agents): keys are handled
+            // before the text field so Enter/Tab/arrows/Escape act on the list.
+            let is_claude = agent.provider == crate::model::Provider::Claude;
+            if is_claude && slash_commands.is_empty() && win_state.prompt_draft.starts_with('/') {
+                actions.push(AgentWindowAction::RequestSlashCommands(agent.id));
+            }
+            let popup_open = is_claude
+                && was_focused
+                && !slash_popup::visible_matches(
+                    slash_commands,
+                    &win_state.prompt_draft,
+                    &win_state.slash_popup,
+                )
+                .is_empty();
+            let mut accepted = None;
+            if popup_open {
+                let matches = slash_popup::visible_matches(
+                    slash_commands,
+                    &win_state.prompt_draft,
+                    &win_state.slash_popup,
+                );
+                accepted = slash_popup::handle_keys(
+                    ui,
+                    &matches,
+                    &win_state.prompt_draft,
+                    &mut win_state.slash_popup,
+                );
+            }
+            if let Some(name) = &accepted {
+                win_state.prompt_draft = format!("/{name} ");
+            }
+            let hint = if is_claude {
+                format!(
+                    "Message {}... (Enter to send, Shift+Enter for newline, / for skills)",
+                    agent.name
+                )
+            } else {
+                format!(
+                    "Message {}... (Enter to send, Shift+Enter for newline)",
+                    agent.name
+                )
+            };
+
             let resp = egui::ScrollArea::vertical()
                 .id_salt(("composer_scroll", agent.id))
                 .max_height(104.0)
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
                     let text_edit = egui::TextEdit::multiline(&mut win_state.prompt_draft)
-                        .id_salt(("prompt_draft", agent.id))
+                        .id(composer_id(agent.id))
                         .frame(false)
                         .desired_rows(2)
                         .desired_width((inner_w - 8.0).max(100.0))
-                        .hint_text(format!(
-                            "Message {}... (Enter to send, Shift+Enter for newline)",
-                            agent.name
-                        ))
+                        .hint_text(hint)
                         .return_key(egui::KeyboardShortcut::new(
                             egui::Modifiers::SHIFT,
                             egui::Key::Enter,
@@ -1413,10 +1477,34 @@ fn show_command_dock(
                     ui.add(text_edit)
                 })
                 .inner;
+            if accepted.is_some() {
+                slash_popup::move_cursor_to_end(ui.ctx(), resp.id, &win_state.prompt_draft);
+            }
+            let visible = slash_popup::visible_matches(
+                slash_commands,
+                &win_state.prompt_draft,
+                &win_state.slash_popup,
+            );
+            if is_claude && (resp.has_focus() || was_focused) && !visible.is_empty() {
+                slash_popup::keep_keys_in_field(ui.ctx(), resp.id);
+                let anchor = resp.rect.left_top() - egui::vec2(9.0, 8.0);
+                if let Some(name) = slash_popup::show(
+                    ui.ctx(),
+                    egui::Id::new(("slash_popup", agent.id)),
+                    anchor,
+                    inner_w,
+                    &visible,
+                    &win_state.slash_popup,
+                ) {
+                    win_state.prompt_draft = format!("/{name} ");
+                    slash_popup::move_cursor_to_end(ui.ctx(), resp.id, &win_state.prompt_draft);
+                }
+            }
             let focused = resp.has_focus();
             ui.ctx().data_mut(|d| d.insert_temp(focus_id, focused));
-            enter_send =
-                focused && ui.input(|i| !i.modifiers.shift && i.key_pressed(egui::Key::Enter));
+            enter_send = accepted.is_none()
+                && focused
+                && ui.input(|i| !i.modifiers.shift && i.key_pressed(egui::Key::Enter));
 
             ui.add_space(4.0);
             paint_hairline(ui, pal.border_subtle);

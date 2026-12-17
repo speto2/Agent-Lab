@@ -412,3 +412,43 @@ fn station_kind_serde_keeps_old_names_and_adds_command() {
     let old: StationKind = serde_json::from_value(json!({"Folder": "/tmp/x"})).unwrap();
     assert_eq!(old, StationKind::Folder(PathBuf::from("/tmp/x")));
 }
+
+#[test]
+fn parses_claude_init_slash_commands_and_skills() {
+    // Trimmed from a real `system/init` line captured from claude 2.1.351.
+    let line = r#"{"type":"system","subtype":"init","cwd":"/tmp/lab","session_id":"804c2c4e","slash_commands":["agent-sort","compact","clarify-first:clarify-first","doctor"],"terminal_slash_commands":["doctor","color"],"skills":["agent-sort","clarify-first:clarify-first","design-sync"]}"#;
+    let items = parse_stream_json_line(line);
+    assert!(items
+        .iter()
+        .any(|i| matches!(i, ParsedStreamItem::SessionId(s) if s == "804c2c4e")));
+    let commands = items
+        .iter()
+        .find_map(|i| match i {
+            ParsedStreamItem::SlashCommands(c) => Some(c.clone()),
+            _ => None,
+        })
+        .expect("init line yields a command list");
+    let names: Vec<(&str, bool)> = commands
+        .iter()
+        .map(|c| (c.name.as_str(), c.is_skill))
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            ("agent-sort", true),
+            ("compact", false),
+            ("clarify-first:clarify-first", true),
+            ("design-sync", true),
+        ]
+    );
+}
+
+#[test]
+fn non_init_system_lines_yield_no_command_list() {
+    let line =
+        r#"{"type":"system","subtype":"hook_started","session_id":"s1","slash_commands":["x"]}"#;
+    let items = parse_stream_json_line(line);
+    assert!(!items
+        .iter()
+        .any(|i| matches!(i, ParsedStreamItem::SlashCommands(_))));
+}

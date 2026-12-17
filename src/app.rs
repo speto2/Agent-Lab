@@ -15,6 +15,7 @@ use crate::model::{
 use crate::runtime::agy::build_agy_interactive_args;
 use crate::runtime::claude::build_claude_interactive_args;
 use crate::runtime::scheduler::{compute_next_run, resolve_linked_dirs};
+use crate::runtime::slash::{slash_invocation, SlashCatalog};
 use crate::runtime::terminal::{GridSize, TerminalSession};
 use crate::runtime::{RuntimeCommand, RuntimeEvent, RuntimeHandle, TurnRequest};
 use crate::sim::WorldSim;
@@ -47,6 +48,24 @@ fn log_db<E: std::fmt::Display>(what: &str, res: Result<(), E>) {
     }
 }
 
+/// Whether a chat prompt goes to the CLI exactly as typed: a Claude agent's
+/// slash command must be first in the prompt for `claude -p` to expand it,
+/// so no feedback or snapshot header may go in front of it.
+///
+/// Only the CLI's own list includes built-ins (`/compact`) and plugin
+/// commands; with a folder scan alone, any command-shaped name counts.
+pub fn sends_prompt_unchanged(
+    agent: &AgentConfig,
+    prompt: &str,
+    catalog: Option<&SlashCatalog>,
+) -> bool {
+    let known = catalog
+        .filter(|c| c.from_cli)
+        .map(|c| c.commands.as_slice())
+        .unwrap_or_default();
+    agent.provider == crate::model::Provider::Claude && slash_invocation(prompt, known).is_some()
+}
+
 /// The agent a runtime event is about, or `None` for global events.
 pub fn runtime_event_agent(ev: &RuntimeEvent) -> Option<Uuid> {
     match ev {
@@ -58,7 +77,8 @@ pub fn runtime_event_agent(ev: &RuntimeEvent) -> Option<Uuid> {
         | RuntimeEvent::PermissionBlocked { agent_id, .. }
         | RuntimeEvent::TurnCompleted { agent_id, .. }
         | RuntimeEvent::TurnFailed { agent_id, .. }
-        | RuntimeEvent::WorkflowTriggeredMessage { agent_id, .. } => Some(*agent_id),
+        | RuntimeEvent::WorkflowTriggeredMessage { agent_id, .. }
+        | RuntimeEvent::SlashCommandsDiscovered { agent_id, .. } => Some(*agent_id),
         RuntimeEvent::DiscoveryUpdated { .. }
         | RuntimeEvent::ClaudeRateLimitUpdated(_)
         | RuntimeEvent::WorkflowRunUpdated(_)
@@ -213,6 +233,10 @@ pub struct AgentLabApp {
     terminals: HashMap<Uuid, TerminalSession>,
     /// Terminals whose exit was already reported to the runtime and the chat.
     terminal_exit_seen: HashSet<Uuid>,
+    /// Slash commands and skills per Claude agent (chat composer suggestions).
+    slash_catalogs: HashMap<Uuid, SlashCatalog>,
+    /// Agents whose skill folders were already scanned (or are being scanned).
+    slash_scan_requested: HashSet<Uuid>,
     lab_dialog: Option<LabDialogState>,
     add_agent_dialog: Option<AddAgentDialogState>,
     connect_labs_dialog: Option<ConnectLabsDialogState>,
@@ -332,6 +356,8 @@ impl AgentLabApp {
             agent_window_states: HashMap::new(),
             terminals: HashMap::new(),
             terminal_exit_seen: HashSet::new(),
+            slash_catalogs: HashMap::new(),
+            slash_scan_requested: HashSet::new(),
             lab_dialog: None,
             add_agent_dialog: None,
             connect_labs_dialog: None,
@@ -891,6 +917,30 @@ impl AgentLabApp {
                 RuntimeEvent::LabGitStatusesUpdated(map) => {
                     self.git_statuses = map;
                 }
+                RuntimeEvent::SlashCommandsDiscovered {
+                    agent_id,
+                    commands,
+                    from_cli,
+                } => {
+                    // Drop results for deleted agents, and folder scans that
+                    // were made stale by a lab/provider change meanwhile.
+                    let known_agent = self.agents.iter().any(|a| a.id == agent_id);
+                    let scan_current = from_cli || self.slash_scan_requested.contains(&agent_id);
+                    if !known_agent || !scan_current {
+                        continue;
+                    }
+                    let merged = self
+                        .slash_catalogs
+                        .get(&agent_id)
+                        .cloned()
+                        .unwrap_or_default()
+                        .merged(&commands, from_cli);
+                    self.slash_catalogs.insert(agent_id, merged);
+                    // The CLI list has no descriptions; the folder scan has them.
+                    if from_cli {
+                        self.request_slash_scan(agent_id);
+                    }
+                }
             }
         }
     }
@@ -959,6 +1009,8 @@ impl AgentLabApp {
         self.dispatch_guard.forget(agent_id);
         self.pending_feedback.remove(&agent_id);
         self.reply_offsets.remove(&agent_id);
+        self.slash_catalogs.remove(&agent_id);
+        self.slash_scan_requested.remove(&agent_id);
         self.action_log.retain(|e| e.actor != agent_id);
         self.auto_watch.forget_agent(agent_id);
     }
@@ -1115,7 +1167,13 @@ impl AgentLabApp {
         // before the request; the stored chat message keeps the raw prompt.
         // The knowledge pack rides on a per-turn copy of the system prompt.
         let mut agent = agent;
-        let prompt = if agent.is_overseer() {
+        // A Claude slash command must reach the CLI first in the prompt or it
+        // is not expanded, so it goes out unchanged; pending feedback waits
+        // for the next normal turn. (agy agents keep the headers for now.)
+        let catalog = self.slash_catalogs.get(&agent_id);
+        let prompt = if sends_prompt_unchanged(&agent, &prompt, catalog) {
+            prompt
+        } else if agent.is_overseer() {
             let feedback = self
                 .pending_feedback
                 .remove(&agent_id)
@@ -1162,6 +1220,25 @@ impl AgentLabApp {
                 behavior_reminder,
                 worker_reminder,
             }),
+        });
+    }
+
+    /// Starts one folder scan of a Claude agent's skills and commands.
+    fn request_slash_scan(&mut self, agent_id: Uuid) {
+        let Some(agent) = self.agents.iter().find(|a| a.id == agent_id) else {
+            return;
+        };
+        if agent.provider != crate::model::Provider::Claude
+            || !self.slash_scan_requested.insert(agent_id)
+        {
+            return;
+        }
+        let Some(lab) = self.labs.iter().find(|l| l.id == agent.lab_id) else {
+            return;
+        };
+        self.runtime.send(RuntimeCommand::ScanSlashCommands {
+            agent_id,
+            lab_root: lab.root_path.clone(),
         });
     }
 
@@ -1747,6 +1824,10 @@ impl eframe::App for AgentLabApp {
                 self.terminals.get_mut(&agent_id),
                 &self.action_log,
                 &self.custom_presets,
+                self.slash_catalogs
+                    .get(&agent_id)
+                    .map(|c| c.commands.as_slice())
+                    .unwrap_or_default(),
             );
             collected_agent_actions.extend(a_acts);
         }
@@ -1778,6 +1859,8 @@ impl eframe::App for AgentLabApp {
                 }
                 AgentWindowAction::SaveConfig(updated) => {
                     let updated = *updated;
+                    let updated_id = updated.id;
+                    let mut commands_stale = false;
                     if let Some(existing) = self.agents.iter_mut().find(|a| a.id == updated.id) {
                         let state = self.agent_window_states.entry(updated.id).or_default();
                         let merged = merge_saved_agent(
@@ -1790,8 +1873,18 @@ impl eframe::App for AgentLabApp {
                         // Re-base the editor on what is now saved.
                         state.config_draft = Some(merged.clone());
                         state.config_baseline = Some(merged.clone());
+                        commands_stale = existing.lab_id != merged.lab_id
+                            || existing.provider != merged.provider;
                         *existing = merged;
                     }
+                    // Commands depend on the Lab folder and the CLI: rediscover.
+                    if commands_stale {
+                        self.slash_catalogs.remove(&updated_id);
+                        self.slash_scan_requested.remove(&updated_id);
+                    }
+                }
+                AgentWindowAction::RequestSlashCommands(agent_id) => {
+                    self.request_slash_scan(agent_id);
                 }
                 AgentWindowAction::SwitchPermissionMode { agent_id, mode } => {
                     if let Some(a) = self.agents.iter_mut().find(|a| a.id == agent_id) {

@@ -151,6 +151,7 @@ fn agent_usage_tab_and_top_bar_render_finite_geometry_without_panicking() {
                         None,
                         &[],
                         &[],
+                        &[],
                     );
                 });
 
@@ -1011,6 +1012,7 @@ fn actions_tab_lists_pending_applied_and_rejected_items_with_approve_buttons() {
             None,
             &log,
             &[],
+            &[],
         );
     });
     let joined = texts.join("\n");
@@ -1044,6 +1046,7 @@ fn actions_tab_lists_pending_applied_and_rejected_items_with_approve_buttons() {
             None,
             &mut ws,
             None,
+            &[],
             &[],
             &[],
         );
@@ -1569,6 +1572,7 @@ fn agy_usage_displays_used_percent_in_top_bar_and_usage_tab() {
             None,
             &[],
             &[],
+            &[],
         );
     })
     .join("\n");
@@ -1703,6 +1707,7 @@ cargo test";
             None,
             &[],
             &[],
+            &[],
         );
     })
     .join("\n");
@@ -1729,6 +1734,7 @@ cargo test";
             None,
             &mut win_state,
             None,
+            &[],
             &[],
             &[],
         );
@@ -1872,6 +1878,7 @@ fn agent_window_size_stays_stable_across_frames_on_all_tabs() {
                             Some(&claude_stats),
                             &mut win_state,
                             None,
+                            &[],
                             &[],
                             &[],
                         );
