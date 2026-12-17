@@ -40,6 +40,14 @@ pub enum RuntimeCommand {
         agent_id: Uuid,
         active: bool,
     },
+    /// Scan skill and command folders for an agent (`~/.claude` + Lab `.claude`
+    /// for Claude, or `~/.gemini/config` + Lab workspace roots for `agy`);
+    /// answers with `RuntimeEvent::SlashCommandsDiscovered`.
+    ScanSlashCommands {
+        agent_id: Uuid,
+        provider: Provider,
+        lab_root: std::path::PathBuf,
+    },
 }
 
 /// Workflows with a run in flight. A second run of the same workflow would
@@ -433,6 +441,19 @@ pub fn spawn_runtime(store: Store, initial_scheduler_enabled: bool) -> RuntimeHa
                         RuntimeCommand::SetSchedulerEnabled(val) => {
                             scheduler_enabled.store(val, Ordering::Relaxed);
                         }
+                        RuntimeCommand::ScanSlashCommands {
+                            agent_id,
+                            provider,
+                            lab_root,
+                        } => {
+                            spawn_slash_scan(
+                                agent_id,
+                                provider,
+                                lab_root,
+                                event_tx.clone(),
+                                repaint_for_thread.clone(),
+                            );
+                        }
                         RuntimeCommand::SetTerminalActive { agent_id, active } => {
                             if let Ok(mut g) = runner.terminal_agents.lock() {
                                 if active {
@@ -497,6 +518,49 @@ fn spawn_usage_refresh(
             agy_models: Vec::new(),
             mcps: Vec::new(),
             claude_stats,
+        });
+        if let Ok(guard) = repaint_ctx.lock() {
+            if let Some(ref ctx) = *guard {
+                ctx.request_repaint();
+            }
+        }
+    });
+}
+
+/// Reads skill and command folders off the UI thread (blocking file IO).
+fn spawn_slash_scan(
+    agent_id: Uuid,
+    provider: Provider,
+    lab_root: std::path::PathBuf,
+    event_tx: mpsc::UnboundedSender<RuntimeEvent>,
+    repaint_ctx: Arc<Mutex<Option<eframe::egui::Context>>>,
+) {
+    tokio::spawn(async move {
+        let Some(home) = directories::UserDirs::new().map(|d| d.home_dir().to_path_buf()) else {
+            tracing::warn!("Slash command scan skipped: no home directory");
+            return;
+        };
+        let scan = tokio::task::spawn_blocking(move || match provider {
+            Provider::Claude => {
+                crate::runtime::slash::scan_claude_commands(&home.join(".claude"), &lab_root)
+            }
+            Provider::Agy => {
+                crate::runtime::slash::scan_agy_commands(&home.join(".gemini/config"), &lab_root)
+            }
+        })
+        .await;
+        let commands = match scan {
+            Ok(commands) => commands,
+            Err(e) => {
+                tracing::error!("Slash command scan failed: {e}");
+                return;
+            }
+        };
+        let _ = event_tx.send(RuntimeEvent::SlashCommandsDiscovered {
+            agent_id,
+            provider,
+            commands,
+            from_cli: false,
         });
         if let Ok(guard) = repaint_ctx.lock() {
             if let Some(ref ctx) = *guard {

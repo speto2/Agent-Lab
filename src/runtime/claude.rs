@@ -279,6 +279,14 @@ pub async fn run_claude_turn(
                                 ParsedStreamItem::RateLimit(rl) => {
                                     let _ = event_tx.send(RuntimeEvent::ClaudeRateLimitUpdated(rl));
                                 }
+                                ParsedStreamItem::SlashCommands(commands) => {
+                                    let _ = event_tx.send(RuntimeEvent::SlashCommandsDiscovered {
+                                        agent_id,
+                                        provider: crate::model::Provider::Claude,
+                                        commands,
+                                        from_cli: true,
+                                    });
+                                }
                                 ParsedStreamItem::FinalResult {
                                     text,
                                     session_id,

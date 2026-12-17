@@ -37,8 +37,12 @@ pub fn build_agy_args(req: &TurnRequest) -> Vec<OsString> {
 
     // agy has no system-prompt flag, so the full system prompt (including any
     // overseer or worker pack) rides on the first prompt of a conversation,
-    // while compact reminders ride on resumed turns when set.
-    let prompt_text = if !has_session && !req.agent.system_prompt.trim().is_empty() {
+    // while compact reminders ride on resumed turns when set. Slash commands
+    // (`raw_prompt`) bypass these headers so `agy -p` expands a leading `/name`.
+    let prompt_text = if req.raw_prompt {
+        req.prompt.clone()
+    } else if (!has_session || req.force_system_prompt) && !req.agent.system_prompt.trim().is_empty()
+    {
         format!(
             "[System Persona & Instructions]\n{}\n\n[User Request]\n{}",
             req.agent.system_prompt.trim(),
@@ -282,6 +286,14 @@ pub async fn run_agy_turn(
                                 }
                                 ParsedStreamItem::RateLimit(rl) => {
                                     let _ = event_tx.send(RuntimeEvent::ClaudeRateLimitUpdated(rl));
+                                }
+                                ParsedStreamItem::SlashCommands(commands) => {
+                                    let _ = event_tx.send(RuntimeEvent::SlashCommandsDiscovered {
+                                        agent_id,
+                                        provider: Provider::Agy,
+                                        commands,
+                                        from_cli: true,
+                                    });
                                 }
                                 ParsedStreamItem::FinalResult {
                                     text,
