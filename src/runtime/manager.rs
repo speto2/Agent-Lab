@@ -40,10 +40,12 @@ pub enum RuntimeCommand {
         agent_id: Uuid,
         active: bool,
     },
-    /// Scan `~/.claude` and the Lab's `.claude` for a Claude agent's skills
-    /// and commands; answers with `RuntimeEvent::SlashCommandsDiscovered`.
+    /// Scan skill and command folders for an agent (`~/.claude` + Lab `.claude`
+    /// for Claude, or `~/.gemini/config` + Lab workspace roots for `agy`);
+    /// answers with `RuntimeEvent::SlashCommandsDiscovered`.
     ScanSlashCommands {
         agent_id: Uuid,
+        provider: Provider,
         lab_root: std::path::PathBuf,
     },
 }
@@ -439,9 +441,14 @@ pub fn spawn_runtime(store: Store, initial_scheduler_enabled: bool) -> RuntimeHa
                         RuntimeCommand::SetSchedulerEnabled(val) => {
                             scheduler_enabled.store(val, Ordering::Relaxed);
                         }
-                        RuntimeCommand::ScanSlashCommands { agent_id, lab_root } => {
+                        RuntimeCommand::ScanSlashCommands {
+                            agent_id,
+                            provider,
+                            lab_root,
+                        } => {
                             spawn_slash_scan(
                                 agent_id,
+                                provider,
                                 lab_root,
                                 event_tx.clone(),
                                 repaint_for_thread.clone(),
@@ -523,6 +530,7 @@ fn spawn_usage_refresh(
 /// Reads skill and command folders off the UI thread (blocking file IO).
 fn spawn_slash_scan(
     agent_id: Uuid,
+    provider: Provider,
     lab_root: std::path::PathBuf,
     event_tx: mpsc::UnboundedSender<RuntimeEvent>,
     repaint_ctx: Arc<Mutex<Option<eframe::egui::Context>>>,
@@ -532,8 +540,13 @@ fn spawn_slash_scan(
             tracing::warn!("Slash command scan skipped: no home directory");
             return;
         };
-        let scan = tokio::task::spawn_blocking(move || {
-            crate::runtime::slash::scan_claude_commands(&home.join(".claude"), &lab_root)
+        let scan = tokio::task::spawn_blocking(move || match provider {
+            Provider::Claude => {
+                crate::runtime::slash::scan_claude_commands(&home.join(".claude"), &lab_root)
+            }
+            Provider::Agy => {
+                crate::runtime::slash::scan_agy_commands(&home.join(".gemini/config"), &lab_root)
+            }
         })
         .await;
         let commands = match scan {
@@ -545,6 +558,7 @@ fn spawn_slash_scan(
         };
         let _ = event_tx.send(RuntimeEvent::SlashCommandsDiscovered {
             agent_id,
+            provider,
             commands,
             from_cli: false,
         });

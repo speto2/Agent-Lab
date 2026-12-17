@@ -10,7 +10,7 @@ A native Linux desktop multi-agent workspace harness written in **Rust (`eframe`
   - **Tool Workbenches**: Code, Shell, Web, Git, Thinking Desk, and Idle Lounge.
 - **Moving Agent Avatars**: Agents smoothly walk to the exact Folder, MCP service, or Tool workbench they are actively using, with live status pills and tether beams.
 - **Floating Inspector & Chat Windows**: Click any avatar to open its draggable window with **Chat**, **Status & Activity**, **Usage & Stats** (including live `agy` 5h/weekly quota bars and Claude local stats), and **Config** tabs.
-- **Slash Commands & Skills in Chat (Claude agents)**: Type `/` in a Claude agent's chat box to pick a skill or command (`/review src/app.rs`). The list comes from the CLI's own session info and from `~/.claude` and the Lab's `.claude` folders. A slash command is sent exactly as typed, so `claude` expands it.
+- **Slash Commands & Skills in Chat (Claude & `agy` agents)**: Type `/` in an agent's chat box to pick a skill or command (`/review src/app.rs`). Claude agents discover commands from the CLI's session init and `~/.claude` + Lab `.claude`; `agy` agents discover skills from workspace `.agents`/`.agent`/`_agents`/`_agent` and `~/.gemini/config` (`skills/` and enabled `plugins/*/skills/`). Slash commands are sent exactly as typed so the CLI expands them.
 - **Cross-Lab Visual Conduits**: Automatically visualizes Shared Folders, Manual Lab Links, and Multi-Agent Workflow Handoffs between Labs, with animated data packets traveling across conduits during handoffs.
 - **Workflows & Night Shift Scheduler**: One-click tasks, interval & 5-field cron schedules, and chained multi-agent handoffs (`{{input}}`, `{{prev.output}}`, `{{step.N.output}}`).
 - **Overseers**:

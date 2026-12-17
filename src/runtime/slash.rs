@@ -1,15 +1,22 @@
-//! Slash commands and skills for Claude agents' chat panels.
+//! Slash commands and skills for Claude and agy agents' chat panels.
 //!
-//! `claude -p` expands `/name args` itself when the prompt starts with the
-//! command, so the app only has to (1) know which names exist, for the
-//! composer's suggestion list, and (2) send such a prompt unchanged, without
-//! the feedback or snapshot headers it normally puts in front of a prompt.
+//! Both `claude -p` and `agy -p` expand `/name args` themselves when the prompt
+//! starts with the command, so the app only has to (1) know which names exist,
+//! for the composer's suggestion list, and (2) send such a prompt unchanged,
+//! without the feedback, snapshot, or persona/reminder headers it normally puts
+//! in front of a prompt.
 //!
-//! Names come from two places: the `system/init` line of every `claude`
-//! stream (`slash_commands` + `skills`, authoritative) and a scan of the skill
-//! and command folders (`~/.claude` and the Lab's `.claude`), which is
-//! available before the first turn and supplies descriptions.
+//! For Claude, names come from two places: the `system/init` line of every
+//! `claude` stream (`slash_commands` + `skills`, authoritative) and a scan of
+//! the skill and command folders (`~/.claude` and the Lab's `.claude`), which
+//! is available before the first turn and supplies descriptions.
+//!
+//! For `agy`, names and descriptions come from scanning workspace customization
+//! folders (`.agents`, `.agent`, `_agents`, `_agent` in the Lab) and global
+//! `~/.gemini/config` (`skills/` and enabled `plugins/*/skills/`), plus any
+//! `init` stream command list if the CLI provides one.
 
+use std::collections::HashMap;
 use std::path::Path;
 
 /// Longest description kept per command (characters).
@@ -194,21 +201,145 @@ pub fn scan_claude_commands(user_claude_dir: &Path, lab_root: &Path) -> Vec<Slas
     out
 }
 
+/// Scans `<lab_root>` workspace customization roots (`.agents`, `.agent`,
+/// `_agents`, `_agent`) and `user_gemini_config_dir` (`~/.gemini/config`) for
+/// `agy` skills (`skills/<dir>/SKILL.md` and enabled `plugins/*/skills/<dir>/SKILL.md`).
+/// Workspace entries win over global entries on a name clash. Unreadable
+/// folders are skipped.
+pub fn scan_agy_commands(
+    user_gemini_config_dir: &Path,
+    lab_root: &Path,
+) -> Vec<SlashCommandInfo> {
+    let mut overrides = read_agy_plugin_overrides(&user_gemini_config_dir.join("settings.json"));
+    // config.json takes precedence over settings.json if both specify a plugin.
+    overrides.extend(read_agy_plugin_overrides(
+        &user_gemini_config_dir.join("config.json"),
+    ));
+    let mut bases: Vec<std::path::PathBuf> = [".agents", ".agent", "_agents", "_agent"]
+        .into_iter()
+        .map(|d| lab_root.join(d))
+        .collect();
+    bases.push(user_gemini_config_dir.to_path_buf());
+
+    let mut out: Vec<SlashCommandInfo> = Vec::new();
+    for base in bases {
+        for found in scan_skills(&base.join("skills"))
+            .into_iter()
+            .chain(scan_agy_plugin_skills(&base.join("plugins"), &overrides))
+        {
+            if !out.iter().any(|c| c.name == found.name) {
+                out.push(found);
+            }
+        }
+    }
+    out
+}
+
+fn read_agy_plugin_overrides(config_path: &Path) -> HashMap<String, bool> {
+    let Some(text) = read_definition(config_path) else {
+        return HashMap::new();
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return HashMap::new();
+    };
+    let Some(plugins) = val.get("plugins").and_then(|v| v.as_object()) else {
+        return HashMap::new();
+    };
+    plugins
+        .iter()
+        .filter_map(|(name, cfg)| {
+            cfg.get("enabled")
+                .and_then(|b| b.as_bool())
+                .map(|enabled| (name.clone(), enabled))
+        })
+        .collect()
+}
+
+fn read_agy_plugin_manifest(plugin_dir: &Path) -> Option<serde_json::Value> {
+    for rel in [
+        "plugin.json",
+        ".antigravity-plugin/plugin.json",
+        ".gemini-plugin/plugin.json",
+    ] {
+        if let Some(text) = read_definition(&plugin_dir.join(rel)) {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) {
+                return Some(val);
+            }
+        }
+    }
+    None
+}
+
+fn is_agy_plugin_enabled(
+    plugin_dir: &Path,
+    dir_name: &str,
+    overrides: &HashMap<String, bool>,
+) -> bool {
+    if let Some(&enabled) = overrides.get(dir_name) {
+        return enabled;
+    }
+    if let Some(manifest) = read_agy_plugin_manifest(plugin_dir) {
+        if let Some(name) = manifest.get("name").and_then(|n| n.as_str()) {
+            if let Some(&enabled) = overrides.get(name) {
+                return enabled;
+            }
+        }
+        if manifest.get("disabled").and_then(|b| b.as_bool()) == Some(true) {
+            return false;
+        }
+    }
+    true
+}
+
+fn scan_agy_plugin_skills(
+    plugins_dir: &Path,
+    overrides: &HashMap<String, bool>,
+) -> Vec<SlashCommandInfo> {
+    let Ok(entries) = std::fs::read_dir(plugins_dir) else {
+        return Vec::new();
+    };
+    let mut dirs: Vec<(String, std::path::PathBuf)> = entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let path = entry.path();
+            if !path.is_dir() {
+                return None;
+            }
+            let name = entry.file_name().to_string_lossy().to_string();
+            Some((name, path))
+        })
+        .collect();
+    dirs.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut out = Vec::new();
+    for (dir_name, path) in dirs {
+        if !is_agy_plugin_enabled(&path, &dir_name, overrides) {
+            continue;
+        }
+        out.extend(scan_skills(&path.join("skills")));
+    }
+    out
+}
+
 fn scan_skills(dir: &Path) -> Vec<SlashCommandInfo> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
-    entries
+    let mut dirs: Vec<(String, std::path::PathBuf)> = entries
         .filter_map(Result::ok)
-        .filter_map(|entry| {
-            let file = entry.path().join("SKILL.md");
+        .map(|entry| (entry.file_name().to_string_lossy().to_string(), entry.path()))
+        .collect();
+    dirs.sort_by(|a, b| a.0.cmp(&b.0));
+
+    dirs.into_iter()
+        .filter_map(|(dir_name, path)| {
+            let file = path.join("SKILL.md");
             let text = read_definition(&file)?;
             let front = parse_frontmatter(&text);
-            let dir_name = entry.file_name().to_string_lossy().to_string();
             let name = front
                 .name
                 .filter(|n| is_command_name(n))
-                .unwrap_or(dir_name);
+                .or_else(|| is_command_name(&dir_name).then_some(dir_name))?;
             Some(SlashCommandInfo {
                 name,
                 description: front.description,
@@ -456,5 +587,120 @@ mod tests {
         assert!(!got[0].is_skill);
         assert_eq!(got[1].name, "greet");
         assert_eq!(got[1].description.as_deref(), Some("lab greet"));
+    }
+
+    #[test]
+    fn scan_agy_reads_workspace_global_and_enabled_plugin_skills() {
+        let root =
+            std::env::temp_dir().join(format!("agentlab-agy-slash-{}", uuid::Uuid::new_v4()));
+        let user = root.join("gemini-config");
+        let lab = root.join("lab");
+        let write = |p: std::path::PathBuf, body: &str| {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, body).unwrap();
+        };
+
+        // Global skill + plugins (one enabled, one disabled via plugin.json,
+        // one disabled via config.json, one re-enabled via config.json).
+        write(
+            user.join("skills/shared/SKILL.md"),
+            "---\ndescription: global shared\n---\n",
+        );
+        write(
+            user.join("skills/global-only/SKILL.md"),
+            "---\nname: global-only\ndescription: >-\n  Global\n  skill\n---\n",
+        );
+        write(
+            user.join("plugins/alpha/plugin.json"),
+            r#"{"name":"alpha"}"#,
+        );
+        write(
+            user.join("plugins/alpha/skills/alpha-skill/SKILL.md"),
+            "---\ndescription: Alpha skill\n---\n",
+        );
+        write(
+            user.join("plugins/beta/plugin.json"),
+            r#"{"name":"beta","disabled":true}"#,
+        );
+        write(
+            user.join("plugins/beta/skills/beta-skill/SKILL.md"),
+            "---\ndescription: Disabled by manifest\n---\n",
+        );
+        write(
+            user.join("plugins/gamma/plugin.json"),
+            r#"{"name":"gamma"}"#,
+        );
+        write(
+            user.join("plugins/gamma/skills/gamma-skill/SKILL.md"),
+            "---\ndescription: Disabled by config\n---\n",
+        );
+        write(
+            user.join("plugins/delta/plugin.json"),
+            r#"{"name":"delta","disabled":true}"#,
+        );
+        write(
+            user.join("plugins/delta/skills/delta-skill/SKILL.md"),
+            "---\ndescription: Re-enabled by config\n---\n",
+        );
+        write(
+            user.join("plugins/epsilon/.antigravity-plugin/plugin.json"),
+            r#"{"name":"epsilon","disabled":true}"#,
+        );
+        write(
+            user.join("plugins/epsilon/skills/epsilon-skill/SKILL.md"),
+            "---\ndescription: Disabled via .antigravity-plugin manifest\n---\n",
+        );
+        write(
+            user.join("config.json"),
+            r#"{"plugins":{"gamma":{"enabled":false},"delta":{"enabled":true}}}"#,
+        );
+
+        #[cfg(unix)]
+        {
+            let target = root.join("external-skill");
+            write(
+                target.join("SKILL.md"),
+                "---\ndescription: Linked skill\n---\n",
+            );
+            std::os::unix::fs::symlink(&target, user.join("skills/linked-skill")).unwrap();
+        }
+
+        // Workspace .agent skill overrides global skill of the same name.
+        write(
+            lab.join(".agent/skills/shared/SKILL.md"),
+            "---\ndescription: workspace shared\n---\n",
+        );
+        // Workspace .agents skill wins over .agent on a clash.
+        write(
+            lab.join(".agents/skills/ws-only/SKILL.md"),
+            "---\ndescription: from .agents\n---\n",
+        );
+        write(
+            lab.join(".agent/skills/ws-only/SKILL.md"),
+            "---\ndescription: from .agent\n---\n",
+        );
+
+        let mut got = scan_agy_commands(&user, &lab);
+        got.sort_by(|a, b| a.name.cmp(&b.name));
+        std::fs::remove_dir_all(&root).ok();
+
+        let summary: Vec<(&str, Option<&str>)> = got
+            .iter()
+            .map(|c| (c.name.as_str(), c.description.as_deref()))
+            .collect();
+        let mut expected = vec![
+            ("alpha-skill", Some("Alpha skill")),
+            ("delta-skill", Some("Re-enabled by config")),
+            ("global-only", Some("Global skill")),
+            ("shared", Some("workspace shared")),
+            ("ws-only", Some("from .agents")),
+        ];
+        #[cfg(unix)]
+        {
+            expected.push(("linked-skill", Some("Linked skill")));
+            expected.sort_by_key(|(name, _)| *name);
+        }
+        assert_eq!(summary, expected);
+        assert!(got.iter().all(|c| c.is_skill));
     }
 }

@@ -85,7 +85,7 @@ pub enum AgentWindowAction {
     JumpToTarget(LogTarget),
     /// Open the Roles & Personalities manager on the requested tab.
     OpenPersonaManager(PresetKind),
-    /// The composer needs this Claude agent's slash commands (folder scan).
+    /// The composer needs this agent's slash commands (folder scan).
     RequestSlashCommands(Uuid),
 }
 
@@ -1416,14 +1416,12 @@ fn show_command_dock(
             // Explicit id: banners above come and go, which would shift an auto id
             // and drop focus/cursor mid-typing. Bounded vertical ScrollArea prevents
             // multi-line pastes from stretching the floating window.
-            // Slash command suggestions (Claude agents): keys are handled
-            // before the text field so Enter/Tab/arrows/Escape act on the list.
-            let is_claude = agent.provider == crate::model::Provider::Claude;
-            if is_claude && slash_commands.is_empty() && win_state.prompt_draft.starts_with('/') {
+            // Slash command suggestions: keys are handled before the text
+            // field so Enter/Tab/arrows/Escape act on the list.
+            if slash_commands.is_empty() && win_state.prompt_draft.starts_with('/') {
                 actions.push(AgentWindowAction::RequestSlashCommands(agent.id));
             }
-            let popup_open = is_claude
-                && was_focused
+            let popup_open = was_focused
                 && !slash_popup::visible_matches(
                     slash_commands,
                     &win_state.prompt_draft,
@@ -1447,17 +1445,10 @@ fn show_command_dock(
             if let Some(name) = &accepted {
                 win_state.prompt_draft = format!("/{name} ");
             }
-            let hint = if is_claude {
-                format!(
-                    "Message {}... (Enter to send, Shift+Enter for newline, / for skills)",
-                    agent.name
-                )
-            } else {
-                format!(
-                    "Message {}... (Enter to send, Shift+Enter for newline)",
-                    agent.name
-                )
-            };
+            let hint = format!(
+                "Message {}... (Enter to send, Shift+Enter for newline, / for skills)",
+                agent.name
+            );
 
             let resp = egui::ScrollArea::vertical()
                 .id_salt(("composer_scroll", agent.id))
@@ -1485,7 +1476,7 @@ fn show_command_dock(
                 &win_state.prompt_draft,
                 &win_state.slash_popup,
             );
-            if is_claude && (resp.has_focus() || was_focused) && !visible.is_empty() {
+            if (resp.has_focus() || was_focused) && !visible.is_empty() {
                 slash_popup::keep_keys_in_field(ui.ctx(), resp.id);
                 let anchor = resp.rect.left_top() - egui::vec2(9.0, 8.0);
                 if let Some(name) = slash_popup::show(

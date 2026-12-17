@@ -26,6 +26,13 @@ pub struct TurnRequest {
     /// Optional compact worker-reporting reminder re-injected on resumed `agy`
     /// worker chat turns (where the app parses `ReportToOverseer` blocks).
     pub worker_reminder: Option<String>,
+    /// When `true`, send `prompt` to the CLI with no adapter-added headers
+    /// (used for `agy` slash commands so `-p` receives a leading `/name`).
+    pub raw_prompt: bool,
+    /// When `true`, inject `[System Persona & Instructions]` on a resumed `agy`
+    /// turn (used when the first turn of a fresh session was a `raw_prompt`
+    /// slash command and therefore skipped the initial system prompt).
+    pub force_system_prompt: bool,
 }
 
 impl TurnRequest {
@@ -135,10 +142,11 @@ pub enum RuntimeEvent {
         workflow_name: String,
     },
     LabGitStatusesUpdated(HashMap<Uuid, LabGitStatus>),
-    /// Slash commands and skills available to a Claude agent, from its
-    /// stream's `system/init` line (`from_cli`) or a folder scan.
+    /// Slash commands and skills available to an agent, from its stream's
+    /// init line (`from_cli`) or a folder scan.
     SlashCommandsDiscovered {
         agent_id: Uuid,
+        provider: Provider,
         commands: Vec<crate::runtime::slash::SlashCommandInfo>,
         from_cli: bool,
     },
@@ -161,7 +169,7 @@ pub enum ParsedStreamItem {
     },
     PermissionBlocked(String),
     RateLimit(ClaudeRateLimitWindow),
-    /// Commands listed by a Claude `system/init` line.
+    /// Commands listed by a CLI `init` line.
     SlashCommands(Vec<crate::runtime::slash::SlashCommandInfo>),
     FinalResult {
         text: Option<String>,
@@ -574,7 +582,12 @@ pub fn parse_stream_json_line(line: &str) -> Vec<ParsedStreamItem> {
     if let Some(event_kind) = v.get("event").and_then(|x| x.as_str()) {
         match event_kind {
             "init" => {
-                // conversation_id already captured above
+                // conversation_id already captured above; forward any command list if present.
+                let target = v.get("init").filter(|o| o.is_object()).unwrap_or(&v);
+                let commands = crate::runtime::slash::commands_from_init(target);
+                if !commands.is_empty() {
+                    items.push(ParsedStreamItem::SlashCommands(commands));
+                }
             }
             "step_update" => {
                 if let Some(su) = v.get("step_update") {

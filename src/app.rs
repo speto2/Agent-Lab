@@ -48,14 +48,14 @@ fn log_db<E: std::fmt::Display>(what: &str, res: Result<(), E>) {
     }
 }
 
-/// Whether a chat prompt goes to the CLI exactly as typed: a Claude agent's
-/// slash command must be first in the prompt for `claude -p` to expand it,
-/// so no feedback or snapshot header may go in front of it.
+/// Whether a chat prompt goes to the CLI exactly as typed: both `claude -p`
+/// and `agy -p` only expand a slash command when it is first in the prompt,
+/// so no feedback, snapshot, or persona/reminder header may go in front of it.
 ///
-/// Only the CLI's own list includes built-ins (`/compact`) and plugin
-/// commands; with a folder scan alone, any command-shaped name counts.
+/// Only the CLI's own list includes built-ins (`/compact`, `/plan`, ...) and
+/// non-folder commands; with a folder scan alone, any command-shaped name counts.
 pub fn sends_prompt_unchanged(
-    agent: &AgentConfig,
+    _agent: &AgentConfig,
     prompt: &str,
     catalog: Option<&SlashCatalog>,
 ) -> bool {
@@ -63,7 +63,7 @@ pub fn sends_prompt_unchanged(
         .filter(|c| c.from_cli)
         .map(|c| c.commands.as_slice())
         .unwrap_or_default();
-    agent.provider == crate::model::Provider::Claude && slash_invocation(prompt, known).is_some()
+    slash_invocation(prompt, known).is_some()
 }
 
 /// The agent a runtime event is about, or `None` for global events.
@@ -233,10 +233,14 @@ pub struct AgentLabApp {
     terminals: HashMap<Uuid, TerminalSession>,
     /// Terminals whose exit was already reported to the runtime and the chat.
     terminal_exit_seen: HashSet<Uuid>,
-    /// Slash commands and skills per Claude agent (chat composer suggestions).
+    /// Slash commands and skills per agent (chat composer suggestions).
     slash_catalogs: HashMap<Uuid, SlashCatalog>,
     /// Agents whose skill folders were already scanned (or are being scanned).
     slash_scan_requested: HashSet<Uuid>,
+    /// `agy` agents whose first turn was a `raw_prompt` slash command and
+    /// therefore still need `[System Persona & Instructions]` on their next
+    /// normal turn.
+    agy_persona_pending: HashSet<Uuid>,
     lab_dialog: Option<LabDialogState>,
     add_agent_dialog: Option<AddAgentDialogState>,
     connect_labs_dialog: Option<ConnectLabsDialogState>,
@@ -358,6 +362,7 @@ impl AgentLabApp {
             terminal_exit_seen: HashSet::new(),
             slash_catalogs: HashMap::new(),
             slash_scan_requested: HashSet::new(),
+            agy_persona_pending: HashSet::new(),
             lab_dialog: None,
             add_agent_dialog: None,
             connect_labs_dialog: None,
@@ -919,14 +924,18 @@ impl AgentLabApp {
                 }
                 RuntimeEvent::SlashCommandsDiscovered {
                     agent_id,
+                    provider,
                     commands,
                     from_cli,
                 } => {
-                    // Drop results for deleted agents, and folder scans that
-                    // were made stale by a lab/provider change meanwhile.
-                    let known_agent = self.agents.iter().any(|a| a.id == agent_id);
+                    // Drop results for deleted agents, provider switches, and
+                    // folder scans made stale by a lab/provider change meanwhile.
+                    let provider_matches = self
+                        .agents
+                        .iter()
+                        .any(|a| a.id == agent_id && a.provider == provider);
                     let scan_current = from_cli || self.slash_scan_requested.contains(&agent_id);
-                    if !known_agent || !scan_current {
+                    if !provider_matches || !scan_current {
                         continue;
                     }
                     let merged = self
@@ -1011,6 +1020,7 @@ impl AgentLabApp {
         self.reply_offsets.remove(&agent_id);
         self.slash_catalogs.remove(&agent_id);
         self.slash_scan_requested.remove(&agent_id);
+        self.agy_persona_pending.remove(&agent_id);
         self.action_log.retain(|e| e.actor != agent_id);
         self.auto_watch.forget_agent(agent_id);
     }
@@ -1167,11 +1177,12 @@ impl AgentLabApp {
         // before the request; the stored chat message keeps the raw prompt.
         // The knowledge pack rides on a per-turn copy of the system prompt.
         let mut agent = agent;
-        // A Claude slash command must reach the CLI first in the prompt or it
-        // is not expanded, so it goes out unchanged; pending feedback waits
-        // for the next normal turn. (agy agents keep the headers for now.)
+        // A slash command must reach the CLI first in the prompt or it is not
+        // expanded, so it goes out unchanged; pending feedback waits for the
+        // next normal turn, and `agy` skips its persona/reminder prefix too.
         let catalog = self.slash_catalogs.get(&agent_id);
-        let prompt = if sends_prompt_unchanged(&agent, &prompt, catalog) {
+        let raw_prompt = sends_prompt_unchanged(&agent, &prompt, catalog);
+        let prompt = if raw_prompt {
             prompt
         } else if agent.is_overseer() {
             let feedback = self
@@ -1207,6 +1218,19 @@ impl AgentLabApp {
         );
         let behavior_reminder =
             crate::overseer::knowledge::active_behavior_reminder(&agent, &self.custom_presets);
+        let has_session = agent.session_id.as_deref().is_some_and(|s| !s.is_empty());
+        let force_system_prompt = if agent.provider == crate::model::Provider::Agy {
+            if raw_prompt {
+                if !has_session && !agent.system_prompt.trim().is_empty() {
+                    self.agy_persona_pending.insert(agent_id);
+                }
+                false
+            } else {
+                self.agy_persona_pending.remove(&agent_id)
+            }
+        } else {
+            false
+        };
 
         self.runtime.send(RuntimeCommand::SendPrompt {
             req: Box::new(TurnRequest {
@@ -1219,18 +1243,18 @@ impl AgentLabApp {
                 is_workflow: false,
                 behavior_reminder,
                 worker_reminder,
+                raw_prompt,
+                force_system_prompt,
             }),
         });
     }
 
-    /// Starts one folder scan of a Claude agent's skills and commands.
+    /// Starts one folder scan of an agent's skills and commands.
     fn request_slash_scan(&mut self, agent_id: Uuid) {
         let Some(agent) = self.agents.iter().find(|a| a.id == agent_id) else {
             return;
         };
-        if agent.provider != crate::model::Provider::Claude
-            || !self.slash_scan_requested.insert(agent_id)
-        {
+        if !self.slash_scan_requested.insert(agent_id) {
             return;
         }
         let Some(lab) = self.labs.iter().find(|l| l.id == agent.lab_id) else {
@@ -1238,6 +1262,7 @@ impl AgentLabApp {
         };
         self.runtime.send(RuntimeCommand::ScanSlashCommands {
             agent_id,
+            provider: agent.provider,
             lab_root: lab.root_path.clone(),
         });
     }
@@ -1285,6 +1310,8 @@ impl AgentLabApp {
             is_workflow: false,
             behavior_reminder,
             worker_reminder: None,
+            raw_prompt: false,
+            force_system_prompt: false,
         };
 
         let has_session = agent.session_id.as_deref().is_some_and(|s| !s.is_empty());
@@ -1856,6 +1883,7 @@ impl eframe::App for AgentLabApp {
                     log_db("clear messages", self.store.clear_messages(agent_id));
                     self.messages.insert(agent_id, Vec::new());
                     self.statuses.insert(agent_id, AgentStatus::Idle);
+                    self.agy_persona_pending.remove(&agent_id);
                 }
                 AgentWindowAction::SaveConfig(updated) => {
                     let updated = *updated;
@@ -1881,6 +1909,7 @@ impl eframe::App for AgentLabApp {
                     if commands_stale {
                         self.slash_catalogs.remove(&updated_id);
                         self.slash_scan_requested.remove(&updated_id);
+                        self.agy_persona_pending.remove(&updated_id);
                     }
                 }
                 AgentWindowAction::RequestSlashCommands(agent_id) => {
@@ -1961,13 +1990,21 @@ impl eframe::App for AgentLabApp {
                 Some(LabDialogAction::SaveLab(draft)) => {
                     let existing = self.labs.iter().find(|l| l.id == draft.id);
                     let is_new = existing.is_none();
+                    let old_root = existing.map(|l| l.root_path.clone());
                     let lab = merge_saved_lab(existing, draft, dialog.auto_watch_baseline);
+                    let root_changed = old_root.as_ref().is_some_and(|r| *r != lab.root_path);
                     log_db("save lab", self.store.upsert_lab(&lab));
                     let lab_id = lab.id;
                     if let Some(existing) = self.labs.iter_mut().find(|l| l.id == lab.id) {
                         *existing = lab;
                     } else {
                         self.labs.push(lab);
+                    }
+                    if root_changed {
+                        for agent in self.agents.iter().filter(|a| a.lab_id == lab_id) {
+                            self.slash_catalogs.remove(&agent.id);
+                            self.slash_scan_requested.remove(&agent.id);
+                        }
                     }
                     if is_new {
                         self.create_lab_overseer(

@@ -1,5 +1,5 @@
-//! Slash commands in a Claude agent's chat panel: which prompts go to the CLI
-//! unchanged, and how the composer's suggestion list reacts to keys.
+//! Slash commands in an agent's chat panel (Claude and agy): which prompts go
+//! to the CLI unchanged, and how the composer's suggestion list reacts to keys.
 
 use agent_lab::app::sends_prompt_unchanged;
 use agent_lab::model::{AgentConfig, AgentStatus, AgentUsageStats, Lab, Provider};
@@ -71,14 +71,31 @@ fn claude_overseer_slash_command_skips_the_snapshot_headers() {
 }
 
 #[test]
-fn agy_prompts_keep_their_headers() {
+fn agy_slash_command_is_sent_unchanged() {
     let lab = Lab::new("Lab", PathBuf::from("/tmp"), [0.0, 0.0]);
     let agy = AgentConfig::new(lab.id, "A", "Worker", Provider::Agy);
+    let scanned = SlashCatalog::default().merged(&known(), false);
+    assert!(sends_prompt_unchanged(
+        &agy,
+        "/review src/app.rs",
+        Some(&scanned)
+    ));
+    // Built-in slash commands pass when only a folder scan is present.
+    assert!(sends_prompt_unchanged(&agy, "/compact", Some(&scanned)));
+    assert!(sends_prompt_unchanged(&agy, "/plan", None));
     assert!(!sends_prompt_unchanged(
         &agy,
-        "/review",
-        Some(&cli_catalog())
+        "/home/me/file is broken",
+        Some(&scanned)
     ));
+    assert!(!sends_prompt_unchanged(
+        &agy,
+        "please /review",
+        Some(&scanned)
+    ));
+
+    let lo = AgentConfig::new_lab_overseer(lab.id, Provider::Agy);
+    assert!(sends_prompt_unchanged(&lo, "/plan", Some(&scanned)));
 }
 
 fn key(k: egui::Key) -> egui::Event {
@@ -213,7 +230,7 @@ fn enter_on_a_fully_typed_name_sends_and_escape_closes_the_list() {
 }
 
 #[test]
-fn claude_composer_asks_for_a_scan_when_no_commands_are_known() {
+fn composer_asks_for_a_scan_when_no_commands_are_known() {
     let lab = Lab::new("Lab", PathBuf::from("/tmp"), [0.0, 0.0]);
     let claude = AgentConfig::new(lab.id, "C", "Worker", Provider::Claude);
     let mut state = chat_state("/");
@@ -225,9 +242,23 @@ fn claude_composer_asks_for_a_scan_when_no_commands_are_known() {
     let agy = AgentConfig::new(lab.id, "A", "Worker", Provider::Agy);
     let mut state = chat_state("/");
     let actions = drive_composer(&agy, &lab, &mut state, &[], &[]);
-    assert!(!actions
+    assert!(actions
         .iter()
-        .any(|a| matches!(a, AgentWindowAction::RequestSlashCommands(_))));
+        .any(|a| matches!(a, AgentWindowAction::RequestSlashCommands(id) if *id == agy.id)));
+}
+
+#[test]
+fn agy_composer_accepts_and_sends_slash_skill() {
+    let lab = Lab::new("Lab", PathBuf::from("/tmp"), [0.0, 0.0]);
+    let agy = AgentConfig::new(lab.id, "A", "Worker", Provider::Agy);
+    let mut state = chat_state("/rev");
+
+    let actions = drive_composer(&agy, &lab, &mut state, &known(), &[egui::Key::Tab]);
+    assert!(sent_prompts(&actions).is_empty(), "Tab must not send");
+    assert_eq!(state.prompt_draft, "/review ");
+
+    let actions = drive_composer(&agy, &lab, &mut state, &known(), &[egui::Key::Enter]);
+    assert_eq!(sent_prompts(&actions), vec!["/review".to_string()]);
 }
 
 #[test]

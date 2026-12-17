@@ -452,3 +452,21 @@ fn non_init_system_lines_yield_no_command_list() {
         .iter()
         .any(|i| matches!(i, ParsedStreamItem::SlashCommands(_))));
 }
+
+#[test]
+fn parses_agy_init_slash_commands_and_skills_if_present() {
+    let nested = r#"{"event":"init","conversation_id":"conv-9","init":{"slash_commands":["plan","ponytail"],"skills":["ponytail"]}}"#;
+    let items = parse_stream_json_line(nested);
+    let commands = items
+        .iter()
+        .find_map(|i| match i {
+            ParsedStreamItem::SlashCommands(c) => Some(c.clone()),
+            _ => None,
+        })
+        .expect("nested agy init yields command list");
+    let names: Vec<(&str, bool)> = commands
+        .iter()
+        .map(|c| (c.name.as_str(), c.is_skill))
+        .collect();
+    assert_eq!(names, vec![("plan", false), ("ponytail", true)]);
+}

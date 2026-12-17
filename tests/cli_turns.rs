@@ -30,6 +30,8 @@ fn request(provider: Provider, root: PathBuf) -> TurnRequest {
         is_workflow: false,
         behavior_reminder: None,
         worker_reminder: None,
+        raw_prompt: false,
+        force_system_prompt: false,
     }
 }
 
@@ -793,4 +795,35 @@ fn agy_worker_gets_pack_on_first_turn_and_reminder_on_resumed_turns() {
     let p_prompt = strings(&build_agy_args(&plain_resumed)).pop().unwrap();
     assert!(p_prompt.starts_with("[Agent Lab]\n"), "{p_prompt}");
     assert!(p_prompt.ends_with("[User Request]\ndo the thing"));
+}
+
+#[test]
+fn agy_raw_prompt_skips_persona_and_reminder_headers() {
+    // Fresh session: skips [System Persona & Instructions] so `/skill` stays first.
+    let mut first = request(Provider::Agy, PathBuf::from("/tmp"));
+    first.agent.system_prompt = "Be terse.".into();
+    first.prompt = "/impeccable polish the header".into();
+    first.raw_prompt = true;
+    let args = strings(&build_agy_args(&first));
+    assert_eq!(args.last().unwrap(), "/impeccable polish the header");
+
+    // Resumed session: skips [Active Role & Personality] and [Agent Lab] reminders.
+    let mut resumed = first;
+    resumed.agent.session_id = Some("conv-42".into());
+    resumed.behavior_reminder = Some("Stay sharp.".into());
+    resumed.worker_reminder = Some("Report to LO.".into());
+    let args = strings(&build_agy_args(&resumed));
+    assert!(has_pair(&args, "--conversation", "conv-42"));
+    assert_eq!(args.last().unwrap(), "/impeccable polish the header");
+
+    // Next normal turn with force_system_prompt injects [System Persona & Instructions]
+    // even though the conversation is now resumed.
+    let mut next_normal = resumed;
+    next_normal.prompt = "now review the changes".into();
+    next_normal.raw_prompt = false;
+    next_normal.force_system_prompt = true;
+    let args = strings(&build_agy_args(&next_normal));
+    let prompt = args.last().unwrap();
+    assert!(prompt.starts_with("[System Persona & Instructions]\nBe terse."));
+    assert!(prompt.ends_with("[User Request]\nnow review the changes"));
 }
