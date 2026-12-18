@@ -1,7 +1,8 @@
 //! Slash commands in an agent's chat panel (Claude and agy): which prompts go
 //! to the CLI unchanged, and how the composer's suggestion list reacts to keys.
 
-use agent_lab::app::sends_prompt_unchanged;
+use agent_lab::app::{agy_persona_step, sends_prompt_unchanged};
+use agent_lab::db::Store;
 use agent_lab::model::{AgentConfig, AgentStatus, AgentUsageStats, Lab, Provider};
 use agent_lab::runtime::slash::{SlashCatalog, SlashCommandInfo};
 use agent_lab::ui::agent_window::{
@@ -64,6 +65,27 @@ fn folder_scan_alone_does_not_hide_builtin_commands() {
 }
 
 #[test]
+fn folder_scan_rejects_unknown_command_shaped_words() {
+    let lab = Lab::new("Lab", PathBuf::from("/tmp"), [0.0, 0.0]);
+    let scanned = SlashCatalog::default().merged(&known(), false);
+    for provider in [Provider::Claude, Provider::Agy] {
+        let agent = AgentConfig::new(lab.id, "A", "Worker", provider);
+        assert!(!sends_prompt_unchanged(
+            &agent,
+            "/etc is broken",
+            Some(&scanned)
+        ));
+        assert!(sends_prompt_unchanged(&agent, "/review x", Some(&scanned)));
+        // An empty scan says nothing: command-shaped names still pass.
+        assert!(sends_prompt_unchanged(
+            &agent,
+            "/etc is broken",
+            Some(&SlashCatalog::default())
+        ));
+    }
+}
+
+#[test]
 fn claude_overseer_slash_command_skips_the_snapshot_headers() {
     let lab = Lab::new("Lab", PathBuf::from("/tmp"), [0.0, 0.0]);
     let lo = AgentConfig::new_lab_overseer(lab.id, Provider::Claude);
@@ -80,8 +102,10 @@ fn agy_slash_command_is_sent_unchanged() {
         "/review src/app.rs",
         Some(&scanned)
     ));
-    // Built-in slash commands pass when only a folder scan is present.
+    // Known built-ins pass when only a folder scan is present.
     assert!(sends_prompt_unchanged(&agy, "/compact", Some(&scanned)));
+    assert!(sends_prompt_unchanged(&agy, "/usage", Some(&scanned)));
+    assert!(!sends_prompt_unchanged(&agy, "/etc", Some(&scanned)));
     assert!(sends_prompt_unchanged(&agy, "/plan", None));
     assert!(!sends_prompt_unchanged(
         &agy,
@@ -96,6 +120,47 @@ fn agy_slash_command_is_sent_unchanged() {
 
     let lo = AgentConfig::new_lab_overseer(lab.id, Provider::Agy);
     assert!(sends_prompt_unchanged(&lo, "/plan", Some(&scanned)));
+}
+
+#[test]
+fn agy_raw_slash_first_turn_defers_persona_to_next_normal_turn() {
+    // Fresh session, persona set, raw slash first: persona owed, not forced.
+    let (force, pending) = agy_persona_step(true, false, true, false);
+    assert!(!force && pending);
+    // Another raw slash on the now-bound session keeps it owed.
+    let (force, pending) = agy_persona_step(true, true, true, pending);
+    assert!(!force && pending);
+    // Next normal turn forces the persona and clears the debt.
+    let (force, pending) = agy_persona_step(false, true, true, pending);
+    assert!(force && !pending);
+    // Later normal turns do not force it again.
+    assert_eq!(agy_persona_step(false, true, true, pending), (false, false));
+    // No persona configured, or a resumed session: nothing owed.
+    assert_eq!(agy_persona_step(true, false, false, false), (false, false));
+    assert_eq!(agy_persona_step(true, true, true, false), (false, false));
+}
+
+#[test]
+fn agy_persona_debt_survives_reopening_the_store() {
+    let path = std::env::temp_dir().join(format!("agentlab-persona-{}.db", uuid::Uuid::new_v4()));
+    let lab = Lab::new("Lab", PathBuf::from("/tmp"), [0.0, 0.0]);
+    let agy = AgentConfig::new(lab.id, "A", "Worker", Provider::Agy);
+    {
+        let store = Store::open(&path).unwrap();
+        store.upsert_lab(&lab).unwrap();
+        store.upsert_agent(&agy).unwrap();
+        assert!(!store.agy_persona_pending(agy.id));
+        store.set_agy_persona_pending(agy.id, true).unwrap();
+    }
+    let store = Store::open(&path).unwrap();
+    assert!(store.agy_persona_pending(agy.id));
+    store.set_agy_persona_pending(agy.id, false).unwrap();
+    assert!(!store.agy_persona_pending(agy.id));
+    store.set_agy_persona_pending(agy.id, true).unwrap();
+    store.delete_agent(agy.id).unwrap();
+    assert!(!store.agy_persona_pending(agy.id));
+    drop(store);
+    std::fs::remove_file(&path).ok();
 }
 
 fn key(k: egui::Key) -> egui::Event {
@@ -227,6 +292,34 @@ fn enter_on_a_fully_typed_name_sends_and_escape_closes_the_list() {
         &[egui::Key::Escape, egui::Key::Enter],
     );
     assert_eq!(sent_prompts(&actions), vec!["/re".to_string()]);
+}
+
+#[test]
+fn arrow_up_wraps_to_the_last_suggestion() {
+    let lab = Lab::new("Lab", PathBuf::from("/tmp"), [0.0, 0.0]);
+    let agent = AgentConfig::new(lab.id, "C", "Worker", Provider::Claude);
+    let mut state = chat_state("/");
+    let actions = drive_composer(
+        &agent,
+        &lab,
+        &mut state,
+        &known(),
+        &[egui::Key::ArrowUp, egui::Key::Enter],
+    );
+    assert!(sent_prompts(&actions).is_empty());
+    assert_eq!(state.prompt_draft, "/review ");
+}
+
+#[test]
+fn escaped_list_reopens_once_the_draft_changes() {
+    let lab = Lab::new("Lab", PathBuf::from("/tmp"), [0.0, 0.0]);
+    let agent = AgentConfig::new(lab.id, "C", "Worker", Provider::Claude);
+    let mut state = chat_state("/p");
+    let _ = drive_composer(&agent, &lab, &mut state, &known(), &[egui::Key::Escape]);
+    state.prompt_draft = "/pl".to_string();
+    let actions = drive_composer(&agent, &lab, &mut state, &known(), &[egui::Key::Tab]);
+    assert!(sent_prompts(&actions).is_empty());
+    assert_eq!(state.prompt_draft, "/plan ");
 }
 
 #[test]

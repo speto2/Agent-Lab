@@ -285,6 +285,7 @@ pub async fn run_claude_turn(
                                         provider: crate::model::Provider::Claude,
                                         commands,
                                         from_cli: true,
+                                        scan_id: None,
                                     });
                                 }
                                 ParsedStreamItem::FinalResult {

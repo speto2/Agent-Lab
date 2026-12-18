@@ -19,9 +19,28 @@ use chrono::{Duration, Utc};
 use eframe::egui;
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::{Mutex, MutexGuard};
+
+/// The theme config, palette and `AppSettings` live in process-wide statics
+/// (`ui::theme`), and every render reads them. Tests that render or change
+/// them hold this lock, so a parallel test cannot swap density, fonts or
+/// colors mid-frame. Taking it resets the theme to defaults, so state left by
+/// a test (even one that panicked) does not leak into the next.
+static THEME_LOCK: Mutex<()> = Mutex::new(());
+
+fn theme_guard() -> MutexGuard<'static, ()> {
+    let guard = THEME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    theme::apply_all(
+        &egui::Context::default(),
+        &ThemeConfig::default(),
+        &AppSettings::default(),
+    );
+    guard
+}
 
 #[test]
 fn agent_usage_tab_and_top_bar_render_finite_geometry_without_panicking() {
+    let _theme = theme_guard();
     let lab = Lab::new("Test Lab", PathBuf::from("/tmp"), [40.0, 40.0]);
     let agy_agent = AgentConfig::new(lab.id, "Nova", "Researcher", Provider::Agy);
     let claude_agent = AgentConfig::new(lab.id, "Atlas", "Engineer", Provider::Claude);
@@ -236,6 +255,7 @@ fn default_observatory_void_theme_meets_brief_and_wcag_aa_without_glare() {
 
 #[test]
 fn theme_config_persists_in_sqlite_and_renders_canvas_sidebar_and_dialog() {
+    let _theme = theme_guard();
     let store = Store::open_in_memory().expect("in-memory sqlite store");
     let custom = ThemeConfig::phosphor_crt();
     let raw = serde_json::to_string(&custom).unwrap();
@@ -274,7 +294,17 @@ fn theme_config_persists_in_sqlite_and_renders_canvas_sidebar_and_dialog() {
         };
         let full_output = ctx.run(raw_input, |ctx| {
             let _ = show_top_bar(
-                ctx, true, false, false, true, true, &statuses, None, None, &[], 0,
+                ctx,
+                true,
+                false,
+                false,
+                true,
+                true,
+                &statuses,
+                None,
+                None,
+                &[],
+                0,
             );
             let _ = show_sidebar(ctx, &labs, &agents, &statuses, &[], &[]);
             let _ = show_settings_panel(
@@ -323,6 +353,7 @@ fn theme_config_persists_in_sqlite_and_renders_canvas_sidebar_and_dialog() {
 
 #[test]
 fn settings_panel_replaces_theme_button_and_persists_typography_and_colors() {
+    let _theme = theme_guard();
     // 1. Legacy ThemeConfig JSON without new semantic color fields deserializes cleanly.
     let legacy_json = r#"{
         "preset_name": "Observatory Void",
@@ -363,13 +394,26 @@ fn settings_panel_replaces_theme_button_and_persists_typography_and_colors() {
     let mono_size = ctx.style().text_styles[&egui::TextStyle::Monospace].size;
     assert_eq!(body_size, 16.0);
     assert_eq!(mono_size, 13.0);
-    assert_eq!(theme::palette().accent_brand, egui::Color32::from_rgb(80, 210, 140));
+    assert_eq!(
+        theme::palette().accent_brand,
+        egui::Color32::from_rgb(80, 210, 140)
+    );
 
     // 3. Top bar has "Settings" button and no standalone "Theme" button.
     let statuses = HashMap::new();
     let top_texts = frame_texts(&ctx, |ctx| {
         let _ = show_top_bar(
-            ctx, true, false, false, false, false, &statuses, None, None, &[], 0,
+            ctx,
+            true,
+            false,
+            false,
+            false,
+            false,
+            &statuses,
+            None,
+            None,
+            &[],
+            0,
         );
     });
     assert!(top_texts.iter().any(|t| t == "Settings"), "{top_texts:?}");
@@ -450,6 +494,7 @@ fn drag_lab_header_with_optional_window_on_top(window_on_top: bool) -> [f32; 2] 
 
 #[test]
 fn pressing_a_window_over_a_lab_header_does_not_drag_the_lab() {
+    let _theme = theme_guard();
     // Sanity: without a window the header press drags the lab.
     let moved = drag_lab_header_with_optional_window_on_top(false);
     assert!(
@@ -616,6 +661,7 @@ fn repeated_tool_started_for_same_call_id_updates_one_record() {
 
 #[test]
 fn rich_canvas_renders_expanded_and_collapsed_labs_across_zoom_levels() {
+    let _theme = theme_guard();
     use agent_lab::model::{DiscoveredMcp, LabGitStatus, McpStatus, StationKind, TurnUsage};
 
     let ctx = egui::Context::default();
@@ -677,7 +723,7 @@ fn rich_canvas_renders_expanded_and_collapsed_labs_across_zoom_levels() {
         status: McpStatus::Connected,
         endpoint: "https://mcp.context7.com/mcp".to_string(),
     }];
-    sim.step(0.05, &labs, &agents, &statuses, &mcps, &[]);
+    sim.step(0.05, &labs, &agents, &statuses);
 
     let mut usage_stats = HashMap::new();
     let mut st = AgentUsageStats::empty(nova.id);
@@ -855,7 +901,10 @@ fn resize_edge_hit_testing_and_auto_fit_sizing_behave_as_specified() {
     let skills = vec!["impeccable".to_string(), "ponytail".to_string()];
     let crowded = compute_lab_auto_fit_size(&lab, &[], &[], &mcps, &skills);
     assert!(crowded[0] > minimal[0], "width should grow with skills");
-    assert!(crowded[1] > minimal[1], "height should grow with folders/MCPs/skills");
+    assert!(
+        crowded[1] > minimal[1],
+        "height should grow with folders/MCPs/skills"
+    );
     assert_eq!(crowded[0] % 32.0, 0.0);
     assert_eq!(crowded[1] % 32.0, 0.0);
 }
@@ -885,7 +934,10 @@ fn saving_config_keeps_agent_kind_and_overseer_lab() {
     let worker = AgentConfig::new(lab_a.id, "W", "r", Provider::Agy);
     let mut moved = worker.clone();
     moved.lab_id = lab_b.id;
-    assert_eq!(merge_saved_agent(&worker, moved, None, &labs).lab_id, lab_b.id);
+    assert_eq!(
+        merge_saved_agent(&worker, moved, None, &labs).lab_id,
+        lab_b.id
+    );
 }
 
 #[test]
@@ -898,11 +950,15 @@ fn saving_config_never_moves_a_worker_into_the_command_lab() {
     let worker = AgentConfig::new(lab_a.id, "W", "r", Provider::Agy);
     let mut moved = worker.clone();
     moved.lab_id = cmd.id;
-    assert_eq!(merge_saved_agent(&worker, moved, None, &labs).lab_id, lab_a.id);
+    assert_eq!(
+        merge_saved_agent(&worker, moved, None, &labs).lab_id,
+        lab_a.id
+    );
 }
 
 #[test]
 fn dialogs_default_to_standard_labs_and_linked_dirs_skip_the_command_lab() {
+    let _theme = theme_guard();
     use agent_lab::model::{LabLink, LinkKind};
     use agent_lab::runtime::scheduler::resolve_linked_dirs;
     use agent_lab::ui::lab_dialog::ConnectLabsDialogState;
@@ -960,6 +1016,7 @@ fn frame_texts(ctx: &egui::Context, mut ui_fn: impl FnMut(&egui::Context)) -> Ve
 
 #[test]
 fn actions_tab_lists_pending_applied_and_rejected_items_with_approve_buttons() {
+    let _theme = theme_guard();
     use agent_lab::overseer::actions::OverseerAction;
     use agent_lab::overseer::log::{ActionLogEntry, ActionStatus};
 
@@ -1056,6 +1113,7 @@ fn actions_tab_lists_pending_applied_and_rejected_items_with_approve_buttons() {
 
 #[test]
 fn command_lab_dialog_has_global_auto_watch_and_no_delete_button() {
+    let _theme = theme_guard();
     use agent_lab::ui::lab_dialog::{show_lab_dialog, LabDialogState};
 
     let ctx = egui::Context::default();
@@ -1066,7 +1124,10 @@ fn command_lab_dialog_has_global_auto_watch_and_no_delete_button() {
     })
     .join("\n");
     assert!(!texts.contains("Delete Lab"), "{texts}");
-    assert!(texts.contains("Lab Overseer auto-watch (global default)"), "{texts}");
+    assert!(
+        texts.contains("Lab Overseer auto-watch (global default)"),
+        "{texts}"
+    );
 
     let ctx = egui::Context::default();
     let lab = Lab::new("A", PathBuf::from("/tmp"), [0.0, 0.0]);
@@ -1082,18 +1143,39 @@ fn command_lab_dialog_has_global_auto_watch_and_no_delete_button() {
 
 #[test]
 fn top_bar_shows_the_pending_approval_count() {
+    let _theme = theme_guard();
     let ctx = egui::Context::default();
     let statuses = HashMap::new();
     let texts = frame_texts(&ctx, |ctx| {
         let _ = show_top_bar(
-            ctx, true, false, false, false, false, &statuses, None, None, &[], 2,
+            ctx,
+            true,
+            false,
+            false,
+            false,
+            false,
+            &statuses,
+            None,
+            None,
+            &[],
+            2,
         );
     })
     .join("\n");
     assert!(texts.contains("2 to approve"), "{texts}");
     let texts = frame_texts(&ctx, |ctx| {
         let _ = show_top_bar(
-            ctx, true, false, false, false, false, &statuses, None, None, &[], 0,
+            ctx,
+            true,
+            false,
+            false,
+            false,
+            false,
+            &statuses,
+            None,
+            None,
+            &[],
+            0,
         );
     })
     .join("\n");
@@ -1115,12 +1197,19 @@ fn saving_a_lab_keeps_live_kind_geometry_and_auto_watch_changed_elsewhere() {
     let merged = merge_saved_lab(Some(&live), draft.clone(), None);
     assert_eq!(merged.kind, LabKind::Standard);
     assert_eq!(merged.canvas_pos, [10.0, 20.0]);
-    assert_eq!(merged.auto_watch, Some(false), "untouched toggle keeps live value");
+    assert_eq!(
+        merged.auto_watch,
+        Some(false),
+        "untouched toggle keeps live value"
+    );
     assert_eq!(merged.notes, "edited");
 
     // The user changed the toggle in the dialog: their value wins.
     draft.auto_watch = Some(true);
-    assert_eq!(merge_saved_lab(Some(&live), draft, None).auto_watch, Some(true));
+    assert_eq!(
+        merge_saved_lab(Some(&live), draft, None).auto_watch,
+        Some(true)
+    );
 
     // The Command Lab keeps its generated name and folder.
     let cmd = Lab::new_command_lab(PathBuf::from("/data/overseer"), [0.0, 0.0]);
@@ -1173,7 +1262,13 @@ fn every_standard_lab_gets_exactly_one_derived_overseer_conduit() {
         assert!(!hits[0].share_workspace_dir);
     }
     // The explicit link is still there, untouched.
-    assert_eq!(conduits.iter().filter(|c| c.kind == LinkKind::Manual).count(), 1);
+    assert_eq!(
+        conduits
+            .iter()
+            .filter(|c| c.kind == LinkKind::Manual)
+            .count(),
+        1
+    );
 
     // No Command Lab, no Overseer conduits.
     let conduits = derive_effective_conduits(&labs[1..], &[], &links, &[]);
@@ -1200,7 +1295,10 @@ fn overseer_link_kind_round_trips_and_is_never_stored() {
     store.upsert_lab(&a).unwrap();
     store.upsert_lab(&b).unwrap();
     let link = LabLink::new(a.id, b.id, LinkKind::Overseer, "", false);
-    assert!(matches!(store.upsert_link(&link), Err(DbError::Protected(_))));
+    assert!(matches!(
+        store.upsert_link(&link),
+        Err(DbError::Protected(_))
+    ));
     assert!(store.load_all_links().unwrap().is_empty());
 }
 
@@ -1212,55 +1310,65 @@ fn packets_from_the_command_lab_advance_and_expire() {
     let statuses = HashMap::new();
     let mut sim = WorldSim::default();
     sim.fire_packet(cmd.id, a.id, eo.id, lo.id, "Fix the build".into());
-    sim.step(0.1, &labs, &agents, &statuses, &[], &[]);
+    sim.step(0.1, &labs, &agents, &statuses);
     let p = sim.packets[0].progress;
     assert!(p > 0.0 && p < 1.0, "progress {p}");
-    sim.step(0.1, &labs, &agents, &statuses, &[], &[]);
+    sim.step(0.1, &labs, &agents, &statuses);
     assert!(sim.packets[0].progress > p);
     for _ in 0..40 {
-        sim.step(0.1, &labs, &agents, &statuses, &[], &[]);
+        sim.step(0.1, &labs, &agents, &statuses);
     }
     assert!(sim.packets.is_empty());
 }
 
 #[test]
-fn command_lab_has_a_console_and_its_idle_overseer_stays_there() {
+fn command_lab_has_no_console_and_its_overseer_sits_at_the_center() {
     use agent_lab::model::StationKind;
     use agent_lab::sim::compute_lab_stations;
-    use agent_lab::sim::world::find_station_anchor;
+    use agent_lab::sim::world::ring_center;
 
     let (cmd, a, b, eo, lo, w) = overseer_world();
     let eo_ref = [&eo];
     let stations = compute_lab_stations(&cmd, &eo_ref, &[], &[], &[]);
     let kinds: Vec<_> = stations.iter().map(|s| s.kind.clone()).collect();
-    assert!(kinds.contains(&StationKind::Command));
-    assert!(kinds.contains(&StationKind::ThinkingDesk));
-    assert!(kinds.contains(&StationKind::IdleLounge));
+    for gone in [
+        StationKind::Command,
+        StationKind::ThinkingDesk,
+        StationKind::IdleLounge,
+    ] {
+        assert!(!kinds.contains(&gone), "{gone:?} is no longer laid out");
+    }
+    assert!(kinds.contains(&StationKind::ToolCode), "tool bay stays");
     assert!(
         !kinds.iter().any(|k| matches!(k, StationKind::Mcp(_))),
         "no MCP rack in the Command Lab"
     );
+    // The variant itself survives for stored tool calls.
     assert_eq!(StationKind::Command.short_label(), "Console");
     assert_eq!(
         agent_lab::sim::world::station_heat_key(&StationKind::Command),
         "command"
     );
-    let console = find_station_anchor(&stations, &StationKind::Command, cmd.canvas_size);
 
     let labs = vec![cmd.clone(), a, b];
     let agents = vec![eo.clone(), lo, w];
     let statuses = HashMap::new();
     let mut sim = WorldSim::default();
     for _ in 0..200 {
-        sim.step(0.1, &labs, &agents, &statuses, &[], &[]);
+        sim.step(0.1, &labs, &agents, &statuses);
     }
-    let pos = sim.agents[&eo.id].local_pos;
-    let d = ((pos[0] - console[0]).powi(2) + (pos[1] - console[1]).powi(2)).sqrt();
-    assert!(d < 70.0, "idle EO near the console, distance {d}");
+    let notes_offset = if cmd.notes.trim().is_empty() {
+        0.0
+    } else {
+        18.0
+    };
+    let (center, _) = ring_center(cmd.canvas_size, notes_offset);
+    assert_eq!(sim.agents[&eo.id].local_pos, center, "EO at the Lab center");
 }
 
 #[test]
 fn canvas_renders_the_command_lab_badge_and_conduits() {
+    let _theme = theme_guard();
     use agent_lab::model::{LabLink, LinkKind};
     use agent_lab::ui::lab_dialog::{show_connect_labs_dialog, ConnectLabsDialogState};
 
@@ -1270,7 +1378,7 @@ fn canvas_renders_the_command_lab_badge_and_conduits() {
     let statuses = HashMap::new();
     let mut sim = WorldSim::default();
     sim.fire_packet(cmd.id, a.id, eo.id, eo.id, "Review".into());
-    sim.step(0.1, &labs, &agents, &statuses, &[], &[]);
+    sim.step(0.1, &labs, &agents, &statuses);
     let mut camera = CanvasCamera::default();
     let mut interaction = CanvasInteraction::default();
     let ctx = egui::Context::default();
@@ -1314,48 +1422,219 @@ fn canvas_renders_the_command_lab_badge_and_conduits() {
 // --- Phase 6: Lab Overseer visuals ---
 
 #[test]
-fn standard_lab_with_an_overseer_gets_a_desk_and_the_idle_lo_sits_there() {
+fn standard_lab_overseer_sits_at_the_center_and_workers_on_the_ring() {
     use agent_lab::model::StationKind;
     use agent_lab::sim::compute_lab_stations;
-    use agent_lab::sim::world::find_station_anchor;
+    use agent_lab::sim::world::{ring_center, ring_layout};
 
     let (cmd, a, b, eo, lo, w) = overseer_world();
     let with_lo = [&lo, &w];
     let stations = compute_lab_stations(&a, &with_lo, &[], &[], &[]);
-    let desk: Vec<_> = stations
-        .iter()
-        .filter(|s| s.kind == StationKind::Command)
-        .collect();
-    assert_eq!(desk.len(), 1, "one overseer desk");
-    assert_eq!(desk[0].label, "OVERSEER");
-    // Desk stays inside the Lab and clear of the think desk and lounge.
+    assert!(
+        stations.iter().all(|s| s.kind != StationKind::Command),
+        "no overseer desk"
+    );
     for s in &stations {
         assert!(s.local_min[0] >= 0.0 && s.local_min[1] >= 0.0);
         assert!(s.local_min[0] + s.local_size[0] <= a.canvas_size[0]);
-        if s.kind != StationKind::Command {
-            let overlap_x = s.local_min[0] < desk[0].local_min[0] + desk[0].local_size[0]
-                && desk[0].local_min[0] < s.local_min[0] + s.local_size[0];
-            let overlap_y = s.local_min[1] < desk[0].local_min[1] + desk[0].local_size[1]
-                && desk[0].local_min[1] < s.local_min[1] + s.local_size[1];
-            assert!(!(overlap_x && overlap_y), "desk overlaps {:?}", s.kind);
-        }
     }
-    // No overseer, no desk.
-    let workers_only = [&w];
-    let stations_b = compute_lab_stations(&b, &workers_only, &[], &[], &[]);
-    assert!(stations_b.iter().all(|s| s.kind != StationKind::Command));
 
-    let desk_pos = find_station_anchor(&stations, &StationKind::Command, a.canvas_size);
-    let labs = vec![cmd, a, b];
-    let agents = vec![eo, lo.clone(), w];
+    let labs = vec![cmd, a.clone(), b];
+    let agents = vec![eo, lo.clone(), w.clone()];
     let statuses = HashMap::new();
     let mut sim = WorldSim::default();
     for _ in 0..200 {
-        sim.step(0.1, &labs, &agents, &statuses, &[], &[]);
+        sim.step(0.1, &labs, &agents, &statuses);
     }
-    let pos = sim.agents[&lo.id].local_pos;
-    let d = ((pos[0] - desk_pos[0]).powi(2) + (pos[1] - desk_pos[1]).powi(2)).sqrt();
-    assert!(d < 70.0, "idle LO near its desk, distance {d}");
+    let (center, _) = ring_center(a.canvas_size, 0.0);
+    assert_eq!(sim.agents[&lo.id].local_pos, center, "LO at the Lab center");
+    let slot = ring_layout(a.canvas_size, 0.0, 1)[0];
+    assert_eq!(sim.agents[&w.id].local_pos, slot, "worker on ring slot 0");
+}
+
+#[test]
+fn ring_positions_stay_fixed_across_status_changes() {
+    use agent_lab::model::StationKind;
+
+    let (cmd, a, b, eo, lo, w) = overseer_world();
+    let w2 = AgentConfig::new(a.id, "Second", "QA", Provider::Claude);
+    let labs = vec![cmd, a, b];
+    let agents = vec![eo, lo.clone(), w.clone(), w2.clone()];
+    let mut statuses = HashMap::new();
+    let mut sim = WorldSim::default();
+    sim.step(0.1, &labs, &agents, &statuses);
+    let start: HashMap<_, _> = sim.agents.iter().map(|(k, v)| (*k, v.local_pos)).collect();
+    let cycle = [
+        AgentStatus::Thinking,
+        AgentStatus::RunningTool {
+            tool_name: "bash".into(),
+            summary: "cargo test".into(),
+            target_station: StationKind::ToolTerminal,
+        },
+        AgentStatus::Error("boom".into()),
+        AgentStatus::Idle,
+    ];
+    for i in 0..200 {
+        let st = cycle[(i / 10) % cycle.len()].clone();
+        statuses.insert(w.id, st.clone());
+        statuses.insert(lo.id, st);
+        statuses.insert(w2.id, cycle[(i / 7) % cycle.len()].clone());
+        sim.step(0.1, &labs, &agents, &statuses);
+        for (id, pos) in &start {
+            assert_eq!(sim.agents[id].local_pos, *pos, "agent moved at step {i}");
+        }
+    }
+}
+
+#[test]
+fn live_edges_follow_active_chips_and_fade_out() {
+    use agent_lab::model::StationKind;
+    use agent_lab::sim::compute_lab_stations;
+    use agent_lab::sim::world::{agent_live_edges, CHIP_FADE_SECS};
+
+    let (cmd, a, b, eo, lo, w) = overseer_world();
+    let labs = vec![cmd, a.clone(), b];
+    let agents = vec![eo, lo.clone(), w.clone()];
+    let refs = [&lo, &w];
+    let stations = compute_lab_stations(&a, &refs, &[], &[], &[]);
+    let statuses = HashMap::new();
+    let mut sim = WorldSim::default();
+    sim.step(0.1, &labs, &agents, &statuses);
+
+    assert!(
+        agent_live_edges(&sim, w.id, &stations).is_empty(),
+        "idle: no edges"
+    );
+
+    sim.record_tool_started(a.id, w.id, "c1", "bash", "ls", &StationKind::ToolTerminal);
+    sim.record_tool_started(a.id, w.id, "c2", "edit", "x", &StationKind::ToolCode);
+    // A skill outside the rack (no Skill station laid out) gets no edge.
+    sim.record_tool_started(
+        a.id,
+        w.id,
+        "c3",
+        "Skill",
+        "s",
+        &StationKind::Skill("nope".into()),
+    );
+    let edges = agent_live_edges(&sim, w.id, &stations);
+    assert_eq!(edges.len(), 2, "{edges:?}");
+    assert!(edges.iter().all(|e| e.active && e.glow == 1.0));
+    let shell = stations
+        .iter()
+        .find(|s| s.kind == StationKind::ToolTerminal)
+        .unwrap();
+    assert!(edges
+        .iter()
+        .any(|e| e.kind == StationKind::ToolTerminal && e.anchor == shell.center()));
+    assert!(
+        agent_live_edges(&sim, lo.id, &stations).is_empty(),
+        "LO used nothing"
+    );
+
+    sim.record_tool_finished(w.id, "c1");
+    sim.record_tool_finished(w.id, "c2");
+    for _ in 0..60 {
+        sim.step(0.1, &labs, &agents, &statuses);
+    }
+    let edges = agent_live_edges(&sim, w.id, &stations);
+    assert_eq!(edges.len(), 2);
+    for e in &edges {
+        assert!(!e.active);
+        assert!(
+            e.glow > 0.4 && e.glow < 0.6,
+            "half faded after 6 s: {}",
+            e.glow
+        );
+    }
+    let steps = ((CHIP_FADE_SECS / 0.1) as usize) - 60 + 5;
+    for _ in 0..steps {
+        sim.step(0.1, &labs, &agents, &statuses);
+    }
+    assert!(
+        agent_live_edges(&sim, w.id, &stations).is_empty(),
+        "gone after fade"
+    );
+}
+
+#[test]
+fn ring_canvas_renders_1_3_9_workers_across_zoom_levels() {
+    let _theme = theme_guard();
+    use agent_lab::model::StationKind;
+    use agent_lab::sim::world::{compute_lab_auto_fit_size, ring_agent_count};
+
+    let ctx = egui::Context::default();
+    theme::apply_theme(&ctx, &ThemeConfig::default());
+    for n in [1usize, 3, 9] {
+        let mut lab = Lab::new("Ring Lab", PathBuf::from("/tmp/ring"), [40.0, 40.0]);
+        let lo = AgentConfig::new_lab_overseer(lab.id, Provider::Claude);
+        let mut agents = vec![lo.clone()];
+        for i in 0..n {
+            agents.push(AgentConfig::new(
+                lab.id,
+                format!("W{i}"),
+                "Eng",
+                Provider::Agy,
+            ));
+        }
+        let refs: Vec<&AgentConfig> = agents.iter().collect();
+        assert_eq!(ring_agent_count(&lab, &refs), n);
+        lab.canvas_size = compute_lab_auto_fit_size(&lab, &refs, &[], &[], &[]);
+        let mut labs = vec![lab.clone()];
+
+        let mut statuses = HashMap::new();
+        let mut sim = WorldSim::default();
+        let busy = &agents[1];
+        let st = AgentStatus::RunningTool {
+            tool_name: "bash".into(),
+            summary: "cargo test".into(),
+            target_station: StationKind::ToolTerminal,
+        };
+        sim.record_status_changed(busy.id, &st);
+        statuses.insert(busy.id, st);
+        sim.record_tool_started(
+            lab.id,
+            busy.id,
+            "c1",
+            "bash",
+            "",
+            &StationKind::ToolTerminal,
+        );
+        sim.record_tool_started(lab.id, busy.id, "c2", "edit", "", &StationKind::ToolCode);
+        sim.record_tool_finished(busy.id, "c2");
+        sim.step(0.05, &labs, &agents, &statuses);
+
+        for zoom in [0.35_f32, 0.6, 1.0, 1.8] {
+            let mut camera = CanvasCamera {
+                zoom,
+                ..Default::default()
+            };
+            let mut interaction = CanvasInteraction::default();
+            let texts = frame_texts(&ctx, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = show_world_canvas(
+                        ui,
+                        &mut camera,
+                        &mut interaction,
+                        &mut labs,
+                        &agents,
+                        &statuses,
+                        &[],
+                        &[],
+                        &[],
+                        &sim,
+                        &[],
+                        CanvasTelemetry::default(),
+                    );
+                });
+            })
+            .join("\n");
+            assert!(!texts.contains("LOUNGE") && !texts.contains("THINK DESK"));
+            if zoom >= 1.0 {
+                assert!(texts.contains("W0"), "n={n} zoom={zoom}: {texts}");
+            }
+        }
+    }
 }
 
 #[test]
@@ -1368,20 +1647,24 @@ fn effective_auto_watch_falls_back_to_the_global_default() {
     lab.auto_watch = Some(true);
     assert!(lab.effective_auto_watch(false));
     let cmd = Lab::new_command_lab(PathBuf::from("/tmp"), [0.0, 0.0]);
-    assert!(!cmd.effective_auto_watch(true), "the Command Lab has no LO to watch");
+    assert!(
+        !cmd.effective_auto_watch(true),
+        "the Command Lab has no LO to watch"
+    );
 }
 
 #[test]
 fn same_lab_packets_and_watch_lines_render_finite_geometry() {
+    let _theme = theme_guard();
     let (cmd, a, b, eo, lo, w) = overseer_world();
     let mut labs = vec![cmd, a.clone(), b];
     let agents = vec![eo, lo.clone(), w.clone()];
     let mut statuses = HashMap::new();
     statuses.insert(w.id, AgentStatus::Thinking);
     let mut sim = WorldSim::default();
-    sim.step(0.1, &labs, &agents, &statuses, &[], &[]);
+    sim.step(0.1, &labs, &agents, &statuses);
     sim.fire_packet(a.id, a.id, lo.id, w.id, "Run the tests".into());
-    sim.step(0.1, &labs, &agents, &statuses, &[], &[]);
+    sim.step(0.1, &labs, &agents, &statuses);
     // Also a packet to an agent with no sim state yet.
     sim.fire_packet(a.id, a.id, lo.id, uuid::Uuid::new_v4(), "ghost".into());
 
@@ -1431,6 +1714,7 @@ fn same_lab_packets_and_watch_lines_render_finite_geometry() {
 
 #[test]
 fn persona_manager_and_add_agent_dialogs_render_finite_geometry() {
+    let _theme = theme_guard();
     use agent_lab::model::{BehaviorPreset, PresetKind};
     use agent_lab::ui::lab_dialog::{show_add_agent_dialog, AddAgentDialogState};
     use agent_lab::ui::persona_dialog::{show_persona_dialog, PersonaDialogState};
@@ -1463,13 +1747,8 @@ fn persona_manager_and_add_agent_dialogs_render_finite_geometry() {
         };
         let out = ctx.run(raw_input, |ctx| {
             let _ = show_persona_dialog(ctx, &mut dlg, &custom, std::slice::from_ref(&agent));
-            let _ = show_add_agent_dialog(
-                ctx,
-                &mut add_dlg,
-                std::slice::from_ref(&lab),
-                &[],
-                &custom,
-            );
+            let _ =
+                show_add_agent_dialog(ctx, &mut add_dlg, std::slice::from_ref(&lab), &[], &custom);
         });
         for prim in ctx.tessellate(out.shapes, out.pixels_per_point) {
             assert!(prim.clip_rect.is_finite());
@@ -1484,6 +1763,7 @@ fn persona_manager_and_add_agent_dialogs_render_finite_geometry() {
 
 #[test]
 fn agy_usage_displays_used_percent_in_top_bar_and_usage_tab() {
+    let _theme = theme_guard();
     let lab = Lab::new("Test Lab", PathBuf::from("/tmp"), [40.0, 40.0]);
     let agy_agent = AgentConfig::new(lab.id, "Nova", "Researcher", Provider::Agy);
     let agy_quota = AgyQuotaSnapshot {
@@ -1588,6 +1868,7 @@ fn agy_usage_displays_used_percent_in_top_bar_and_usage_tab() {
 
 #[test]
 fn redesigned_agent_window_renders_markdown_tool_timeline_and_all_tabs() {
+    let _theme = theme_guard();
     use agent_lab::model::{
         ActivityEntry, ChatMessage, MessageRole, StationKind, ToolCallRecord, ToolCallStatus,
     };
@@ -1610,26 +1891,46 @@ if dist <= 12.0 { return Some(ResizeEdge::Nw); }\n\
 ```bash\n\
 cargo test";
     let blocks = parse_blocks(sample_md);
-    assert!(blocks.iter().any(|b| matches!(b, MdBlock::Heading { level: 2, .. })));
-    assert!(blocks.iter().any(|b| matches!(b, MdBlock::CodeBlock { lang, .. } if lang == "rust")));
-    assert!(blocks.iter().any(|b| matches!(b, MdBlock::CodeBlock { lang, code } if lang == "bash" && code == "cargo test")));
+    assert!(blocks
+        .iter()
+        .any(|b| matches!(b, MdBlock::Heading { level: 2, .. })));
+    assert!(blocks
+        .iter()
+        .any(|b| matches!(b, MdBlock::CodeBlock { lang, .. } if lang == "rust")));
+    assert!(blocks.iter().any(
+        |b| matches!(b, MdBlock::CodeBlock { lang, code } if lang == "bash" && code == "cargo test")
+    ));
     assert!(blocks.iter().any(|b| matches!(b, MdBlock::ListItem { .. })));
-    assert!(blocks.iter().any(|b| matches!(b, MdBlock::Blockquote { .. })));
+    assert!(blocks
+        .iter()
+        .any(|b| matches!(b, MdBlock::Blockquote { .. })));
 
     let spans = parse_inline(
         "Use `cargo test` and ``foo `bar` `` for **fast** *checks* ***both*** [1] and [docs](https://example.com)",
     );
-    assert!(spans.iter().any(|s| matches!(s, InlineSpan::Code(c) if c == "cargo test")));
-    assert!(spans.iter().any(|s| matches!(s, InlineSpan::Code(c) if c == "foo `bar`")));
-    assert!(spans.iter().any(|s| matches!(s, InlineSpan::Strong(t) if t == "fast")));
-    assert!(spans.iter().any(|s| matches!(s, InlineSpan::Emphasis(t) if t == "checks")));
-    assert!(spans.iter().any(|s| matches!(s, InlineSpan::StrongEmphasis(t) if t == "both")));
+    assert!(spans
+        .iter()
+        .any(|s| matches!(s, InlineSpan::Code(c) if c == "cargo test")));
+    assert!(spans
+        .iter()
+        .any(|s| matches!(s, InlineSpan::Code(c) if c == "foo `bar`")));
+    assert!(spans
+        .iter()
+        .any(|s| matches!(s, InlineSpan::Strong(t) if t == "fast")));
+    assert!(spans
+        .iter()
+        .any(|s| matches!(s, InlineSpan::Emphasis(t) if t == "checks")));
+    assert!(spans
+        .iter()
+        .any(|s| matches!(s, InlineSpan::StrongEmphasis(t) if t == "both")));
     assert!(spans.iter().any(|s| matches!(s, InlineSpan::Link { label, url } if label == "docs" && url == "https://example.com")));
 
     // 4-backtick fence containing inner 3-backtick fence + H5 heading
     let nested_fence = "##### Deep Heading\n````markdown\n```rust\nfn main() {}\n```\n````";
     let nested_blocks = parse_blocks(nested_fence);
-    assert!(nested_blocks.iter().any(|b| matches!(b, MdBlock::Heading { level: 5, .. })));
+    assert!(nested_blocks
+        .iter()
+        .any(|b| matches!(b, MdBlock::Heading { level: 5, .. })));
     assert!(nested_blocks.iter().any(|b| matches!(
         b,
         MdBlock::CodeBlock { lang, code } if lang == "markdown" && code.contains("```rust")
@@ -1670,7 +1971,11 @@ cargo test";
     let messages = vec![
         ChatMessage::new(agent.id, MessageRole::User, "Refactor resize hit-testing."),
         assistant_msg,
-        ChatMessage::new(agent.id, MessageRole::WorkflowHandoff, "Handoff from Scout."),
+        ChatMessage::new(
+            agent.id,
+            MessageRole::WorkflowHandoff,
+            "Handoff from Scout.",
+        ),
         ChatMessage::new(agent.id, MessageRole::System, "Rate limit warning."),
     ];
     let activities = vec![ActivityEntry {
@@ -1746,6 +2051,7 @@ cargo test";
 
 #[test]
 fn agent_window_size_stays_stable_across_frames_on_all_tabs() {
+    let _theme = theme_guard();
     use agent_lab::model::{
         ActivityEntry, ChatMessage, MessageRole, StationKind, ToolCallRecord, ToolCallStatus,
     };

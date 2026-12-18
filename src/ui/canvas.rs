@@ -11,7 +11,8 @@ use crate::model::{
     Workflow,
 };
 use crate::sim::world::{
-    collect_linked_dirs_for_lab, compute_lab_auto_fit_size, effective_lab_size,
+    agent_live_edges, collect_linked_dirs_for_lab, compute_lab_auto_fit_size, effective_lab_size,
+    ring_agent_count, ring_center, ring_min_lab_size,
 };
 use crate::sim::{compute_lab_stations, derive_effective_conduits, StationLayout, WorldSim};
 use crate::ui::theme;
@@ -338,7 +339,10 @@ pub fn show_world_canvas(
         let lab_min = camera.world_to_screen(rect, Pos2::new(lab.canvas_pos[0], lab.canvas_pos[1]));
         let lab_max = camera.world_to_screen(
             rect,
-            Pos2::new(lab.canvas_pos[0] + eff_size[0], lab.canvas_pos[1] + eff_size[1]),
+            Pos2::new(
+                lab.canvas_pos[0] + eff_size[0],
+                lab.canvas_pos[1] + eff_size[1],
+            ),
         );
         let lab_rect = Rect::from_min_max(lab_min, lab_max);
         let header_h = 34.0 * camera.zoom;
@@ -382,7 +386,10 @@ pub fn show_world_canvas(
         painter.rect_filled(lab_rect, CornerRadius::same(radius), pal.bg_lab);
         // The Command Lab gets an accent frame so it reads as the control room.
         let frame_stroke = if lab.is_command() {
-            Stroke::new((1.6 * camera.zoom).clamp(1.0, 2.4), accent.linear_multiply(0.8))
+            Stroke::new(
+                (1.6 * camera.zoom).clamp(1.0, 2.4),
+                accent.linear_multiply(0.8),
+            )
         } else {
             Stroke::new(1.0_f32, pal.border_subtle)
         };
@@ -417,7 +424,10 @@ pub fn show_world_canvas(
         let top_bar_w = (top_bar_x1 - top_bar_x0).max(1.0);
         let top_stroke_w = (2.2 * camera.zoom).clamp(1.2, 3.0);
         painter.line_segment(
-            [Pos2::new(top_bar_x0, top_bar_y), Pos2::new(top_bar_x1, top_bar_y)],
+            [
+                Pos2::new(top_bar_x0, top_bar_y),
+                Pos2::new(top_bar_x1, top_bar_y),
+            ],
             Stroke::new(top_stroke_w, accent.linear_multiply(0.85)),
         );
         // #2 Animated progress shimmer along the top accent bar while any agent is busy
@@ -687,7 +697,10 @@ pub fn show_world_canvas(
             let title_x = header_rect.min.x + 28.0 * camera.zoom;
             let title_clip = Rect::from_min_max(
                 Pos2::new(title_x, header_rect.min.y),
-                Pos2::new((right_used_x - 4.0 * camera.zoom).max(title_x + 10.0), header_rect.max.y),
+                Pos2::new(
+                    (right_used_x - 4.0 * camera.zoom).max(title_x + 10.0),
+                    header_rect.max.y,
+                ),
             );
             let title_painter = painter.with_clip_rect(title_clip);
             let show_sub = camera.zoom >= 0.55;
@@ -716,8 +729,7 @@ pub fn show_world_canvas(
                     }
                     _ => path_display,
                 };
-                let sub_font =
-                    FontId::monospace(typo.scaled_canvas(9.5, camera.zoom, 7.0, 13.0));
+                let sub_font = FontId::monospace(typo.scaled_canvas(9.5, camera.zoom, 7.0, 13.0));
                 let sub_y = header_rect.center().y + 7.5 * camera.zoom;
                 let sub_galley =
                     title_painter.layout_no_wrap(sub_text, sub_font.clone(), pal.text_muted);
@@ -745,10 +757,8 @@ pub fn show_world_canvas(
         let mut hovered_collapsed_chip = false;
         if lab.collapsed {
             // #4 Compact collapsed body: agent status chips on left, live ticker or telemetry on right
-            let body_rect = Rect::from_min_max(
-                Pos2::new(lab_rect.min.x, header_rect.max.y),
-                lab_rect.max,
-            );
+            let body_rect =
+                Rect::from_min_max(Pos2::new(lab_rect.min.x, header_rect.max.y), lab_rect.max);
             let (clicked_agent, any_chip_hovered) = draw_collapsed_lab_body(
                 &painter,
                 body_rect,
@@ -770,7 +780,11 @@ pub fn show_world_canvas(
             }
         } else {
             // Expanded Lab room body
-            let notes_offset = if lab.notes.trim().is_empty() { 0.0 } else { 18.0 };
+            let notes_offset = if lab.notes.trim().is_empty() {
+                0.0
+            } else {
+                18.0
+            };
 
             // #5 Quick-Peek Notes / Mission Banner
             if notes_offset > 0.0 && camera.zoom >= 0.55 {
@@ -952,6 +966,61 @@ pub fn show_world_canvas(
                 );
             }
 
+            // Live usage edges (agent -> stations it is using now or just used), plus a
+            // faint ring guide. Drawn before the avatars so avatars sit on top.
+            let lab_to_screen = |p: [f32; 2]| {
+                camera.world_to_screen(
+                    rect,
+                    Pos2::new(lab.canvas_pos[0] + p[0], lab.canvas_pos[1] + p[1]),
+                )
+            };
+            let (ring_mid, _) = ring_center(lab.canvas_size, notes_offset);
+            if camera.zoom >= 0.55 {
+                let mut radii: Vec<f32> = Vec::new();
+                for a in lab_agents.iter() {
+                    let Some(s) = sim.agents.get(&a.id) else {
+                        continue;
+                    };
+                    let r = ((s.local_pos[0] - ring_mid[0]).powi(2)
+                        + (s.local_pos[1] - ring_mid[1]).powi(2))
+                    .sqrt();
+                    if r > 1.0 && !radii.iter().any(|x| (x - r).abs() < 1.0) {
+                        radii.push(r);
+                    }
+                }
+                for r in radii {
+                    painter.circle_stroke(
+                        lab_to_screen(ring_mid),
+                        r * camera.zoom,
+                        Stroke::new(1.0_f32, pal.border_subtle.linear_multiply(0.45)),
+                    );
+                }
+            }
+            for agent in &lab_agents {
+                let Some(sim_state) = sim.agents.get(&agent.id) else {
+                    continue;
+                };
+                let edges = agent_live_edges(sim, agent.id, stations);
+                if edges.is_empty() {
+                    continue;
+                }
+                let from = lab_to_screen(sim_state.local_pos);
+                let hovered =
+                    lab_pointer.is_some_and(|p| p.distance(from) <= 16.0 * camera.zoom + 6.0);
+                for edge in &edges {
+                    draw_live_edge(
+                        &painter,
+                        from,
+                        lab_to_screen(edge.anchor),
+                        edge,
+                        hovered,
+                        camera.zoom,
+                        sim.elapsed,
+                        &pal,
+                    );
+                }
+            }
+
             // Draw Agent Avatars inside this Lab
             for agent in &lab_agents {
                 let sim_state = sim.agents.get(&agent.id);
@@ -1008,37 +1077,6 @@ pub fn show_world_canvas(
                             sim.elapsed * 8.0,
                         );
                     }
-                }
-
-                // Draw tether beam to active station when running a tool (Nebula Violet for skills)
-                if matches!(status, AgentStatus::RunningTool { .. }) {
-                    let target_kind = status.target_station();
-                    let anchor_local = crate::sim::world::find_station_anchor(
-                        stations,
-                        &target_kind,
-                        lab.canvas_size,
-                    );
-                    let anchor_screen = camera.world_to_screen(
-                        rect,
-                        Pos2::new(
-                            lab.canvas_pos[0] + anchor_local[0],
-                            lab.canvas_pos[1] + anchor_local[1],
-                        ),
-                    );
-                    let tether_col = if matches!(target_kind, StationKind::Skill(_)) {
-                        pal.color_handoff
-                    } else {
-                        pal.color_running
-                    };
-                    draw_dashed_line(
-                        &painter,
-                        center,
-                        anchor_screen,
-                        Stroke::new(1.6 * camera.zoom, tether_col),
-                        6.0 * camera.zoom,
-                        4.0 * camera.zoom,
-                        sim.elapsed * 26.0,
-                    );
                 }
 
                 let radius_px = 16.0 * camera.zoom;
@@ -1106,7 +1144,8 @@ pub fn show_world_canvas(
         }
 
         // Double-click any resize edge/corner on an expanded lab to Auto-Fit
-        if response.double_clicked() && !consumed_click && !lab.collapsed && hovered_edge.is_some() {
+        if response.double_clicked() && !consumed_click && !lab.collapsed && hovered_edge.is_some()
+        {
             let linked_dirs = linked_dirs_by_lab
                 .get(&lab.id)
                 .map(|v| v.as_slice())
@@ -1162,8 +1201,18 @@ pub fn show_world_canvas(
             }
         } else if let Some((res_id, edge)) = interaction.resizing_lab {
             if let Some(lab) = labs.iter_mut().find(|l| l.id == res_id) {
-                const MIN_W: f32 = 380.0;
-                const MIN_H: f32 = 290.0;
+                // The agent ring and center overseer must fit between the side columns
+                // and the bottom bay, so the floor grows with the Lab's worker count.
+                let lab_agents: Vec<&AgentConfig> =
+                    agents.iter().filter(|a| a.lab_id == lab.id).collect();
+                let notes_offset = if lab.notes.trim().is_empty() {
+                    0.0
+                } else {
+                    18.0
+                };
+                let ring_min = ring_min_lab_size(ring_agent_count(lab, &lab_agents), notes_offset);
+                let min_w = ring_min[0].max(380.0);
+                let min_h = ring_min[1].max(290.0);
                 let (raw_pos, raw_size) = interaction
                     .resize_raw_rect
                     .get_or_insert((lab.canvas_pos, lab.canvas_size));
@@ -1172,53 +1221,53 @@ pub fn show_world_canvas(
 
                 match edge {
                     ResizeEdge::E => {
-                        raw_size[0] = (raw_size[0] + dx).max(MIN_W);
+                        raw_size[0] = (raw_size[0] + dx).max(min_w);
                     }
                     ResizeEdge::S => {
-                        raw_size[1] = (raw_size[1] + dy).max(MIN_H);
+                        raw_size[1] = (raw_size[1] + dy).max(min_h);
                     }
                     ResizeEdge::Se => {
-                        raw_size[0] = (raw_size[0] + dx).max(MIN_W);
-                        raw_size[1] = (raw_size[1] + dy).max(MIN_H);
+                        raw_size[0] = (raw_size[0] + dx).max(min_w);
+                        raw_size[1] = (raw_size[1] + dy).max(min_h);
                     }
                     ResizeEdge::W => {
                         let right = raw_pos[0] + raw_size[0];
-                        let new_x = (raw_pos[0] + dx).min(right - MIN_W);
+                        let new_x = (raw_pos[0] + dx).min(right - min_w);
                         raw_pos[0] = new_x;
                         raw_size[0] = right - new_x;
                     }
                     ResizeEdge::N => {
                         let bottom = raw_pos[1] + raw_size[1];
-                        let new_y = (raw_pos[1] + dy).min(bottom - MIN_H);
+                        let new_y = (raw_pos[1] + dy).min(bottom - min_h);
                         raw_pos[1] = new_y;
                         raw_size[1] = bottom - new_y;
                     }
                     ResizeEdge::Nw => {
                         let right = raw_pos[0] + raw_size[0];
-                        let new_x = (raw_pos[0] + dx).min(right - MIN_W);
+                        let new_x = (raw_pos[0] + dx).min(right - min_w);
                         raw_pos[0] = new_x;
                         raw_size[0] = right - new_x;
 
                         let bottom = raw_pos[1] + raw_size[1];
-                        let new_y = (raw_pos[1] + dy).min(bottom - MIN_H);
+                        let new_y = (raw_pos[1] + dy).min(bottom - min_h);
                         raw_pos[1] = new_y;
                         raw_size[1] = bottom - new_y;
                     }
                     ResizeEdge::Ne => {
-                        raw_size[0] = (raw_size[0] + dx).max(MIN_W);
+                        raw_size[0] = (raw_size[0] + dx).max(min_w);
 
                         let bottom = raw_pos[1] + raw_size[1];
-                        let new_y = (raw_pos[1] + dy).min(bottom - MIN_H);
+                        let new_y = (raw_pos[1] + dy).min(bottom - min_h);
                         raw_pos[1] = new_y;
                         raw_size[1] = bottom - new_y;
                     }
                     ResizeEdge::Sw => {
                         let right = raw_pos[0] + raw_size[0];
-                        let new_x = (raw_pos[0] + dx).min(right - MIN_W);
+                        let new_x = (raw_pos[0] + dx).min(right - min_w);
                         raw_pos[0] = new_x;
                         raw_size[0] = right - new_x;
 
-                        raw_size[1] = (raw_size[1] + dy).max(MIN_H);
+                        raw_size[1] = (raw_size[1] + dy).max(min_h);
                     }
                 }
 
@@ -1227,44 +1276,44 @@ pub fn show_world_canvas(
                     let mut size = *raw_size;
                     match edge {
                         ResizeEdge::E => {
-                            size[0] = snap_grid(size[0]).max(MIN_W);
+                            size[0] = snap_grid(size[0]).max(min_w);
                         }
                         ResizeEdge::S => {
-                            size[1] = snap_grid(size[1]).max(MIN_H);
+                            size[1] = snap_grid(size[1]).max(min_h);
                         }
                         ResizeEdge::Se => {
-                            size[0] = snap_grid(size[0]).max(MIN_W);
-                            size[1] = snap_grid(size[1]).max(MIN_H);
+                            size[0] = snap_grid(size[0]).max(min_w);
+                            size[1] = snap_grid(size[1]).max(min_h);
                         }
                         ResizeEdge::W => {
                             let right = raw_pos[0] + raw_size[0];
-                            pos[0] = snap_grid(raw_pos[0]).min(right - MIN_W);
-                            size[0] = (right - pos[0]).max(MIN_W);
+                            pos[0] = snap_grid(raw_pos[0]).min(right - min_w);
+                            size[0] = (right - pos[0]).max(min_w);
                         }
                         ResizeEdge::N => {
                             let bottom = raw_pos[1] + raw_size[1];
-                            pos[1] = snap_grid(raw_pos[1]).min(bottom - MIN_H);
-                            size[1] = (bottom - pos[1]).max(MIN_H);
+                            pos[1] = snap_grid(raw_pos[1]).min(bottom - min_h);
+                            size[1] = (bottom - pos[1]).max(min_h);
                         }
                         ResizeEdge::Nw => {
                             let right = raw_pos[0] + raw_size[0];
-                            pos[0] = snap_grid(raw_pos[0]).min(right - MIN_W);
-                            size[0] = (right - pos[0]).max(MIN_W);
+                            pos[0] = snap_grid(raw_pos[0]).min(right - min_w);
+                            size[0] = (right - pos[0]).max(min_w);
                             let bottom = raw_pos[1] + raw_size[1];
-                            pos[1] = snap_grid(raw_pos[1]).min(bottom - MIN_H);
-                            size[1] = (bottom - pos[1]).max(MIN_H);
+                            pos[1] = snap_grid(raw_pos[1]).min(bottom - min_h);
+                            size[1] = (bottom - pos[1]).max(min_h);
                         }
                         ResizeEdge::Ne => {
-                            size[0] = snap_grid(size[0]).max(MIN_W);
+                            size[0] = snap_grid(size[0]).max(min_w);
                             let bottom = raw_pos[1] + raw_size[1];
-                            pos[1] = snap_grid(raw_pos[1]).min(bottom - MIN_H);
-                            size[1] = (bottom - pos[1]).max(MIN_H);
+                            pos[1] = snap_grid(raw_pos[1]).min(bottom - min_h);
+                            size[1] = (bottom - pos[1]).max(min_h);
                         }
                         ResizeEdge::Sw => {
                             let right = raw_pos[0] + raw_size[0];
-                            pos[0] = snap_grid(raw_pos[0]).min(right - MIN_W);
-                            size[0] = (right - pos[0]).max(MIN_W);
-                            size[1] = snap_grid(size[1]).max(MIN_H);
+                            pos[0] = snap_grid(raw_pos[0]).min(right - min_w);
+                            size[0] = (right - pos[0]).max(min_w);
+                            size[1] = snap_grid(size[1]).max(min_h);
                         }
                     }
                     lab.canvas_pos = pos;
@@ -1436,9 +1485,10 @@ fn station_tooltip(st: &StationLayout) -> String {
         StationKind::ToolTerminal => "Terminal / Shell Command Workbench".to_string(),
         StationKind::ToolWeb => "Web Search & Network Workbench".to_string(),
         StationKind::ToolGit => "Git / Version Control Bay".to_string(),
-        StationKind::ThinkingDesk => "Thinking & Planning Desk".to_string(),
-        StationKind::IdleLounge => "Idle Lounge Pad".to_string(),
-        StationKind::Command => "Overseer Console\nThe overseer waits here between turns".to_string(),
+        // Kept for stored tool calls; these are no longer laid out in a Lab.
+        StationKind::ThinkingDesk | StationKind::IdleLounge | StationKind::Command => {
+            st.kind.short_label()
+        }
     }
 }
 
@@ -1574,10 +1624,6 @@ fn draw_station(
     zoom: f32,
     pal: &theme::ThemePalette,
 ) {
-    let is_pad = matches!(
-        station.kind,
-        StationKind::ThinkingDesk | StationKind::IdleLounge
-    );
     let is_skill = matches!(station.kind, StationKind::Skill(_));
     let glow_col = if is_skill {
         pal.color_handoff
@@ -1587,22 +1633,22 @@ fn draw_station(
     let glow = heat.map(|(_, g)| g).unwrap_or(0.0);
     let hits = heat.map(|(h, _)| h).unwrap_or(0);
 
-    let base_fill = if is_pad { pal.bg_pad } else { pal.bg_station };
     let fill = if is_active {
         Color32::from_rgba_unmultiplied(glow_col.r(), glow_col.g(), glow_col.b(), 28)
     } else {
-        base_fill
+        pal.bg_station
     };
     let border = if is_active {
         Stroke::new(1.4_f32, glow_col)
     } else if glow > 0.02 {
-        Stroke::new(1.0_f32, theme::blend(pal.border_subtle, glow_col, glow * 0.65))
+        Stroke::new(
+            1.0_f32,
+            theme::blend(pal.border_subtle, glow_col, glow * 0.65),
+        )
     } else if is_skill {
         Stroke::new(1.0_f32, pal.color_handoff.linear_multiply(0.55))
     } else if matches!(station.kind, StationKind::Folder(_)) && station.sublabel == "root" {
         Stroke::new(1.0_f32, lab_accent.linear_multiply(0.65))
-    } else if station.kind == StationKind::Command {
-        Stroke::new(1.3_f32, theme::rgb(crate::model::COMMAND_LAB_ACCENT))
     } else {
         Stroke::new(1.0_f32, pal.border_subtle)
     };
@@ -1729,7 +1775,11 @@ fn draw_station(
                 );
                 let hx = rect.max.x - 5.0 * zoom - hg.size().x;
                 let hy = rect.center().y - hg.size().y * 0.5;
-                painter.galley(Pos2::new(hx, hy), hg, pal.color_handoff.linear_multiply(0.85));
+                painter.galley(
+                    Pos2::new(hx, hy),
+                    hg,
+                    pal.color_handoff.linear_multiply(0.85),
+                );
                 label_right = (hx - 3.0 * zoom).max(rect.min.x + 19.0 * zoom);
             }
             let label = crate::runtime::protocol::truncate_str(&station.label, 14);
@@ -1746,19 +1796,6 @@ fn draw_station(
                     pal.color_handoff
                 } else {
                     pal.text_primary
-                },
-            );
-        }
-        StationKind::ThinkingDesk | StationKind::IdleLounge => {
-            painter.with_clip_rect(rect.shrink2(Vec2::new(2.0 * zoom, 0.0))).text(
-                rect.center(),
-                Align2::CENTER_CENTER,
-                &station.label,
-                small_font,
-                if is_active {
-                    pal.color_thinking
-                } else {
-                    pal.text_muted
                 },
             );
         }
@@ -2126,6 +2163,73 @@ fn draw_conduit(
     }
 }
 
+/// Flattened gentle cubic bezier from `from` to `to`, bowed sideways by a
+/// fixed fraction of the chord so edges to stacked stations don't overlap.
+fn live_edge_path(from: Pos2, to: Pos2) -> Vec<Pos2> {
+    let chord = to - from;
+    let bow = chord.rot90() * 0.12;
+    let bezier = egui::epaint::CubicBezierShape::from_points_stroke(
+        [
+            from,
+            from + chord * 0.33 + bow,
+            from + chord * 0.67 + bow,
+            to,
+        ],
+        false,
+        Color32::TRANSPARENT,
+        Stroke::NONE,
+    );
+    bezier.flatten(Some(0.5))
+}
+
+/// One agent -> station usage line. Active: animated dashes. Recently used: thin solid line
+/// fading with `edge.glow`. Skills use the handoff colour, everything else the running colour.
+#[allow(clippy::too_many_arguments)]
+fn draw_live_edge(
+    painter: &egui::Painter,
+    from: Pos2,
+    to: Pos2,
+    edge: &crate::sim::world::LiveEdge,
+    hovered: bool,
+    zoom: f32,
+    elapsed: f32,
+    pal: &theme::ThemePalette,
+) {
+    let base = if matches!(edge.kind, StationKind::Skill(_)) {
+        pal.color_handoff
+    } else {
+        pal.color_running
+    };
+    let boost = if hovered { 1.6 } else { 1.0 };
+    let path = live_edge_path(from, to);
+    if edge.active {
+        let width = 1.6 * zoom * boost;
+        let dash = 6.0 * zoom;
+        let gap = 4.0 * zoom;
+        let col = if hovered {
+            base
+        } else {
+            base.linear_multiply(0.85)
+        };
+        // Shift the dash pattern by trimming a moving prefix off the path.
+        let shift = (elapsed * 26.0) % (dash + gap);
+        let mut shapes = egui::Shape::dashed_line_with_offset(
+            &path,
+            Stroke::new(width, col),
+            &[dash],
+            &[gap],
+            dash + gap - shift,
+        );
+        painter.extend(shapes.drain(..));
+    } else {
+        let alpha = (edge.glow * if hovered { 0.9 } else { 0.55 }).clamp(0.0, 1.0);
+        painter.line(
+            path,
+            Stroke::new(1.0 * zoom * boost, base.linear_multiply(alpha)),
+        );
+    }
+}
+
 fn draw_dashed_line(
     painter: &egui::Painter,
     from: Pos2,
@@ -2419,7 +2523,10 @@ fn draw_header_pill(
     );
     let g_size = galley.size();
     painter.galley(
-        Pos2::new(prect.center().x - g_size.x * 0.5, prect.center().y - g_size.y * 0.5),
+        Pos2::new(
+            prect.center().x - g_size.x * 0.5,
+            prect.center().y - g_size.y * 0.5,
+        ),
         galley,
         color,
     );
@@ -2469,7 +2576,11 @@ fn format_lab_telemetry(
     if total_turns == 0 && total_tokens == 0 {
         return None;
     }
-    let mut base = format!("{}t · {} tok", total_turns, format_compact_tokens(total_tokens));
+    let mut base = format!(
+        "{}t · {} tok",
+        total_turns,
+        format_compact_tokens(total_tokens)
+    );
     if include_age {
         if let Some(dt) = latest {
             let secs = (Utc::now() - dt).num_seconds().max(0);
@@ -2537,7 +2648,10 @@ fn draw_activity_strip(
     // Left-side live + recent tool/skill chips
     let clip_rect = Rect::from_min_max(
         Pos2::new(strip_rect.min.x + 2.0 * zoom, strip_rect.min.y),
-        Pos2::new(right_limit_x.max(strip_rect.min.x + 2.0 * zoom), strip_rect.max.y),
+        Pos2::new(
+            right_limit_x.max(strip_rect.min.x + 2.0 * zoom),
+            strip_rect.max.y,
+        ),
     );
     let chip_painter = painter.with_clip_rect(clip_rect);
 
@@ -2550,13 +2664,11 @@ fn draw_activity_strip(
         }
     }
     entries.sort_by(|a, b| {
-        b.1.active
-            .cmp(&a.1.active)
-            .then_with(|| {
-                b.1.last_touched
-                    .partial_cmp(&a.1.last_touched)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            })
+        b.1.active.cmp(&a.1.active).then_with(|| {
+            b.1.last_touched
+                .partial_cmp(&a.1.last_touched)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
     });
 
     if entries.is_empty() {
@@ -2580,7 +2692,10 @@ fn draw_activity_strip(
             break;
         }
         if last_agent != Some(agent_name) {
-            let prefix = format!("{}:", crate::runtime::protocol::truncate_str(agent_name, 10));
+            let prefix = format!(
+                "{}:",
+                crate::runtime::protocol::truncate_str(agent_name, 10)
+            );
             let pg = chip_painter.layout_no_wrap(prefix, font.clone(), pal.text_secondary);
             let pw = pg.size().x;
             let ph = pg.size().y;
@@ -2618,7 +2733,10 @@ fn draw_activity_strip(
         chip_painter.rect_stroke(
             crect,
             CornerRadius::same(3),
-            Stroke::new(1.0_f32, col.linear_multiply(if chip.active { 0.85 } else { 0.45 })),
+            Stroke::new(
+                1.0_f32,
+                col.linear_multiply(if chip.active { 0.85 } else { 0.45 }),
+            ),
             egui::StrokeKind::Inside,
         );
         chip_painter.galley(
@@ -2690,7 +2808,10 @@ fn draw_collapsed_lab_body(
         let ph = 18.0 * zoom;
         if body_rect.width() > pw + 40.0 * zoom {
             let prect = Rect::from_min_size(
-                Pos2::new(body_rect.max.x - pad_x - pw, body_rect.center().y - ph * 0.5),
+                Pos2::new(
+                    body_rect.max.x - pad_x - pw,
+                    body_rect.center().y - ph * 0.5,
+                ),
                 Vec2::new(pw, ph),
             );
             painter.rect_filled(
@@ -2730,7 +2851,10 @@ fn draw_collapsed_lab_body(
     // Left side: clickable agent status chips
     let clip_rect = Rect::from_min_max(
         Pos2::new(body_rect.min.x + 4.0 * zoom, body_rect.min.y),
-        Pos2::new(right_limit_x.max(body_rect.min.x + 4.0 * zoom), body_rect.max.y),
+        Pos2::new(
+            right_limit_x.max(body_rect.min.x + 4.0 * zoom),
+            body_rect.max.y,
+        ),
     );
     let chip_painter = painter.with_clip_rect(clip_rect);
     let mut x = body_rect.min.x + pad_x;
@@ -2758,7 +2882,11 @@ fn draw_collapsed_lab_body(
         chip_painter.rect_filled(
             crect,
             CornerRadius::same(4),
-            if hovered { pal.bg_widget_hover } else { pal.bg_station },
+            if hovered {
+                pal.bg_widget_hover
+            } else {
+                pal.bg_station
+            },
         );
         chip_painter.rect_stroke(
             crect,

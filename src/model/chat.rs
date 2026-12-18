@@ -88,6 +88,8 @@ pub struct ActivityChip {
     pub call_id: String,
     pub label: String,
     pub kind: ActivityChipKind,
+    /// Station the tool call resolved to; drives the live usage edge on the canvas.
+    pub station: StationKind,
     pub active: bool,
     /// `WorldSim::elapsed` timestamp of last start/finish for smooth fade-out.
     pub last_touched: f32,
