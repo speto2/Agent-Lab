@@ -19,9 +19,28 @@ use chrono::{Duration, Utc};
 use eframe::egui;
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::{Mutex, MutexGuard};
+
+/// The theme config, palette and `AppSettings` live in process-wide statics
+/// (`ui::theme`), and every render reads them. Tests that render or change
+/// them hold this lock, so a parallel test cannot swap density, fonts or
+/// colors mid-frame. Taking it resets the theme to defaults, so state left by
+/// a test (even one that panicked) does not leak into the next.
+static THEME_LOCK: Mutex<()> = Mutex::new(());
+
+fn theme_guard() -> MutexGuard<'static, ()> {
+    let guard = THEME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    theme::apply_all(
+        &egui::Context::default(),
+        &ThemeConfig::default(),
+        &AppSettings::default(),
+    );
+    guard
+}
 
 #[test]
 fn agent_usage_tab_and_top_bar_render_finite_geometry_without_panicking() {
+    let _theme = theme_guard();
     let lab = Lab::new("Test Lab", PathBuf::from("/tmp"), [40.0, 40.0]);
     let agy_agent = AgentConfig::new(lab.id, "Nova", "Researcher", Provider::Agy);
     let claude_agent = AgentConfig::new(lab.id, "Atlas", "Engineer", Provider::Claude);
@@ -236,6 +255,7 @@ fn default_observatory_void_theme_meets_brief_and_wcag_aa_without_glare() {
 
 #[test]
 fn theme_config_persists_in_sqlite_and_renders_canvas_sidebar_and_dialog() {
+    let _theme = theme_guard();
     let store = Store::open_in_memory().expect("in-memory sqlite store");
     let custom = ThemeConfig::phosphor_crt();
     let raw = serde_json::to_string(&custom).unwrap();
@@ -333,6 +353,7 @@ fn theme_config_persists_in_sqlite_and_renders_canvas_sidebar_and_dialog() {
 
 #[test]
 fn settings_panel_replaces_theme_button_and_persists_typography_and_colors() {
+    let _theme = theme_guard();
     // 1. Legacy ThemeConfig JSON without new semantic color fields deserializes cleanly.
     let legacy_json = r#"{
         "preset_name": "Observatory Void",
@@ -473,6 +494,7 @@ fn drag_lab_header_with_optional_window_on_top(window_on_top: bool) -> [f32; 2] 
 
 #[test]
 fn pressing_a_window_over_a_lab_header_does_not_drag_the_lab() {
+    let _theme = theme_guard();
     // Sanity: without a window the header press drags the lab.
     let moved = drag_lab_header_with_optional_window_on_top(false);
     assert!(
@@ -639,6 +661,7 @@ fn repeated_tool_started_for_same_call_id_updates_one_record() {
 
 #[test]
 fn rich_canvas_renders_expanded_and_collapsed_labs_across_zoom_levels() {
+    let _theme = theme_guard();
     use agent_lab::model::{DiscoveredMcp, LabGitStatus, McpStatus, StationKind, TurnUsage};
 
     let ctx = egui::Context::default();
@@ -935,6 +958,7 @@ fn saving_config_never_moves_a_worker_into_the_command_lab() {
 
 #[test]
 fn dialogs_default_to_standard_labs_and_linked_dirs_skip_the_command_lab() {
+    let _theme = theme_guard();
     use agent_lab::model::{LabLink, LinkKind};
     use agent_lab::runtime::scheduler::resolve_linked_dirs;
     use agent_lab::ui::lab_dialog::ConnectLabsDialogState;
@@ -992,6 +1016,7 @@ fn frame_texts(ctx: &egui::Context, mut ui_fn: impl FnMut(&egui::Context)) -> Ve
 
 #[test]
 fn actions_tab_lists_pending_applied_and_rejected_items_with_approve_buttons() {
+    let _theme = theme_guard();
     use agent_lab::overseer::actions::OverseerAction;
     use agent_lab::overseer::log::{ActionLogEntry, ActionStatus};
 
@@ -1088,6 +1113,7 @@ fn actions_tab_lists_pending_applied_and_rejected_items_with_approve_buttons() {
 
 #[test]
 fn command_lab_dialog_has_global_auto_watch_and_no_delete_button() {
+    let _theme = theme_guard();
     use agent_lab::ui::lab_dialog::{show_lab_dialog, LabDialogState};
 
     let ctx = egui::Context::default();
@@ -1117,6 +1143,7 @@ fn command_lab_dialog_has_global_auto_watch_and_no_delete_button() {
 
 #[test]
 fn top_bar_shows_the_pending_approval_count() {
+    let _theme = theme_guard();
     let ctx = egui::Context::default();
     let statuses = HashMap::new();
     let texts = frame_texts(&ctx, |ctx| {
@@ -1341,6 +1368,7 @@ fn command_lab_has_no_console_and_its_overseer_sits_at_the_center() {
 
 #[test]
 fn canvas_renders_the_command_lab_badge_and_conduits() {
+    let _theme = theme_guard();
     use agent_lab::model::{LabLink, LinkKind};
     use agent_lab::ui::lab_dialog::{show_connect_labs_dialog, ConnectLabsDialogState};
 
@@ -1531,6 +1559,7 @@ fn live_edges_follow_active_chips_and_fade_out() {
 
 #[test]
 fn ring_canvas_renders_1_3_9_workers_across_zoom_levels() {
+    let _theme = theme_guard();
     use agent_lab::model::StationKind;
     use agent_lab::sim::world::{compute_lab_auto_fit_size, ring_agent_count};
 
@@ -1626,6 +1655,7 @@ fn effective_auto_watch_falls_back_to_the_global_default() {
 
 #[test]
 fn same_lab_packets_and_watch_lines_render_finite_geometry() {
+    let _theme = theme_guard();
     let (cmd, a, b, eo, lo, w) = overseer_world();
     let mut labs = vec![cmd, a.clone(), b];
     let agents = vec![eo, lo.clone(), w.clone()];
@@ -1684,6 +1714,7 @@ fn same_lab_packets_and_watch_lines_render_finite_geometry() {
 
 #[test]
 fn persona_manager_and_add_agent_dialogs_render_finite_geometry() {
+    let _theme = theme_guard();
     use agent_lab::model::{BehaviorPreset, PresetKind};
     use agent_lab::ui::lab_dialog::{show_add_agent_dialog, AddAgentDialogState};
     use agent_lab::ui::persona_dialog::{show_persona_dialog, PersonaDialogState};
@@ -1732,6 +1763,7 @@ fn persona_manager_and_add_agent_dialogs_render_finite_geometry() {
 
 #[test]
 fn agy_usage_displays_used_percent_in_top_bar_and_usage_tab() {
+    let _theme = theme_guard();
     let lab = Lab::new("Test Lab", PathBuf::from("/tmp"), [40.0, 40.0]);
     let agy_agent = AgentConfig::new(lab.id, "Nova", "Researcher", Provider::Agy);
     let agy_quota = AgyQuotaSnapshot {
@@ -1836,6 +1868,7 @@ fn agy_usage_displays_used_percent_in_top_bar_and_usage_tab() {
 
 #[test]
 fn redesigned_agent_window_renders_markdown_tool_timeline_and_all_tabs() {
+    let _theme = theme_guard();
     use agent_lab::model::{
         ActivityEntry, ChatMessage, MessageRole, StationKind, ToolCallRecord, ToolCallStatus,
     };
@@ -2018,6 +2051,7 @@ cargo test";
 
 #[test]
 fn agent_window_size_stays_stable_across_frames_on_all_tabs() {
+    let _theme = theme_guard();
     use agent_lab::model::{
         ActivityEntry, ChatMessage, MessageRole, StationKind, ToolCallRecord, ToolCallStatus,
     };
