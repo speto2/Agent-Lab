@@ -32,6 +32,7 @@ fn request(provider: Provider, root: PathBuf) -> TurnRequest {
         worker_reminder: None,
         raw_prompt: false,
         force_system_prompt: false,
+        auto_compact_window: None,
     }
 }
 
@@ -313,6 +314,14 @@ EOF2
 {"type":"result","subtype":"success","is_error":false,"result":"done"}
 EOF3
     exit 0 ;;
+  ENVCHECK:*)
+    tag="${last#ENVCHECK:}"
+    printf '%s' "${CLAUDE_CODE_AUTO_COMPACT_WINDOW:-UNSET}" > "$(dirname "$0")/claude.${tag}.env"
+    printf '%s\0' "$@" > "$(dirname "$0")/claude.${tag}.args"
+    echo '{"type":"system","subtype":"init","session_id":"sess-env"}'
+    echo '{"type":"assistant","message":{"usage":{"input_tokens":1000,"cache_read_input_tokens":40000,"cache_creation_input_tokens":2000},"content":[{"type":"text","text":"env ok"}]}}'
+    echo '{"type":"result","subtype":"success","is_error":false,"result":"env ok","session_id":"sess-env","usage":{"input_tokens":1000,"output_tokens":10}}'
+    exit 0 ;;
 esac
 printf '%s\0' "$@" > "$(dirname "$0")/claude.args"
 cat <<'EOF'
@@ -328,6 +337,33 @@ EOF
 const FAKE_AGY: &str = r#"#!/bin/sh
 # Discovery calls (`agy usage|models|mcp`) must not clobber the recorded turn args.
 case "$1" in usage|models|mcp) exit 0 ;; esac
+last=""; for a in "$@"; do last="$a"; done
+if [ "$last" = "/compact" ]; then
+  case " $* " in
+    *" conv-fail-1 "*)
+      echo x >> "$(dirname "$0")/agy.compact_fail.count"
+      echo "simulated compact failure" >&2
+      exit 1 ;;
+  esac
+  printf '%s\0' "$@" > "$(dirname "$0")/agy.compact.args"
+  echo '{"event":"init","conversation_id":"conv-big-1","init":{"cwd":".","tools":[],"expanded_commands":[{"name":"compact","type":"system"}]}}'
+  echo '{"event":"step_update","step_update":{"conversation_id":"conv-big-1","step_index":10,"state":"DONE","step_type":"agent_response","text_delta":"COMPACT_LEAK","usage":{"input_tokens":5000,"cache_read_tokens":200000}}}'
+  echo '{"event":"result","result":{"conversation_id":"conv-big-1","status":"SUCCESS","response":"COMPACT_LEAK","duration_seconds":0.2,"usage":{"input_tokens":5000,"output_tokens":50,"total_tokens":5050}}}'
+  exit 0
+fi
+case "$last" in
+  *BIGFAIL*)
+    echo '{"event":"init","conversation_id":"conv-fail-1","init":{"cwd":".","tools":[]}}'
+    echo '{"event":"step_update","step_update":{"conversation_id":"conv-fail-1","step_index":2,"state":"DONE","step_type":"agent_response","text_delta":"Big reply.","usage":{"input_tokens":20000,"cache_read_tokens":400000,"total_tokens":20000}}}'
+    echo '{"event":"result","result":{"conversation_id":"conv-fail-1","status":"SUCCESS","response":"Big reply.","duration_seconds":0.1,"usage":{"input_tokens":20000,"output_tokens":10,"total_tokens":20010}}}'
+    exit 0 ;;
+  *BIGTURN*)
+    echo '{"event":"init","conversation_id":"conv-big-1","init":{"cwd":".","tools":[]}}'
+    echo '{"event":"step_update","step_update":{"conversation_id":"conv-big-1","step_index":2,"state":"ACTIVE","step_type":"agent_response","text_delta":"Big reply."}}'
+    echo '{"event":"step_update","step_update":{"conversation_id":"conv-big-1","step_index":2,"state":"DONE","step_type":"agent_response","usage":{"input_tokens":20000,"cache_read_tokens":400000,"total_tokens":20000}}}'
+    echo '{"event":"result","result":{"conversation_id":"conv-big-1","status":"SUCCESS","response":"Big reply.","duration_seconds":0.2,"usage":{"input_tokens":20000,"output_tokens":10,"total_tokens":20010}}}'
+    exit 0 ;;
+esac
 printf '%s\0' "$@" > "$(dirname "$0")/agy.args"
 printf '%s' "${ORCA_AGENT_HOOK_ENDPOINT:-}" > "$(dirname "$0")/agy.orca_env"
 printf '{"event":"init","conversation_id":"conv-fake-9","init":{"cwd":"%s","tools":[]}}\n' "$PWD"
@@ -826,4 +862,379 @@ fn agy_raw_prompt_skips_persona_and_reminder_headers() {
     let prompt = args.last().unwrap();
     assert!(prompt.starts_with("[System Persona & Instructions]\nBe terse."));
     assert!(prompt.ends_with("[User Request]\nnow review the changes"));
+}
+
+#[test]
+fn session_is_stale_table() {
+    use agent_lab::runtime::{session_is_stale, SessionPolicy};
+    use chrono::{Duration as ChronoDuration, Utc};
+
+    let now = Utc::now();
+    let policy = SessionPolicy {
+        idle_reset_secs: 300,
+        min_context_tokens: 30_000,
+        auto_compact_tokens: 400_000,
+    };
+
+    // Exactly at threshold with sufficient context -> stale.
+    assert!(session_is_stale(
+        Some(now - ChronoDuration::seconds(300)),
+        now,
+        policy,
+        30_000
+    ));
+    // 1s below threshold -> fresh.
+    assert!(!session_is_stale(
+        Some(now - ChronoDuration::seconds(299)),
+        now,
+        policy,
+        50_000
+    ));
+    // Below min-context guard -> fresh.
+    assert!(!session_is_stale(
+        Some(now - ChronoDuration::seconds(3600)),
+        now,
+        policy,
+        29_999
+    ));
+    // Disabled (0) -> fresh.
+    let disabled = SessionPolicy {
+        idle_reset_secs: 0,
+        ..policy
+    };
+    assert!(!session_is_stale(
+        Some(now - ChronoDuration::seconds(3600)),
+        now,
+        disabled,
+        100_000
+    ));
+    // Missing last_active -> fresh.
+    assert!(!session_is_stale(None, now, policy, 100_000));
+}
+
+#[tokio::test]
+async fn claude_turn_passes_auto_compact_window_env_when_valid() {
+    let bin = fake_bin_dir();
+
+    // Valid window (>= 100_000) is passed as env var and context_tokens captured.
+    let mut req = request(Provider::Claude, scratch_dir("env-set"));
+    req.prompt = "ENVCHECK:set".into();
+    req.auto_compact_window = Some(400_000);
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let (_cancel_tx, cancel_rx) = oneshot::channel();
+    let outcome = run_claude_turn(req, tx, cancel_rx).await.expect("turn ok");
+    assert_eq!(outcome.usage.context_tokens, 43_000);
+    assert_eq!(
+        std::fs::read_to_string(bin.join("claude.set.env")).unwrap(),
+        "400000"
+    );
+
+    // Window below 100_000 is omitted.
+    let mut req = request(Provider::Claude, scratch_dir("env-low"));
+    req.prompt = "ENVCHECK:low".into();
+    req.auto_compact_window = Some(50_000);
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let (_cancel_tx, cancel_rx) = oneshot::channel();
+    run_claude_turn(req, tx, cancel_rx).await.expect("turn ok");
+    assert_eq!(
+        std::fs::read_to_string(bin.join("claude.low.env")).unwrap(),
+        "UNSET"
+    );
+}
+
+#[test]
+fn runtime_resets_stale_session_skips_raw_prompt_and_resets_workflows() {
+    use agent_lab::db::Store;
+    use agent_lab::model::{AgentUsageStats, Workflow, WorkflowStep};
+    use agent_lab::runtime::{spawn_runtime, RuntimeCommand, SessionPolicy};
+    use chrono::{Duration as ChronoDuration, Utc};
+
+    let bin = fake_bin_dir();
+    let store = Store::open_in_memory().unwrap();
+    let mut req = request(Provider::Claude, scratch_dir("stale-rt"));
+    req.agent.session_id = Some("old-sess".into());
+    store.upsert_lab(&req.lab).unwrap();
+    store.upsert_agent(&req.agent).unwrap();
+
+    let mut stats = AgentUsageStats::empty(req.agent.id);
+    stats.last_active = Some(Utc::now() - ChronoDuration::seconds(600));
+    stats.last_context_tokens = 50_000;
+    store.upsert_usage_stats(&stats).unwrap();
+
+    let mut handle = spawn_runtime(store.clone(), false);
+    handle.send(RuntimeCommand::SetSessionPolicy(SessionPolicy {
+        idle_reset_secs: 300,
+        min_context_tokens: 30_000,
+        auto_compact_tokens: 0,
+    }));
+
+    // 1. raw_prompt must NOT reset the stale session.
+    let mut raw_req = req.clone();
+    raw_req.prompt = "ENVCHECK:raw".into();
+    raw_req.raw_prompt = true;
+    handle.send(RuntimeCommand::SendPrompt {
+        req: Box::new(raw_req),
+    });
+    let mut saw_reset = false;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while std::time::Instant::now() < deadline {
+        if let Some(ev) = handle.try_recv_event() {
+            if matches!(ev, RuntimeEvent::SessionReset { agent_id, .. } if agent_id == req.agent.id)
+            {
+                saw_reset = true;
+            }
+            if matches!(ev, RuntimeEvent::StatusChanged { agent_id, status: AgentStatus::Idle } if agent_id == req.agent.id)
+            {
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!saw_reset, "raw_prompt must not auto-reset");
+    let raw_args = read_args(&bin.join("claude.raw.args"));
+    assert!(has_pair(&raw_args, "--resume", "old-sess"));
+
+    // 2. Restore stale timestamp and trigger a normal turn -> must reset (no --resume).
+    stats.last_active = Some(Utc::now() - ChronoDuration::seconds(600));
+    stats.last_context_tokens = 50_000;
+    store.upsert_usage_stats(&stats).unwrap();
+    let mut stale_req = req.clone();
+    stale_req.prompt = "ENVCHECK:stale".into();
+    handle.send(RuntimeCommand::SendPrompt {
+        req: Box::new(stale_req),
+    });
+    let mut saw_reset = false;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while std::time::Instant::now() < deadline {
+        if let Some(ev) = handle.try_recv_event() {
+            if matches!(ev, RuntimeEvent::SessionReset { agent_id, .. } if agent_id == req.agent.id)
+            {
+                saw_reset = true;
+            }
+            if matches!(ev, RuntimeEvent::StatusChanged { agent_id, status: AgentStatus::Idle } if agent_id == req.agent.id)
+            {
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(saw_reset, "stale normal turn must emit SessionReset");
+    let stale_args = read_args(&bin.join("claude.stale.args"));
+    assert!(
+        !stale_args.iter().any(|a| a == "--resume"),
+        "stale turn must not pass --resume: {stale_args:?}"
+    );
+
+    // 3. Workflow turn on a stale agent must also reset.
+    let mut wf_agent = request(Provider::Claude, scratch_dir("stale-wf"));
+    wf_agent.agent.session_id = Some("old-wf-sess".into());
+    store.upsert_lab(&wf_agent.lab).unwrap();
+    store.upsert_agent(&wf_agent.agent).unwrap();
+    let mut wf_stats = AgentUsageStats::empty(wf_agent.agent.id);
+    wf_stats.last_active = Some(Utc::now() - ChronoDuration::seconds(600));
+    wf_stats.last_context_tokens = 50_000;
+    store.upsert_usage_stats(&wf_stats).unwrap();
+    let mut wf = Workflow::new("StaleWF");
+    wf.steps
+        .push(WorkflowStep::new(0, wf_agent.agent.id, "ENVCHECK:wf"));
+    store.upsert_workflow(&wf).unwrap();
+    handle.send(RuntimeCommand::TriggerWorkflow {
+        workflow_id: wf.id,
+        initial_input: String::new(),
+        trigger_source: "test".into(),
+    });
+    let mut saw_wf_reset = false;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while std::time::Instant::now() < deadline {
+        if let Some(ev) = handle.try_recv_event() {
+            if matches!(ev, RuntimeEvent::SessionReset { agent_id, .. } if agent_id == wf_agent.agent.id)
+            {
+                saw_wf_reset = true;
+            }
+            if matches!(ev, RuntimeEvent::WorkflowRunUpdated(run) if run.workflow_id == wf.id && run.status.is_terminal())
+            {
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(saw_wf_reset, "stale workflow turn must emit SessionReset");
+    let wf_args = read_args(&bin.join("claude.wf.args"));
+    assert!(
+        !wf_args.iter().any(|a| a == "--resume"),
+        "stale workflow turn must not pass --resume: {wf_args:?}"
+    );
+}
+
+#[test]
+fn runtime_auto_compacts_agy_silently_and_stays_busy_until_done() {
+    use agent_lab::db::Store;
+    use agent_lab::runtime::{spawn_runtime, RuntimeCommand, SessionPolicy};
+
+    let bin = fake_bin_dir();
+    let compact_args_file = bin.join("agy.compact.args");
+    let _ = std::fs::remove_file(&compact_args_file);
+
+    let store = Store::open_in_memory().unwrap();
+    let mut req = request(Provider::Agy, scratch_dir("compact-agy"));
+    req.prompt = "BIGTURN".into();
+    let agent_id = req.agent.id;
+    store.upsert_lab(&req.lab).unwrap();
+    store.upsert_agent(&req.agent).unwrap();
+
+    let mut handle = spawn_runtime(store.clone(), false);
+    handle.send(RuntimeCommand::SetSessionPolicy(SessionPolicy {
+        idle_reset_secs: 0,
+        min_context_tokens: 30_000,
+        auto_compact_tokens: 400_000,
+    }));
+    handle.send(RuntimeCommand::SendPrompt {
+        req: Box::new(req.clone()),
+    });
+
+    let mut events = Vec::new();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while std::time::Instant::now() < deadline {
+        if let Some(ev) = handle.try_recv_event() {
+            let done = matches!(
+                &ev,
+                RuntimeEvent::StatusChanged {
+                    agent_id: id,
+                    status: AgentStatus::Idle,
+                } if *id == agent_id
+            );
+            events.push(ev);
+            if done {
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let compact_idx = events
+        .iter()
+        .position(|e| matches!(e, RuntimeEvent::SessionCompacted { agent_id: id, before: 420_000, after: None } if *id == agent_id))
+        .expect("SessionCompacted must be emitted");
+    let idle_idx = events
+        .iter()
+        .position(|e| matches!(e, RuntimeEvent::StatusChanged { agent_id: id, status: AgentStatus::Idle } if *id == agent_id))
+        .expect("Idle must follow compaction");
+    assert!(
+        compact_idx < idle_idx,
+        "agent must stay Thinking until compaction finishes"
+    );
+    assert!(
+        !events.iter().any(|e| matches!(e, RuntimeEvent::TextDelta { delta, .. } if delta.contains("COMPACT_LEAK"))),
+        "compaction output must not leak into chat"
+    );
+    let compact_args = read_args(&compact_args_file);
+    assert!(has_pair(&compact_args, "--conversation", "conv-big-1"));
+    assert!(has_pair(&compact_args, "-p", "/compact"));
+
+    // Successful compaction resets last_context_tokens so a later idle turn
+    // does not wipe the freshly compacted session.
+    let mut stats = store
+        .load_all_usage_stats()
+        .unwrap()
+        .into_iter()
+        .find(|s| s.agent_id == agent_id)
+        .expect("stats persisted");
+    assert_eq!(stats.last_context_tokens, 0);
+    stats.last_active = Some(chrono::Utc::now() - chrono::Duration::seconds(600));
+    store.upsert_usage_stats(&stats).unwrap();
+
+    handle.send(RuntimeCommand::SetSessionPolicy(SessionPolicy {
+        idle_reset_secs: 300,
+        min_context_tokens: 30_000,
+        auto_compact_tokens: 0,
+    }));
+    let mut follow_req = req;
+    follow_req.agent.session_id = Some("conv-big-1".into());
+    follow_req.prompt = "normal follow-up".into();
+    handle.send(RuntimeCommand::SendPrompt {
+        req: Box::new(follow_req),
+    });
+    let mut saw_reset = false;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while std::time::Instant::now() < deadline {
+        if let Some(ev) = handle.try_recv_event() {
+            if matches!(ev, RuntimeEvent::SessionReset { agent_id: id, .. } if id == agent_id) {
+                saw_reset = true;
+            }
+            if matches!(
+                ev,
+                RuntimeEvent::StatusChanged {
+                    agent_id: id,
+                    status: AgentStatus::Idle,
+                } if id == agent_id
+            ) {
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        !saw_reset,
+        "freshly compacted session must not be idle-reset on stale pre-compact count"
+    );
+}
+
+#[test]
+fn runtime_backs_off_after_failed_agy_compaction() {
+    use agent_lab::db::Store;
+    use agent_lab::runtime::{spawn_runtime, RuntimeCommand, SessionPolicy};
+
+    let bin = fake_bin_dir();
+    let count_file = bin.join("agy.compact_fail.count");
+    let _ = std::fs::remove_file(&count_file);
+
+    let store = Store::open_in_memory().unwrap();
+    let mut req = request(Provider::Agy, scratch_dir("compact-fail-agy"));
+    req.prompt = "BIGFAIL".into();
+    let agent_id = req.agent.id;
+    store.upsert_lab(&req.lab).unwrap();
+    store.upsert_agent(&req.agent).unwrap();
+
+    let mut handle = spawn_runtime(store, false);
+    handle.send(RuntimeCommand::SetSessionPolicy(SessionPolicy {
+        idle_reset_secs: 0,
+        min_context_tokens: 30_000,
+        auto_compact_tokens: 400_000,
+    }));
+
+    for _ in 0..2 {
+        handle.send(RuntimeCommand::SendPrompt {
+            req: Box::new(req.clone()),
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut saw_compacted = false;
+        while std::time::Instant::now() < deadline {
+            if let Some(ev) = handle.try_recv_event() {
+                if matches!(ev, RuntimeEvent::SessionCompacted { agent_id: id, .. } if id == agent_id)
+                {
+                    saw_compacted = true;
+                }
+                if matches!(
+                    ev,
+                    RuntimeEvent::StatusChanged {
+                        agent_id: id,
+                        status: AgentStatus::Idle,
+                    } if id == agent_id
+                ) {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!saw_compacted, "failed compaction must not emit SessionCompacted");
+    }
+
+    let attempts = std::fs::read_to_string(&count_file)
+        .unwrap_or_default()
+        .lines()
+        .count();
+    assert_eq!(
+        attempts, 1,
+        "second turn during cooldown must skip retrying /compact"
+    );
 }

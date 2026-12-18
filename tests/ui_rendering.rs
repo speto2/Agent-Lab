@@ -735,6 +735,8 @@ fn rich_canvas_renders_expanded_and_collapsed_labs_across_zoom_levels() {
             output_tokens: 3400,
             thinking_tokens: 800,
             cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            context_tokens: 0,
             total_tokens: 16200,
             tool_calls: 4,
         },
@@ -2435,4 +2437,39 @@ fn memory_tab_renders_empty_and_populated_for_worker_and_overseer() {
         !w_cfg.contains("Automatically remove old memories"),
         "{w_cfg}"
     );
+}
+
+#[test]
+fn settings_workspace_tab_renders_sessions_and_tokens_section() {
+    let _theme = theme_guard();
+    let ctx = egui::Context::default();
+    let mut theme_cfg = ThemeConfig::default();
+    let mut app_cfg = AppSettings::default();
+    theme::apply_all(&ctx, &theme_cfg, &app_cfg);
+
+    let mut panel_state = SettingsPanelState {
+        tab: SettingsTab::Workspace,
+    };
+    let raw_input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1280.0, 900.0),
+        )),
+        ..Default::default()
+    };
+    let full_output = ctx.run(raw_input, |ctx| {
+        let _ = show_settings_panel(
+            ctx,
+            &mut panel_state,
+            &mut theme_cfg,
+            &mut app_cfg,
+            true,
+            true,
+        );
+    });
+    let joined = rendered_texts(&full_output.shapes).join("\n");
+    assert!(joined.contains("SESSIONS & TOKENS"), "got: {joined}");
+    assert!(joined.contains("Idle session reset"), "got: {joined}");
+    assert!(joined.contains("Auto-compact"), "got: {joined}");
+    assert!(joined.contains("Max handoff chain depth"), "got: {joined}");
 }

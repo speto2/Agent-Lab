@@ -331,6 +331,7 @@ pub async fn execute_workflow<E: StepExecutor>(
             worker_reminder: None,
             raw_prompt: false,
             force_system_prompt: false,
+            auto_compact_window: None,
         };
 
         let result = executor.execute_step(req).await;

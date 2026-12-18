@@ -470,3 +470,35 @@ fn parses_agy_init_slash_commands_and_skills_if_present() {
         .collect();
     assert_eq!(names, vec![("plan", false), ("ponytail", true)]);
 }
+
+#[test]
+fn parses_cache_creation_and_per_call_context_tokens() {
+    // Claude result.usage carries cache_creation_input_tokens; context comes from assistant event.
+    let claude_assistant = r#"{"type":"assistant","message":{"usage":{"input_tokens":500,"cache_read_input_tokens":12000,"cache_creation_input_tokens":3000},"content":[{"type":"text","text":"hi"}]}}"#;
+    let items = parse_stream_json_line(claude_assistant);
+    assert!(items.contains(&ParsedStreamItem::ContextTokens(15_500)));
+
+    let claude_result = r#"{"type":"result","subtype":"success","is_error":false,"result":"hi","usage":{"input_tokens":9000,"output_tokens":400,"cache_read_input_tokens":50000,"cache_creation_input_tokens":4500}}"#;
+    let res = parse_stream_json_line(claude_result);
+    let usage = res
+        .iter()
+        .find_map(|i| match i {
+            ParsedStreamItem::FinalResult { usage, .. } => Some(usage.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(usage.cache_creation_tokens, 4_500);
+    assert_eq!(usage.cache_read_tokens, 50_000);
+    assert_eq!(usage.context_tokens, 0, "result.usage is cumulative");
+
+    // agy DONE step_update carries per-step input + cache_read tokens.
+    let agy_step = r#"{"event":"step_update","step_update":{"conversation_id":"c1","step_index":5,"state":"DONE","step_type":"agent_response","usage":{"input_tokens":2768,"output_tokens":98,"cache_read_tokens":18353,"total_tokens":2866}}}"#;
+    let agy_items = parse_stream_json_line(agy_step);
+    assert!(agy_items.contains(&ParsedStreamItem::ContextTokens(21_121)));
+
+    // ACTIVE step_update does not emit context tokens.
+    let agy_active = r#"{"event":"step_update","step_update":{"conversation_id":"c1","step_index":5,"state":"ACTIVE","step_type":"agent_response","usage":{"input_tokens":2768,"cache_read_tokens":18353}}}"#;
+    assert!(!parse_stream_json_line(agy_active)
+        .iter()
+        .any(|i| matches!(i, ParsedStreamItem::ContextTokens(_))));
+}

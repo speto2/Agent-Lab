@@ -11,6 +11,27 @@ use crate::model::{
     Provider, QuotaBucket, QuotaGroup, StationKind, TurnUsage, WorkflowRun,
 };
 
+/// Runtime-owned session lifecycle and auto-compaction policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionPolicy {
+    /// Idle seconds before clearing `session_id` (0 = disabled).
+    pub idle_reset_secs: u64,
+    /// Minimum `last_context_tokens` required before idle auto-reset fires.
+    pub min_context_tokens: u64,
+    /// Context size threshold for auto-compaction (0 = disabled).
+    pub auto_compact_tokens: u64,
+}
+
+impl Default for SessionPolicy {
+    fn default() -> Self {
+        Self {
+            idle_reset_secs: 300,
+            min_context_tokens: 30_000,
+            auto_compact_tokens: 400_000,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct TurnRequest {
     pub agent: AgentConfig,
@@ -33,6 +54,9 @@ pub struct TurnRequest {
     /// turn (used when the first turn of a fresh session was a `raw_prompt`
     /// slash command and therefore skipped the initial system prompt).
     pub force_system_prompt: bool,
+    /// Optional `CLAUDE_CODE_AUTO_COMPACT_WINDOW` value passed to Claude CLI
+    /// (values below 100_000 are ignored).
+    pub auto_compact_window: Option<u64>,
 }
 
 impl TurnRequest {
@@ -83,6 +107,15 @@ pub enum RuntimeEvent {
     SessionBound {
         agent_id: Uuid,
         session_id: String,
+    },
+    SessionReset {
+        agent_id: Uuid,
+        idle_secs: u64,
+    },
+    SessionCompacted {
+        agent_id: Uuid,
+        before: u64,
+        after: Option<u64>,
     },
     StatusChanged {
         agent_id: Uuid,
@@ -172,6 +205,9 @@ pub enum ParsedStreamItem {
     },
     PermissionBlocked(String),
     RateLimit(ClaudeRateLimitWindow),
+    /// Per-call live context size (`input + cache_read + cache_creation`)
+    /// emitted by an assistant/step event.
+    ContextTokens(u64),
     /// Commands listed by a CLI `init` line.
     SlashCommands(Vec<crate::runtime::slash::SlashCommandInfo>),
     FinalResult {
@@ -647,6 +683,17 @@ pub fn parse_stream_json_line(line: &str) -> Vec<ParsedStreamItem> {
             parse_inner_stream_event(&v, &mut items);
         }
         "assistant" | "message" => {
+            // Track per-call context size from the assistant message's usage
+            // (`result.usage` sums the entire loop and would overstate it).
+            let call_usage = v
+                .get("message")
+                .and_then(|m| m.get("usage"))
+                .or_else(|| v.get("usage"));
+            let ctx = call_context_tokens(call_usage);
+            if ctx > 0 {
+                items.push(ParsedStreamItem::ContextTokens(ctx));
+            }
+
             // Claude / Agy assistant block containing text and/or tool_use blocks
             let content_arr = v
                 .get("message")
@@ -834,6 +881,13 @@ fn parse_agy_step_update(su: &Value, has_top_sid: bool, items: &mut Vec<ParsedSt
     let step_type = su.get("step_type").and_then(|x| x.as_str()).unwrap_or("");
     let state = su.get("state").and_then(|x| x.as_str()).unwrap_or("");
 
+    if state == "DONE" {
+        let ctx = call_context_tokens(su.get("usage"));
+        if ctx > 0 {
+            items.push(ParsedStreamItem::ContextTokens(ctx));
+        }
+    }
+
     match step_type {
         "agent_response" => {
             if let Some(delta) = su.get("text_delta").and_then(|x| x.as_str()) {
@@ -984,6 +1038,26 @@ fn parse_result_object(v: &Value) -> ParsedStreamItem {
     }
 }
 
+fn call_context_tokens(u: Option<&Value>) -> u64 {
+    let Some(u) = u else {
+        return 0;
+    };
+    let input = u.get("input_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
+    let cache_read = u
+        .get("cache_read_tokens")
+        .or_else(|| u.get("cache_read_input_tokens"))
+        .and_then(|x| x.as_u64())
+        .unwrap_or(0);
+    let cache_create = u
+        .get("cache_creation_tokens")
+        .or_else(|| u.get("cache_creation_input_tokens"))
+        .and_then(|x| x.as_u64())
+        .unwrap_or(0);
+    input
+        .saturating_add(cache_read)
+        .saturating_add(cache_create)
+}
+
 fn parse_usage_obj(u: Option<&Value>) -> TurnUsage {
     let Some(u) = u else {
         return TurnUsage::default();
@@ -997,6 +1071,11 @@ fn parse_usage_obj(u: Option<&Value>) -> TurnUsage {
     let cache_read_tokens = u
         .get("cache_read_tokens")
         .or_else(|| u.get("cache_read_input_tokens"))
+        .and_then(|x| x.as_u64())
+        .unwrap_or(0);
+    let cache_creation_tokens = u
+        .get("cache_creation_tokens")
+        .or_else(|| u.get("cache_creation_input_tokens"))
         .and_then(|x| x.as_u64())
         .unwrap_or(0);
     let total_tokens = u
@@ -1013,6 +1092,8 @@ fn parse_usage_obj(u: Option<&Value>) -> TurnUsage {
         output_tokens,
         thinking_tokens,
         cache_read_tokens,
+        cache_creation_tokens,
+        context_tokens: 0,
         total_tokens,
         tool_calls: 0,
     }

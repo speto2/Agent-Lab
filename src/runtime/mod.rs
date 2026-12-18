@@ -6,5 +6,5 @@ pub mod scheduler;
 pub mod slash;
 pub mod terminal;
 
-pub use manager::{spawn_runtime, RuntimeCommand, RuntimeHandle};
-pub use protocol::{RuntimeEvent, TurnOutcome, TurnRequest};
+pub use manager::{session_is_stale, spawn_runtime, RuntimeCommand, RuntimeHandle};
+pub use protocol::{RuntimeEvent, SessionPolicy, TurnOutcome, TurnRequest};

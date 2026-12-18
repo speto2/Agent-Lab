@@ -583,7 +583,7 @@ fn show_workspace_tab(
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui
                 .small_button("Reset Workspace")
-                .on_hover_text("Reset canvas and viewport preferences")
+                .on_hover_text("Reset canvas, viewport, session, and token preferences")
                 .clicked()
             {
                 let def = AppSettings::default();
@@ -592,6 +592,12 @@ fn show_workspace_tab(
                 settings.sidebar_open_on_startup = def.sidebar_open_on_startup;
                 settings.zoom_sensitivity = def.zoom_sensitivity;
                 settings.low_power_idle = def.low_power_idle;
+                settings.session_idle_reset_enabled = def.session_idle_reset_enabled;
+                settings.session_idle_reset_secs = def.session_idle_reset_secs;
+                settings.idle_reset_min_context_tokens = def.idle_reset_min_context_tokens;
+                settings.auto_compact_enabled = def.auto_compact_enabled;
+                settings.auto_compact_tokens = def.auto_compact_tokens;
+                settings.max_chain_depth = def.max_chain_depth;
                 *app_changed = true;
             }
         });
@@ -672,6 +678,126 @@ fn show_workspace_tab(
         RichText::new("Lowers idle repaint rate (10 fps) during quiet overnight Night Shift sessions.")
             .size(hint_size)
             .color(pal.text_muted),
+    );
+
+    ui.add_space(10.0);
+    ui.separator();
+    ui.add_space(8.0);
+
+    ui.label(
+        RichText::new("SESSIONS & TOKENS")
+            .monospace()
+            .size(section_size)
+            .strong()
+            .color(pal.text_muted),
+    );
+    ui.add_space(6.0);
+
+    ui.horizontal(|ui| {
+        if ui
+            .checkbox(&mut settings.session_idle_reset_enabled, "Idle session reset")
+            .changed()
+        {
+            *app_changed = true;
+        }
+        let mut mins = (settings.session_idle_reset_secs / 60).max(1);
+        if ui
+            .add_enabled(
+                settings.session_idle_reset_enabled,
+                egui::DragValue::new(&mut mins)
+                    .range(1..=1440)
+                    .suffix(" min"),
+            )
+            .changed()
+        {
+            settings.session_idle_reset_secs = mins.saturating_mul(60);
+            *app_changed = true;
+        }
+    });
+    ui.label(
+        RichText::new(
+            "Starts a fresh CLI session after idle time (transcript kept; memory re-injected).",
+        )
+        .size(hint_size)
+        .color(pal.text_muted),
+    );
+
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.label("Min context for idle reset");
+        let mut min_k = settings.idle_reset_min_context_tokens / 1000;
+        if ui
+            .add_enabled(
+                settings.session_idle_reset_enabled,
+                egui::DragValue::new(&mut min_k)
+                    .range(0..=2000)
+                    .suffix("K tok"),
+            )
+            .changed()
+        {
+            settings.idle_reset_min_context_tokens = min_k.saturating_mul(1000);
+            *app_changed = true;
+        }
+    });
+    ui.label(
+        RichText::new("Skips idle reset when the last turn's context is smaller than this guard.")
+            .size(hint_size)
+            .color(pal.text_muted),
+    );
+
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        if ui
+            .checkbox(&mut settings.auto_compact_enabled, "Auto-compact")
+            .changed()
+        {
+            *app_changed = true;
+        }
+        let mut compact_k = (settings.auto_compact_tokens / 1000).clamp(100, 2000);
+        if ui
+            .add_enabled(
+                settings.auto_compact_enabled,
+                egui::DragValue::new(&mut compact_k)
+                    .range(100..=2000)
+                    .speed(10.0)
+                    .suffix("K tok"),
+            )
+            .changed()
+        {
+            settings.auto_compact_tokens = compact_k.saturating_mul(1000);
+            *app_changed = true;
+        }
+    });
+    ui.label(
+        RichText::new(
+            "Claude uses CLAUDE_CODE_AUTO_COMPACT_WINDOW (capped at the model's window, so 200K models compact at their own limit). agy runs /compact after a turn above this threshold.",
+        )
+        .size(hint_size)
+        .color(pal.text_muted),
+    );
+
+    ui.add_space(6.0);
+    egui::Grid::new("settings_sessions_grid")
+        .num_columns(2)
+        .spacing([14.0, 8.0])
+        .show(ui, |ui| {
+            ui.label("Max handoff chain depth");
+            let mut depth = settings.max_chain_depth.clamp(1, 20);
+            if ui
+                .add(egui::Slider::new(&mut depth, 1..=20))
+                .changed()
+            {
+                settings.max_chain_depth = depth;
+                *app_changed = true;
+            }
+            ui.end_row();
+        });
+    ui.label(
+        RichText::new(
+            "Overseer dispatch chain depth limit (10 tasks/min rate limit still applies).",
+        )
+        .size(hint_size)
+        .color(pal.text_muted),
     );
 
     ui.add_space(10.0);

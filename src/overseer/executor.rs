@@ -18,7 +18,7 @@ use crate::model::{
     WorkflowTrigger,
 };
 use crate::overseer::actions::{parse_actions, OverseerAction, TriggerSpec};
-use crate::overseer::guard::{DispatchGuard, MAX_CHAIN_DEPTH};
+use crate::overseer::guard::DispatchGuard;
 use crate::overseer::memory::{check_remember, check_replace, MAX_REMEMBER_PER_REPLY};
 use crate::ui::theme::ThemeConfig;
 
@@ -742,8 +742,9 @@ fn run(
                 ));
             }
             let depth = guard.depth(actor.id).saturating_add(1);
-            if depth > MAX_CHAIN_DEPTH {
-                return Err(format!("dispatch chain too deep (max {MAX_CHAIN_DEPTH})"));
+            let max_depth = guard.max_depth();
+            if depth > max_depth {
+                return Err(format!("dispatch chain too deep (max {max_depth})"));
             }
             if !guard.can_send(actor.id, now) {
                 return Err("rate limit reached (tasks per minute); wait".to_string());

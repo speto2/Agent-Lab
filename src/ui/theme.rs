@@ -141,6 +141,12 @@ pub struct AppSettings {
     pub sidebar_open_on_startup: bool,
     pub zoom_sensitivity: f32,
     pub low_power_idle: bool,
+    pub session_idle_reset_enabled: bool,
+    pub session_idle_reset_secs: u64,
+    pub idle_reset_min_context_tokens: u64,
+    pub auto_compact_enabled: bool,
+    pub auto_compact_tokens: u64,
+    pub max_chain_depth: u8,
 }
 
 impl Default for AppSettings {
@@ -153,6 +159,30 @@ impl Default for AppSettings {
             sidebar_open_on_startup: true,
             zoom_sensitivity: 1.0,
             low_power_idle: false,
+            session_idle_reset_enabled: true,
+            session_idle_reset_secs: 300,
+            idle_reset_min_context_tokens: 30_000,
+            auto_compact_enabled: true,
+            auto_compact_tokens: 400_000,
+            max_chain_depth: crate::overseer::guard::DEFAULT_MAX_CHAIN_DEPTH,
+        }
+    }
+}
+
+impl AppSettings {
+    pub fn session_policy(&self) -> crate::runtime::protocol::SessionPolicy {
+        crate::runtime::protocol::SessionPolicy {
+            idle_reset_secs: if self.session_idle_reset_enabled {
+                self.session_idle_reset_secs
+            } else {
+                0
+            },
+            min_context_tokens: self.idle_reset_min_context_tokens,
+            auto_compact_tokens: if self.auto_compact_enabled {
+                self.auto_compact_tokens
+            } else {
+                0
+            },
         }
     }
 }

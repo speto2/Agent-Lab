@@ -91,6 +91,8 @@ pub fn agy_persona_step(
 pub fn runtime_event_agent(ev: &RuntimeEvent) -> Option<Uuid> {
     match ev {
         RuntimeEvent::SessionBound { agent_id, .. }
+        | RuntimeEvent::SessionReset { agent_id, .. }
+        | RuntimeEvent::SessionCompacted { agent_id, .. }
         | RuntimeEvent::StatusChanged { agent_id, .. }
         | RuntimeEvent::TextDelta { agent_id, .. }
         | RuntimeEvent::ToolStarted { agent_id, .. }
@@ -386,6 +388,11 @@ impl AgentLabApp {
             .and_then(|raw| serde_json::from_str::<AppSettings>(&raw).ok())
             .unwrap_or_default();
         let sidebar_open = app_settings.sidebar_open_on_startup;
+        runtime.send(RuntimeCommand::SetSessionPolicy(
+            app_settings.session_policy(),
+        ));
+        let mut dispatch_guard = crate::overseer::guard::DispatchGuard::default();
+        dispatch_guard.set_max_depth(app_settings.max_chain_depth);
 
         Self {
             store,
@@ -437,7 +444,7 @@ impl AgentLabApp {
             overseer_root,
             auto_watch_default,
             pending_feedback: HashMap::new(),
-            dispatch_guard: Default::default(),
+            dispatch_guard,
             auto_watch: Default::default(),
             reply_offsets: HashMap::new(),
             action_log: Vec::new(),
@@ -725,6 +732,45 @@ impl AgentLabApp {
                     if let Some(a) = self.agents.iter_mut().find(|a| a.id == agent_id) {
                         a.session_id = Some(session_id);
                     }
+                }
+                RuntimeEvent::SessionReset {
+                    agent_id,
+                    idle_secs,
+                } => {
+                    if let Some(a) = self.agents.iter_mut().find(|a| a.id == agent_id) {
+                        a.session_id = None;
+                    }
+                    self.set_agy_persona_pending(agent_id, false);
+                    let mins = (idle_secs / 60).max(1);
+                    let note = format!("Session auto-reset after {mins} min idle");
+                    self.push_system_message(agent_id, note.clone());
+                    self.push_activity(agent_id, "RESET", note, None);
+                }
+                RuntimeEvent::SessionCompacted {
+                    agent_id,
+                    before,
+                    after,
+                } => {
+                    if let Some(st) = self.usage_stats.get_mut(&agent_id) {
+                        st.last_context_tokens = after.unwrap_or(0);
+                    }
+                    let fmt_k = |n: u64| {
+                        if n >= 1_000 {
+                            format!("{}K", n / 1_000)
+                        } else {
+                            n.to_string()
+                        }
+                    };
+                    let note = match after {
+                        Some(after) => format!(
+                            "Session auto-compacted ({} → {} tokens)",
+                            fmt_k(before),
+                            fmt_k(after)
+                        ),
+                        None => format!("Session auto-compacted (was {} tokens)", fmt_k(before)),
+                    };
+                    self.push_system_message(agent_id, note.clone());
+                    self.push_activity(agent_id, "COMPACT", note, None);
                 }
                 RuntimeEvent::StatusChanged { agent_id, status } => {
                     self.note_entering_approval(agent_id, &status);
@@ -1356,6 +1402,7 @@ impl AgentLabApp {
                 worker_reminder,
                 raw_prompt,
                 force_system_prompt,
+                auto_compact_window: None,
             }),
         });
     }
@@ -1445,6 +1492,7 @@ impl AgentLabApp {
             worker_reminder: None,
             raw_prompt: false,
             force_system_prompt: false,
+            auto_compact_window: None,
         };
 
         let has_session = agent.session_id.as_deref().is_some_and(|s| !s.is_empty());
@@ -1843,6 +1891,9 @@ impl eframe::App for AgentLabApp {
                         self.theme_dirty = true;
                     }
                     SettingsPanelAction::UpdateAppSettings(cfg) => {
+                        self.dispatch_guard.set_max_depth(cfg.max_chain_depth);
+                        self.runtime
+                            .send(RuntimeCommand::SetSessionPolicy(cfg.session_policy()));
                         self.app_settings = cfg;
                         theme::apply_all(ctx, &self.theme_config, &self.app_settings);
                         self.settings_dirty = true;
