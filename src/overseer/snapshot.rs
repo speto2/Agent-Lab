@@ -6,15 +6,14 @@ use uuid::Uuid;
 
 use crate::model::{
     find_preset_by_id, AgentConfig, AgentStatus, BehaviorPreset, ChatMessage, Lab, LabLink,
-    MessageRole, PresetKind, Workflow,
+    MemoryEntry, MessageRole, PresetKind, Workflow,
 };
+use crate::overseer::memory::render_for_snapshot;
 
 /// Upper bound of one snapshot in bytes, truncation marker included.
 pub const SNAPSHOT_MAX_BYTES: usize = 8 * 1024;
 /// Appended when a snapshot was cut to fit [`SNAPSHOT_MAX_BYTES`].
 pub const TRUNCATION_MARKER: &str = "\n[snapshot truncated]";
-/// Longest memory excerpt (from the end of the file) put into a snapshot.
-const MEMORY_MAX_BYTES: usize = 2 * 1024;
 const LAST_MESSAGE_CHARS: usize = 160;
 
 /// Read-only view of the app state a snapshot is built from.
@@ -30,8 +29,10 @@ pub struct SnapshotInput<'a> {
     pub auto_watch_default: bool,
     /// User-created Role & Personality presets for resolving labels.
     pub custom_presets: &'a [BehaviorPreset],
-    /// The overseer's memory file content (EO: `memory.md`; LO: its Lab note file).
-    pub memory: &'a str,
+    /// The overseer's stored memory entries (keyed by agent in SQLite).
+    pub memory: &'a [MemoryEntry],
+    /// Whether automatic TTL expiry is enabled for this overseer.
+    pub memory_auto_prune: bool,
 }
 
 fn on_off(v: bool) -> &'static str {
@@ -112,7 +113,11 @@ fn write_agent(out: &mut String, input: &SnapshotInput<'_>, a: &AgentConfig, las
                 .find(|m| m.role == MessageRole::Assistant && !m.content.trim().is_empty())
         });
         if let Some(m) = last {
-            let _ = write!(out, " last=\"{}\"", one_line(&m.content, LAST_MESSAGE_CHARS));
+            let _ = write!(
+                out,
+                " last=\"{}\"",
+                one_line(&m.content, LAST_MESSAGE_CHARS)
+            );
         }
     }
     out.push('\n');
@@ -140,25 +145,8 @@ fn write_custom_presets(out: &mut String, custom_presets: &[BehaviorPreset]) {
     }
 }
 
-fn write_memory(out: &mut String, memory: &str) {
-    let memory = memory.trim();
-    out.push_str("Memory:\n");
-    if memory.is_empty() {
-        out.push_str("  (empty)\n");
-        return;
-    }
-    let tail = if memory.len() > MEMORY_MAX_BYTES {
-        let mut start = memory.len() - MEMORY_MAX_BYTES;
-        while !memory.is_char_boundary(start) {
-            start += 1;
-        }
-        format!("(older notes omitted)\n{}", &memory[start..])
-    } else {
-        memory.to_string()
-    };
-    for line in tail.lines() {
-        let _ = writeln!(out, "  {line}");
-    }
+fn write_memory(out: &mut String, memory: &[MemoryEntry], auto_prune: bool) {
+    out.push_str(&render_for_snapshot(memory, auto_prune));
 }
 
 /// Cuts `s` to at most [`SNAPSHOT_MAX_BYTES`] on a char boundary and appends
@@ -177,8 +165,10 @@ pub fn cap_snapshot(s: String) -> String {
 }
 
 /// Whole-environment snapshot for the Environment Overseer.
+/// Memory is emitted first so `cap_snapshot` never truncates it in large environments.
 pub fn build_env_snapshot(input: &SnapshotInput<'_>) -> String {
     let mut out = String::new();
+    write_memory(&mut out, input.memory, input.memory_auto_prune);
     let _ = writeln!(out, "Labs ({}):", input.labs.len());
     for lab in input.labs {
         if lab.is_command() {
@@ -239,13 +229,17 @@ pub fn build_env_snapshot(input: &SnapshotInput<'_>) -> String {
     }
     let _ = writeln!(out, "Scheduler: {}", on_off(input.scheduler_enabled));
     let _ = writeln!(out, "Theme: {}", input.theme_name);
-    let _ = writeln!(out, "Auto-watch default: {}", on_off(input.auto_watch_default));
+    let _ = writeln!(
+        out,
+        "Auto-watch default: {}",
+        on_off(input.auto_watch_default)
+    );
     write_custom_presets(&mut out, input.custom_presets);
-    write_memory(&mut out, input.memory);
     cap_snapshot(out)
 }
 
 /// One-Lab snapshot for that Lab's Lab Overseer: no other Labs, links or workflows.
+/// Memory is emitted before the agent list so `cap_snapshot` never truncates it.
 pub fn build_lab_snapshot(lab_id: Uuid, input: &SnapshotInput<'_>) -> String {
     let mut out = String::new();
     match input.labs.iter().find(|l| l.id == lab_id) {
@@ -264,11 +258,11 @@ pub fn build_lab_snapshot(lab_id: Uuid, input: &SnapshotInput<'_>) -> String {
         }
         None => out.push_str("Your Lab: (not found)\n"),
     }
+    write_memory(&mut out, input.memory, input.memory_auto_prune);
     out.push_str("Agents:\n");
     for a in input.agents.iter().filter(|a| a.lab_id == lab_id) {
         write_agent(&mut out, input, a, !a.is_overseer());
     }
     write_custom_presets(&mut out, input.custom_presets);
-    write_memory(&mut out, input.memory);
     cap_snapshot(out)
 }

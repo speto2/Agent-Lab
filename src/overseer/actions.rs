@@ -131,6 +131,13 @@ pub enum OverseerAction {
     Remember {
         note: String,
     },
+    ForgetMemory {
+        ids: Vec<i64>,
+    },
+    ReplaceMemory {
+        id: i64,
+        note: String,
+    },
     ReportToOverseer {
         summary: String,
     },
@@ -154,6 +161,8 @@ impl OverseerAction {
             OverseerAction::SetTheme { .. } => "SetTheme",
             OverseerAction::SetAutoWatch { .. } => "SetAutoWatch",
             OverseerAction::Remember { .. } => "Remember",
+            OverseerAction::ForgetMemory { .. } => "ForgetMemory",
+            OverseerAction::ReplaceMemory { .. } => "ReplaceMemory",
             OverseerAction::ReportToOverseer { .. } => "ReportToOverseer",
         }
     }
@@ -187,6 +196,11 @@ impl OverseerAction {
                 }
             ),
             OverseerAction::Remember { .. } => "note".to_string(),
+            OverseerAction::ForgetMemory { ids } => {
+                let list: Vec<String> = ids.iter().map(|id| format!("#{id}")).collect();
+                list.join(", ")
+            }
+            OverseerAction::ReplaceMemory { id, .. } => format!("#{id}"),
             OverseerAction::ReportToOverseer { .. } => "report".to_string(),
         };
         format!("{} {}", self.name(), subject)

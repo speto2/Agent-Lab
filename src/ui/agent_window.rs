@@ -6,10 +6,14 @@ use uuid::Uuid;
 use crate::model::{
     find_preset_by_id, ActivityEntry, AgentConfig, AgentKind, AgentStatus, AgentUsageStats,
     AgyQuotaSnapshot, AvatarShape, BehaviorPreset, ChatMessage, ClaudeUsageSnapshot, EffortLevel,
-    Lab, MessageRole, ModelOption, PermissionMode, PresetKind, Provider, ToolCallRecord,
-    ToolCallStatus,
+    Lab, MemoryEntry, MessageRole, ModelOption, PermissionMode, PresetKind, Provider,
+    ToolCallRecord, ToolCallStatus,
 };
 use crate::overseer::log::{pending_count, ActionLogEntry, ActionStatus, LogTarget};
+use crate::overseer::memory::{
+    HARD_NOTES, LOCKED_WARN_BYTES, MAX_USER_NOTE_CHARS, MEMORY_TTL_DAYS, SOFT_NOTES,
+    UNLOCKED_BUDGET_BYTES,
+};
 use crate::runtime::slash::SlashCommandInfo;
 use crate::runtime::terminal::TerminalSession;
 use crate::ui::slash_popup::{self, SlashPopupState};
@@ -25,6 +29,8 @@ pub enum AgentTab {
     Config,
     /// Overseers only: applied, pending and rejected actions.
     Actions,
+    /// All agents: view, add, edit, delete and lock memory notes.
+    Memory,
 }
 
 #[derive(Debug, Clone)]
@@ -38,6 +44,12 @@ pub struct AgentWindowState {
     pub new_extra_dir: String,
     pub custom_model_input: String,
     pub slash_popup: SlashPopupState,
+    /// Inline memory editor: `(note_id, draft_text)`.
+    pub memory_edit: Option<(i64, String)>,
+    /// Draft text for the "Add note" input in the Memory tab.
+    pub memory_new: String,
+    /// Memory note id armed for second-click delete confirmation.
+    pub memory_delete_armed: Option<i64>,
 }
 
 impl Default for AgentWindowState {
@@ -50,6 +62,9 @@ impl Default for AgentWindowState {
             new_extra_dir: String::new(),
             custom_model_input: String::new(),
             slash_popup: SlashPopupState::default(),
+            memory_edit: None,
+            memory_new: String::new(),
+            memory_delete_armed: None,
         }
     }
 }
@@ -87,6 +102,23 @@ pub enum AgentWindowAction {
     OpenPersonaManager(PresetKind),
     /// The composer needs this agent's slash commands (folder scan).
     RequestSlashCommands(Uuid),
+    /// Add a user-authored (auto-locked) memory note to an agent.
+    MemoryAdd {
+        agent_id: Uuid,
+        note: String,
+    },
+    /// Edit a memory note (auto-locks and sets source to `user`).
+    MemoryEdit {
+        id: i64,
+        note: String,
+    },
+    /// Delete a memory note by id.
+    MemoryDelete(i64),
+    /// Lock or unlock a memory note by id.
+    MemorySetLocked {
+        id: i64,
+        locked: bool,
+    },
 }
 
 /// Widget id of an agent's chat composer text field (stable across frames
@@ -112,6 +144,7 @@ pub fn show_agent_window(
     action_log: &[ActionLogEntry],
     custom_presets: &[BehaviorPreset],
     slash_commands: &[SlashCommandInfo],
+    memories: &[MemoryEntry],
 ) -> Vec<AgentWindowAction> {
     let mut actions = Vec::new();
     let mut is_open = true;
@@ -158,6 +191,7 @@ pub fn show_agent_window(
                 messages.len(),
                 terminal_live,
                 pending_actions,
+                memories.len(),
             );
 
             // 3. Compact Live Telemetry Ribbon
@@ -206,6 +240,9 @@ pub fn show_agent_window(
                     } else {
                         win_state.active_tab = AgentTab::Chat;
                     }
+                }
+                AgentTab::Memory => {
+                    show_memory_tab(ui, agent, memories, win_state, &mut actions);
                 }
             }
         });
@@ -373,6 +410,7 @@ fn show_tab_bar(
     msg_count: usize,
     terminal_live: bool,
     pending_actions: usize,
+    memory_count: usize,
 ) {
     let pal = theme::palette();
     let typo = theme::typography();
@@ -470,6 +508,30 @@ fn show_tab_bar(
             win_state.config_baseline = Some(agent.clone());
             win_state.custom_model_input = agent.model.clone().unwrap_or_default();
         }
+
+        let mem_badge = if memory_count > 0 {
+            Some((memory_count.to_string(), pal.text_muted))
+        } else {
+            None
+        };
+        let mem_hover = if agent.is_overseer() {
+            "Notes this overseer remembers across turns (locked notes cannot be changed by the overseer)"
+        } else {
+            "Notes for this agent. Note: resumed agy sessions pick up changes after a session reset."
+        };
+        if draw_dossier_tab(
+            ui,
+            "Memory",
+            win_state.active_tab == AgentTab::Memory,
+            tab_font,
+            mem_badge.as_ref().map(|(s, c)| (s.as_str(), *c)),
+            None,
+        )
+        .on_hover_text(mem_hover)
+        .clicked()
+        {
+            win_state.active_tab = AgentTab::Memory;
+        }
     });
 
     // Crisp hairline rule directly beneath the tab strip
@@ -532,7 +594,8 @@ fn draw_dossier_tab(
                     paint_status_dot(ui, dot_col, true, 3.0);
                 }
                 if let Some((b_txt, b_col)) = badge {
-                    let b_fill = Color32::from_rgba_unmultiplied(b_col.r(), b_col.g(), b_col.b(), 28);
+                    let b_fill =
+                        Color32::from_rgba_unmultiplied(b_col.r(), b_col.g(), b_col.b(), 28);
                     egui::Frame::NONE
                         .fill(b_fill)
                         .corner_radius(CornerRadius::same(3))
@@ -589,7 +652,12 @@ fn show_telemetry_ribbon(
                 ui.spacing_mut().item_spacing.x = 6.0;
 
                 // Station
-                ui.label(RichText::new("STN").monospace().size(sz).color(pal.text_muted));
+                ui.label(
+                    RichText::new("STN")
+                        .monospace()
+                        .size(sz)
+                        .color(pal.text_muted),
+                );
                 ui.label(
                     RichText::new(status.target_station().short_label())
                         .monospace()
@@ -597,10 +665,20 @@ fn show_telemetry_ribbon(
                         .color(theme::status_color(status)),
                 );
 
-                ui.label(RichText::new("·").monospace().size(sz).color(pal.border_strong));
+                ui.label(
+                    RichText::new("·")
+                        .monospace()
+                        .size(sz)
+                        .color(pal.border_strong),
+                );
 
                 // Turns
-                ui.label(RichText::new("TURNS").monospace().size(sz).color(pal.text_muted));
+                ui.label(
+                    RichText::new("TURNS")
+                        .monospace()
+                        .size(sz)
+                        .color(pal.text_muted),
+                );
                 ui.label(
                     RichText::new(stats.total_turns.to_string())
                         .monospace()
@@ -608,7 +686,12 @@ fn show_telemetry_ribbon(
                         .color(pal.text_secondary),
                 );
 
-                ui.label(RichText::new("·").monospace().size(sz).color(pal.border_strong));
+                ui.label(
+                    RichText::new("·")
+                        .monospace()
+                        .size(sz)
+                        .color(pal.border_strong),
+                );
 
                 // Tokens with hover breakdown
                 let tok_hover = format!(
@@ -618,8 +701,13 @@ fn show_telemetry_ribbon(
                     format_num(stats.thinking_tokens),
                     format_num(stats.cache_read_tokens),
                 );
-                ui.label(RichText::new("TOK").monospace().size(sz).color(pal.text_muted))
-                    .on_hover_text(&tok_hover);
+                ui.label(
+                    RichText::new("TOK")
+                        .monospace()
+                        .size(sz)
+                        .color(pal.text_muted),
+                )
+                .on_hover_text(&tok_hover);
                 ui.label(
                     RichText::new(format_num(total_tokens))
                         .monospace()
@@ -628,7 +716,12 @@ fn show_telemetry_ribbon(
                 )
                 .on_hover_text(tok_hover);
 
-                ui.label(RichText::new("·").monospace().size(sz).color(pal.border_strong));
+                ui.label(
+                    RichText::new("·")
+                        .monospace()
+                        .size(sz)
+                        .color(pal.border_strong),
+                );
 
                 // Permission mode & session short ID
                 ui.label(
@@ -637,7 +730,12 @@ fn show_telemetry_ribbon(
                         .size(sz)
                         .color(theme::permission_color(agent.permission_mode)),
                 );
-                ui.label(RichText::new("·").monospace().size(sz).color(pal.border_strong));
+                ui.label(
+                    RichText::new("·")
+                        .monospace()
+                        .size(sz)
+                        .color(pal.border_strong),
+                );
                 let sess = agent
                     .session_id
                     .as_deref()
@@ -756,7 +854,10 @@ fn show_chat_tab(
     let jump_req_id = ui.id().with(("chat_jump_bottom", agent.id));
     let dock_h_id = ui.id().with(("chat_dock_h", agent.id));
     let default_dock_h = (typo.ui_font_size * 2.8 + 88.0).max(120.0);
-    let is_scrolled_up: bool = ui.ctx().data(|d| d.get_temp(scrolled_up_id)).unwrap_or(false);
+    let is_scrolled_up: bool = ui
+        .ctx()
+        .data(|d| d.get_temp(scrolled_up_id))
+        .unwrap_or(false);
     let jump_requested: bool = ui.ctx().data(|d| d.get_temp(jump_req_id)).unwrap_or(false);
     let measured_dock_h: f32 = ui
         .ctx()
@@ -768,11 +869,7 @@ fn show_chat_tab(
 
     let spacing_y = ui.spacing().item_spacing.y;
     let show_jump_bar = is_scrolled_up && !messages.is_empty();
-    let jump_bar_h = if show_jump_bar {
-        28.0 + spacing_y
-    } else {
-        0.0
-    };
+    let jump_bar_h = if show_jump_bar { 28.0 + spacing_y } else { 0.0 };
     let reserve_h = measured_dock_h + jump_bar_h + spacing_y * 2.0 + 12.0;
     let scroll_h = (ui.available_height() - reserve_h).max(100.0);
     let scroll_inner_w = (ui.available_width() - 16.0).max(180.0);
@@ -946,15 +1043,7 @@ fn show_chat_message(ui: &mut egui::Ui, agent: &AgentConfig, msg: &ChatMessage) 
                 .inner_margin(egui::Margin::symmetric(10, 7))
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
-                    show_msg_header_row(
-                        ui,
-                        msg,
-                        "YOU",
-                        pal.color_agy,
-                        None,
-                        false,
-                        mono_meta,
-                    );
+                    show_msg_header_row(ui, msg, "YOU", pal.color_agy, None, false, mono_meta);
                     if !msg.content.is_empty() {
                         ui.add_space(4.0);
                         ui.add(
@@ -1063,15 +1152,7 @@ fn show_chat_message(ui: &mut egui::Ui, agent: &AgentConfig, msg: &ChatMessage) 
                 .inner_margin(egui::Margin::symmetric(10, 7))
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
-                    show_msg_header_row(
-                        ui,
-                        msg,
-                        "SYSTEM",
-                        pal.color_error,
-                        None,
-                        false,
-                        mono_meta,
-                    );
+                    show_msg_header_row(ui, msg, "SYSTEM", pal.color_error, None, false, mono_meta);
                     if !msg.content.is_empty() {
                         ui.add_space(4.0);
                         ui.add(
@@ -1232,7 +1313,11 @@ fn show_tool_timeline(
                 .horizontal(|ui| {
                     paint_chevron(ui, is_open, pal.text_muted);
                     paint_status_dot(ui, agg_col, any_running, 2.8);
-                    let plural = if tool_calls.len() == 1 { "tool" } else { "tools" };
+                    let plural = if tool_calls.len() == 1 {
+                        "tool"
+                    } else {
+                        "tools"
+                    };
                     ui.label(
                         RichText::new(format!(
                             "TRACE · {} {plural} · {:.1}s",
@@ -1300,9 +1385,16 @@ fn show_tool_timeline(
                         let p = ui.painter();
                         let cx = rail_rect.center().x;
                         let cy = rail_rect.center().y;
-                        let bottom_y = if is_last { cy } else { rail_rect.bottom() + 4.0 };
+                        let bottom_y = if is_last {
+                            cy
+                        } else {
+                            rail_rect.bottom() + 4.0
+                        };
                         p.line_segment(
-                            [Pos2::new(cx, rail_rect.top() - 2.0), Pos2::new(cx, bottom_y)],
+                            [
+                                Pos2::new(cx, rail_rect.top() - 2.0),
+                                Pos2::new(cx, bottom_y),
+                            ],
                             Stroke::new(1.0_f32, pal.border_strong),
                         );
                         p.line_segment(
@@ -1312,12 +1404,8 @@ fn show_tool_timeline(
                         p.circle_filled(Pos2::new(cx, cy), 2.5, tc_col);
 
                         // Station tag
-                        let st_fill = Color32::from_rgba_unmultiplied(
-                            tc_col.r(),
-                            tc_col.g(),
-                            tc_col.b(),
-                            22,
-                        );
+                        let st_fill =
+                            Color32::from_rgba_unmultiplied(tc_col.r(), tc_col.g(), tc_col.b(), 22);
                         egui::Frame::NONE
                             .fill(st_fill)
                             .corner_radius(CornerRadius::same(2))
@@ -1580,8 +1668,7 @@ fn show_command_dock(
                         .fill(send_fill)
                         .stroke(send_stroke);
 
-                        if ui.add_enabled(can_send, send_btn).clicked()
-                            || (enter_send && can_send)
+                        if ui.add_enabled(can_send, send_btn).clicked() || (enter_send && can_send)
                         {
                             let prompt = win_state.prompt_draft.trim().to_string();
                             win_state.prompt_draft.clear();
@@ -1909,7 +1996,10 @@ fn show_actions_tab(
                             );
                         }
                         if entry.is_pending()
-                            || matches!((&entry.status, entry.target), (ActionStatus::Applied(_), Some(_)))
+                            || matches!(
+                                (&entry.status, entry.target),
+                                (ActionStatus::Applied(_), Some(_))
+                            )
                         {
                             ui.add_space(5.0);
                             ui.horizontal(|ui| {
@@ -2116,7 +2206,11 @@ fn show_status_tab(
                     let p = ui.painter();
                     let cx = rail_rect.center().x;
                     let cy = rail_rect.center().y;
-                    let end_y = if is_last { cy } else { rail_rect.bottom() + 4.0 };
+                    let end_y = if is_last {
+                        cy
+                    } else {
+                        rail_rect.bottom() + 4.0
+                    };
                     p.line_segment(
                         [Pos2::new(cx, rail_rect.top() - 2.0), Pos2::new(cx, end_y)],
                         Stroke::new(1.0_f32, pal.border_subtle),
@@ -2813,6 +2907,16 @@ fn show_config_tab(
                         .size(typo.scaled_ui(11.0))
                         .color(theme::permission_color(draft.permission_mode)),
                 );
+                if agent.is_overseer() {
+                    ui.add_space(6.0);
+                    ui.checkbox(
+                        &mut draft.memory_auto_prune,
+                        format!("Automatically remove old memories ({MEMORY_TTL_DAYS} days)"),
+                    )
+                    .on_hover_text(
+                        "Locked notes are never removed automatically. The hard cap still applies when off.",
+                    );
+                }
             });
 
             ui.add_space(8.0);
@@ -2958,6 +3062,315 @@ fn show_config_tab(
     });
 }
 
+fn show_memory_tab(
+    ui: &mut egui::Ui,
+    agent: &AgentConfig,
+    memories: &[MemoryEntry],
+    win_state: &mut AgentWindowState,
+    actions: &mut Vec<AgentWindowAction>,
+) {
+    let pal = theme::palette();
+    let typo = theme::typography();
+
+    // Clear stale editor/delete state if the note disappeared (e.g. auto-pruned).
+    if let Some((edit_id, _)) = win_state.memory_edit.as_ref() {
+        if !memories.iter().any(|m| m.id == *edit_id) {
+            win_state.memory_edit = None;
+        }
+    }
+    if let Some(arm_id) = win_state.memory_delete_armed {
+        if !memories.iter().any(|m| m.id == arm_id) {
+            win_state.memory_delete_armed = None;
+        }
+    }
+
+    let total_bytes: usize = memories.iter().map(|m| m.note.len()).sum();
+    let unlocked_count = memories.iter().filter(|m| !m.locked).count();
+    let unlocked_bytes: usize = memories
+        .iter()
+        .filter(|m| !m.locked)
+        .map(|m| m.note.len())
+        .sum();
+    let locked_bytes = total_bytes.saturating_sub(unlocked_bytes);
+    let est_tokens = total_bytes.div_ceil(4);
+    let warn = locked_bytes > LOCKED_WARN_BYTES
+        || (agent.is_overseer()
+            && (unlocked_count >= SOFT_NOTES || unlocked_bytes * 5 >= UNLOCKED_BUDGET_BYTES * 4));
+
+    let meter = if agent.is_overseer() {
+        let ttl = if agent.memory_auto_prune {
+            format!("auto-remove {MEMORY_TTL_DAYS}d")
+        } else {
+            "auto-remove off".to_string()
+        };
+        format!(
+            "{} notes, {:.1} KB (~{} tokens) · {unlocked_count}/{HARD_NOTES} unlocked ({:.1}/{:.1} KB) · {ttl}",
+            memories.len(),
+            total_bytes as f64 / 1024.0,
+            est_tokens,
+            unlocked_bytes as f64 / 1024.0,
+            UNLOCKED_BUDGET_BYTES as f64 / 1024.0,
+        )
+    } else {
+        format!(
+            "{} notes, {:.1} KB (~{} tokens)",
+            memories.len(),
+            total_bytes as f64 / 1024.0,
+            est_tokens,
+        )
+    };
+
+    ui.label(
+        RichText::new(meter)
+            .monospace()
+            .size(typo.scaled_mono(10.0))
+            .color(if warn {
+                pal.color_warn
+            } else {
+                pal.text_secondary
+            }),
+    );
+    if locked_bytes > LOCKED_WARN_BYTES {
+        ui.label(
+            RichText::new(format!(
+                "Locked notes total {:.1} KB (> {:.1} KB) and are included on every turn.",
+                locked_bytes as f64 / 1024.0,
+                LOCKED_WARN_BYTES as f64 / 1024.0
+            ))
+            .size(typo.scaled_ui(10.5))
+            .color(pal.color_warn),
+        );
+    }
+    if !agent.is_overseer() && agent.provider == Provider::Agy {
+        ui.label(
+            RichText::new(
+                "Note: agy reads the system prompt on a conversation's first turn. Reset the session after changing notes.",
+            )
+            .size(typo.scaled_ui(10.5))
+            .color(pal.text_muted),
+        );
+    }
+
+    ui.add_space(6.0);
+    // Add note form (user adds are automatically locked).
+    egui::Frame::NONE
+        .fill(pal.bg_lab)
+        .stroke(Stroke::new(1.0_f32, pal.border_subtle))
+        .corner_radius(CornerRadius::same(4))
+        .inner_margin(egui::Margin::symmetric(8, 6))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.label(
+                RichText::new("Add note (locked automatically)")
+                    .monospace()
+                    .size(typo.scaled_mono(10.0))
+                    .color(pal.text_muted),
+            );
+            ui.add_space(3.0);
+            ui.add(
+                egui::TextEdit::multiline(&mut win_state.memory_new)
+                    .id(egui::Id::new(("memory_new", agent.id)))
+                    .desired_rows(2)
+                    .desired_width(f32::INFINITY)
+                    .hint_text("Save a preference, decision, or convention..."),
+            );
+            ui.horizontal(|ui| {
+                let chars = win_state.memory_new.trim().chars().count();
+                let over_cap = chars > MAX_USER_NOTE_CHARS;
+                let can_add = chars > 0 && !over_cap;
+                if ui.add_enabled(can_add, egui::Button::new("Add")).clicked() {
+                    let note = win_state.memory_new.trim().to_string();
+                    win_state.memory_new.clear();
+                    actions.push(AgentWindowAction::MemoryAdd {
+                        agent_id: agent.id,
+                        note,
+                    });
+                }
+                ui.label(
+                    RichText::new(format!("{chars}/{MAX_USER_NOTE_CHARS}"))
+                        .monospace()
+                        .size(typo.scaled_mono(9.5))
+                        .color(if over_cap {
+                            pal.color_error
+                        } else {
+                            pal.text_muted
+                        }),
+                );
+            });
+        });
+
+    ui.add_space(6.0);
+
+    if memories.is_empty() {
+        let msg = if agent.is_overseer() {
+            "No notes yet. This overseer saves durable facts here."
+        } else {
+            "Workers do not write memories yet. Notes you add here are sent to this agent with each task."
+        };
+        ui.add_space(12.0);
+        ui.label(RichText::new(msg).color(pal.text_muted));
+        return;
+    }
+
+    let now = Utc::now();
+    egui::ScrollArea::vertical()
+        .id_salt(("memory_scroll", agent.id))
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            for entry in memories {
+                let age = format_memory_age(now, entry.updated_at);
+                let is_editing = win_state
+                    .memory_edit
+                    .as_ref()
+                    .is_some_and(|(id, _)| *id == entry.id);
+                let delete_armed = win_state.memory_delete_armed == Some(entry.id);
+
+                egui::Frame::NONE
+                    .fill(pal.bg_lab)
+                    .stroke(Stroke::new(
+                        1.0_f32,
+                        if entry.locked {
+                            pal.color_warn.linear_multiply(0.55)
+                        } else {
+                            pal.border_subtle
+                        },
+                    ))
+                    .corner_radius(CornerRadius::same(4))
+                    .inner_margin(egui::Margin::symmetric(8, 6))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.label(
+                                RichText::new(format!("#{}", entry.id))
+                                    .monospace()
+                                    .size(typo.scaled_mono(9.8))
+                                    .color(pal.text_muted),
+                            );
+                            if entry.locked {
+                                ui.label(
+                                    RichText::new("LOCKED")
+                                        .monospace()
+                                        .size(typo.scaled_mono(9.5))
+                                        .strong()
+                                        .color(pal.color_warn),
+                                );
+                            }
+                            ui.label(
+                                RichText::new(entry.source.ui_label())
+                                    .monospace()
+                                    .size(typo.scaled_mono(9.5))
+                                    .color(pal.text_secondary),
+                            );
+                            ui.label(
+                                RichText::new(age)
+                                    .monospace()
+                                    .size(typo.scaled_mono(9.5))
+                                    .color(pal.text_muted),
+                            );
+                        });
+
+                        ui.add_space(3.0);
+                        if is_editing {
+                            let mut clear_edit = false;
+                            if let Some((_, ref mut draft)) = win_state.memory_edit {
+                                ui.add(
+                                    egui::TextEdit::multiline(draft)
+                                        .id(egui::Id::new(("memory_edit", entry.id)))
+                                        .desired_rows(2)
+                                        .desired_width(f32::INFINITY),
+                                );
+                                ui.horizontal(|ui| {
+                                    let chars = draft.trim().chars().count();
+                                    let can_save = chars > 0 && chars <= MAX_USER_NOTE_CHARS;
+                                    if ui
+                                        .add_enabled(can_save, egui::Button::new("Save"))
+                                        .clicked()
+                                    {
+                                        let note = draft.trim().to_string();
+                                        clear_edit = true;
+                                        actions.push(AgentWindowAction::MemoryEdit {
+                                            id: entry.id,
+                                            note,
+                                        });
+                                    }
+                                    if ui.button("Cancel").clicked() {
+                                        clear_edit = true;
+                                    }
+                                    ui.label(
+                                        RichText::new(format!("{chars}/{MAX_USER_NOTE_CHARS}"))
+                                            .monospace()
+                                            .size(typo.scaled_mono(9.5))
+                                            .color(if chars > MAX_USER_NOTE_CHARS {
+                                                pal.color_error
+                                            } else {
+                                                pal.text_muted
+                                            }),
+                                    );
+                                });
+                            }
+                            if clear_edit {
+                                win_state.memory_edit = None;
+                            }
+                        } else {
+                            ui.label(
+                                RichText::new(&entry.note)
+                                    .size(typo.scaled_ui(11.5))
+                                    .color(pal.text_primary),
+                            );
+                            ui.add_space(3.0);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                let lock_label = if entry.locked { "Unlock" } else { "Lock" };
+                                if ui.small_button(lock_label).clicked() {
+                                    win_state.memory_delete_armed = None;
+                                    actions.push(AgentWindowAction::MemorySetLocked {
+                                        id: entry.id,
+                                        locked: !entry.locked,
+                                    });
+                                }
+                                if ui.small_button("Edit").clicked() {
+                                    win_state.memory_delete_armed = None;
+                                    win_state.memory_edit = Some((entry.id, entry.note.clone()));
+                                }
+                                if delete_armed {
+                                    if ui
+                                        .small_button(
+                                            RichText::new("Confirm").color(pal.color_error),
+                                        )
+                                        .clicked()
+                                    {
+                                        win_state.memory_delete_armed = None;
+                                        actions.push(AgentWindowAction::MemoryDelete(entry.id));
+                                    }
+                                    if ui.small_button("Cancel").clicked() {
+                                        win_state.memory_delete_armed = None;
+                                    }
+                                } else if ui.small_button("Delete").clicked() {
+                                    win_state.memory_delete_armed = Some(entry.id);
+                                }
+                            });
+                        }
+                    });
+                ui.add_space(4.0);
+            }
+        });
+}
+
+fn format_memory_age(now: chrono::DateTime<Utc>, ts: chrono::DateTime<Utc>) -> String {
+    let secs = (now - ts).num_seconds().max(0);
+    let days = secs / 86_400;
+    if days == 0 {
+        "today".to_string()
+    } else if days == 1 {
+        "1d ago".to_string()
+    } else if days < 14 {
+        format!("{days}d ago")
+    } else {
+        format!("{}w ago", days / 7)
+    }
+}
+
 fn config_section(ui: &mut egui::Ui, title: &str, add_contents: impl FnOnce(&mut egui::Ui)) {
     let pal = theme::palette();
     let typo = theme::typography();
@@ -2996,6 +3409,7 @@ fn is_config_dirty(live: &AgentConfig, draft: &AgentConfig) -> bool {
         || live.avatar_color != draft.avatar_color
         || live.system_prompt != draft.system_prompt
         || live.extra_dirs != draft.extra_dirs
+        || live.memory_auto_prune != draft.memory_auto_prune
 }
 
 // ---------------------------------------------------------------------------
@@ -3005,8 +3419,10 @@ fn is_config_dirty(live: &AgentConfig, draft: &AgentConfig) -> bool {
 fn paint_hairline(ui: &mut egui::Ui, color: Color32) {
     let w = ui.available_width().clamp(0.0, 2000.0);
     let (rect, _) = ui.allocate_exact_size(egui::vec2(w, 1.0), egui::Sense::hover());
-    ui.painter()
-        .line_segment([rect.left_center(), rect.right_center()], Stroke::new(1.0_f32, color));
+    ui.painter().line_segment(
+        [rect.left_center(), rect.right_center()],
+        Stroke::new(1.0_f32, color),
+    );
 }
 
 fn paint_status_dot(ui: &mut egui::Ui, color: Color32, pulse: bool, radius: f32) {
@@ -3034,11 +3450,23 @@ fn paint_chevron(ui: &mut egui::Ui, open: bool, color: Color32) {
     let p = ui.painter();
     let stroke = Stroke::new(1.25_f32, color);
     if open {
-        p.line_segment([Pos2::new(c.x - 3.0, c.y - 1.5), Pos2::new(c.x, c.y + 2.0)], stroke);
-        p.line_segment([Pos2::new(c.x, c.y + 2.0), Pos2::new(c.x + 3.0, c.y - 1.5)], stroke);
+        p.line_segment(
+            [Pos2::new(c.x - 3.0, c.y - 1.5), Pos2::new(c.x, c.y + 2.0)],
+            stroke,
+        );
+        p.line_segment(
+            [Pos2::new(c.x, c.y + 2.0), Pos2::new(c.x + 3.0, c.y - 1.5)],
+            stroke,
+        );
     } else {
-        p.line_segment([Pos2::new(c.x - 1.5, c.y - 3.0), Pos2::new(c.x + 2.0, c.y)], stroke);
-        p.line_segment([Pos2::new(c.x + 2.0, c.y), Pos2::new(c.x - 1.5, c.y + 3.0)], stroke);
+        p.line_segment(
+            [Pos2::new(c.x - 1.5, c.y - 3.0), Pos2::new(c.x + 2.0, c.y)],
+            stroke,
+        );
+        p.line_segment(
+            [Pos2::new(c.x + 2.0, c.y), Pos2::new(c.x - 1.5, c.y + 3.0)],
+            stroke,
+        );
     }
 }
 
@@ -3071,8 +3499,7 @@ fn paint_agent_avatar(
         AvatarShape::Hexagon => {
             let pts: Vec<Pos2> = (0..6)
                 .map(|i| {
-                    let a =
-                        (i as f32) * std::f32::consts::TAU / 6.0 - std::f32::consts::FRAC_PI_6;
+                    let a = (i as f32) * std::f32::consts::TAU / 6.0 - std::f32::consts::FRAC_PI_6;
                     Pos2::new(
                         center.x + a.cos() * radius * 1.08,
                         center.y + a.sin() * radius * 1.08,
@@ -3118,7 +3545,8 @@ fn paint_quota_bar(ui: &mut egui::Ui, used_frac: f32, fill_col: Color32) {
     p.rect_filled(rect, CornerRadius::same(2), pal.bg_input);
     let frac = used_frac.clamp(0.0, 1.0);
     if frac > 0.001 {
-        let fill_rect = Rect::from_min_size(rect.min, Vec2::new(rect.width() * frac, rect.height()));
+        let fill_rect =
+            Rect::from_min_size(rect.min, Vec2::new(rect.width() * frac, rect.height()));
         p.rect_filled(fill_rect, CornerRadius::same(2), fill_col);
     }
 
@@ -3126,7 +3554,10 @@ fn paint_quota_bar(ui: &mut egui::Ui, used_frac: f32, fill_col: Color32) {
     for tick in [0.25_f32, 0.50, 0.75] {
         let x = rect.left() + rect.width() * tick;
         p.line_segment(
-            [Pos2::new(x, rect.top() + 1.0), Pos2::new(x, rect.bottom() - 1.0)],
+            [
+                Pos2::new(x, rect.top() + 1.0),
+                Pos2::new(x, rect.bottom() - 1.0),
+            ],
             Stroke::new(1.0_f32, pal.bg_panel.linear_multiply(0.85)),
         );
     }

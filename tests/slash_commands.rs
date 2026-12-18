@@ -220,6 +220,7 @@ fn drive_composer(
                 &[],
                 &[],
                 commands,
+                &[],
             ));
         });
     }
@@ -392,6 +393,7 @@ fn pressing_a_row_with_the_mouse_fills_it_in() {
                 &[],
                 &[],
                 &commands,
+                &[],
             );
         });
     };

@@ -21,30 +21,32 @@ The CLIs (`claude -p`, `agy`) have no IPC back into the app. Their final text is
 
 - **Knowledge pack** (`src/overseer/knowledge.rs`):
   - `ENV_OVERSEER_PACK`, `LAB_OVERSEER_PACK`, `ACTIONS_SCHEMA` and `WORKER_PACK` are embedded with `include_str!` from `src/overseer/knowledge/*.md` (`:16-20`).
-  - `write_command_lab_files` (`:37`) regenerates `CLAUDE.md` and `.claude/skills/agent-lab/SKILL.md` in the Command Lab folder on every start. It creates `memory.md` and `lab_memory/` only when missing.
-  - `effective_system_prompt(agent, custom_presets, worker)` builds the per-turn system prompt (pack + Role/Personality + custom instructions); `active_behavior_reminder(agent, custom_presets)` returns the compact Role/Personality block for resumed `agy` turns:
+  - `write_command_lab_files` regenerates `CLAUDE.md` and `.claude/skills/agent-lab/SKILL.md` in the Command Lab folder on every start. Legacy `memory.md` and `lab_memory/` are no longer created (their constants remain for one-time import into SQLite).
+  - `effective_system_prompt(agent, custom_presets, worker, memories)` builds the per-turn system prompt (pack + Role/Personality + custom instructions); `active_behavior_reminder(agent, custom_presets)` returns the compact Role/Personality block for resumed `agy` turns:
     - Lab Overseers and an `agy` EO get pack + Role/Personality + custom instructions.
     - A `claude` EO gets Role/Personality + custom instructions; it reads the pack from its cwd files.
-    - Workers get Role/Personality + custom instructions, then `worker_pack(WorkerContext)` when `worker` is `Some`. The pack explains `ReportToOverseer` and names the worker's Lab and LO (or says the Lab has none). `WorkerContext::for_agent(agent, labs, agents)` builds it; only headless chat turns (`start_turn`) pass it. Workflow steps and `start_terminal` pass `None`, because the app does not parse those replies.
+    - Workers get Role/Personality + custom instructions, then `worker_pack(WorkerContext)` when `worker` is `Some`, then `## Notes from the user (keep in mind)` from `memories` (capped at `WORKER_NOTES_MAX_BYTES` = 2 KB, newest kept). `WorkerContext::for_agent(agent, labs, agents)` builds it; only headless chat turns (`start_turn`) pass it. Workflow steps and `start_terminal` pass `None`, because the app does not parse those replies; workflow steps load `memories` from `Store`.
     - `worker_reminder(ctx)` is a one-line version that `start_turn` prepends as `[Agent Lab]` to resumed `agy` worker turns (agy sees the system prompt only on a conversation's first turn).
-  - `compose_overseer_prompt` (`:109`) prefixes `[Agent Lab feedback]` (if any) and `[Agent Lab snapshot]` to `[Request]`.
+  - `compose_overseer_prompt` prefixes `[Agent Lab feedback]` (if any) and `[Agent Lab snapshot]` to `[Request]`.
+- **Memory policy** (`src/overseer/memory.rs`): pure functions for `normalize_note` (collapse whitespace, strip leading `YYYY-MM-DD` date prefixes), `is_duplicate`, `check_remember`, `check_replace`, `expired`, `render_for_snapshot`, and `format_worker_notes`. Limits: `MAX_NOTE_CHARS` = 300 (`MAX_USER_NOTE_CHARS` = 2000 for user edits), `SOFT_NOTES` = 15, `HARD_NOTES` = 25, `UNLOCKED_BUDGET_BYTES` = 2560, `LOCKED_WARN_BYTES` = 1536, `MEMORY_TTL_DAYS` = 45, `MAX_REMEMBER_PER_REPLY` = 2, `SNAPSHOT_MEMORY_MAX_BYTES` = 4096, `WORKER_NOTES_MAX_BYTES` = 2048. Caps count unlocked notes only; locked notes belong to the user and are immune to overseer edits/deletes and TTL expiry.
 - **Snapshots** (`src/overseer/snapshot.rs`):
-  - `build_env_snapshot` (`:148`) covers every Lab, agent (kind, provider, permission, status, last message), link and workflow, plus the scheduler, theme, auto-watch default and the EO memory.
-  - `build_lab_snapshot` (`:216`) covers only one Lab and its agents, plus that Lab's note file.
-  - Both are capped at `SNAPSHOT_MAX_BYTES` (8 KB) on a char boundary and end with `TRUNCATION_MARKER` when cut (`:10-12`, `cap_snapshot` `:134`).
+  - `build_env_snapshot` emits the structured Memory section first (so `cap_snapshot` never truncates it in large environments), then every Lab, agent (kind, provider, permission, status, last message), link, workflow, scheduler, theme, and auto-watch default.
+  - `build_lab_snapshot` covers one Lab header, then the structured Memory section, then that Lab's agents.
+  - Both show `Memory u/25 notes, x/2.5 KB, auto-removal after 45 days` (or `auto-removal off`), plus `MAINTENANCE REQUIRED` when at or above `SOFT_NOTES` or 80% of the byte budget. Both are capped at `SNAPSHOT_MAX_BYTES` (8 KB) on a char boundary and end with `TRUNCATION_MARKER` when cut.
 - **Protocol** (`src/overseer/actions.rs`):
-  - `OverseerAction` (`:29`) is a `#[serde(tag = "action")]` enum with `CreateLab`, `EditLab`, `DeleteLab`, `CreateAgent`, `EditAgent`, `DeleteAgent`, `LinkLabs`, `UnlinkLabs`, `SendTask`, `CreateWorkflow`, `TriggerWorkflow`, `SetScheduler`, `SetTheme`, `SetAutoWatch`, `Remember` and `ReportToOverseer`.
+  - `OverseerAction` is a `#[serde(tag = "action")]` enum with `CreateLab`, `EditLab`, `DeleteLab`, `CreateAgent`, `EditAgent`, `DeleteAgent`, `LinkLabs`, `UnlinkLabs`, `SendTask`, `CreateWorkflow`, `TriggerWorkflow`, `SetScheduler`, `SetTheme`, `SetAutoWatch`, `Remember`, `ForgetMemory`, `ReplaceMemory`, and `ReportToOverseer`.
   - `parse_actions` (`:206`) reads every block, whether it holds one object or an array. Bad JSON, unknown actions, missing fields and unclosed fences become error strings. It skips other fences and never panics.
   - `final_reply` (`:194`) slices the text after the byte offset where the last tool call started. The app records that offset in `reply_offsets` on `ToolStarted` (`src/app.rs:598`), so blocks quoted earlier in a turn never run.
 - **Executor** (`src/overseer/executor.rs`): `process_reply` parses replies of any known agent; unknown agents are ignored. `execute_action` (`:155`) checks scope, then resolves names, then validates, then checks for destructive actions, then applies them.
   - **Scope:**
     - The EO can do everything except change the Command Lab or itself, and it cannot use `ReportToOverseer`.
-    - A Lab Overseer is limited to `SendTask` and `EditAgent` on its own Lab's workers (`EditAgent` without `permission_mode`), plus `Remember` and `ReportToOverseer`.
+    - A Lab Overseer is limited to `SendTask` and `EditAgent` on its own Lab's workers (`EditAgent` without `permission_mode`), plus `Remember`, `ForgetMemory`, `ReplaceMemory`, and `ReportToOverseer`.
+    - `Remember` is policy-gated (`check_remember`) and limited to `MAX_REMEMBER_PER_REPLY` (2) per reply. `ForgetMemory` and `ReplaceMemory` apply immediately for EO and LO on their own unlocked notes only, re-reading the row directly from `Store` so a fresh user lock always wins. Memory is keyed **per agent** (a re-created LO starts empty).
     - A worker may only use `ReportToOverseer`. It goes to the LO of the worker's own Lab (rejected with "your Lab has no Lab Overseer" if there is none); an LO's report goes to the EO. Summaries are capped at `MAX_REPORT_CHARS` (2000). `Effect::Report` carries the sender's turn `depth` from the guard.
   - **Name resolution:** an id is tried first, then the exact name, then a case-insensitive name. Unknown and ambiguous names are rejected with the name in the message. A `SendTask` target can be an agent, or a Lab, which means that Lab's LO.
   - **Destructive actions** become `ActionOutcome::Pending` and only apply with `approved = true`. They are `DeleteLab`, `DeleteAgent`, `UnlinkLabs`, and any create or edit that switches to `bypass`.
   - **Store first, then memory.** `EditAgent` uses `merge_saved_agent(existing, updated, Some(existing), ..)`. `CreateWorkflow` reuses `workflow_panel::prepare_for_save`. `CreateLab` also creates the Lab's LO.
-  - `Effect` (`:57`) lists the work only the app can do: `Dispatch`, `Packet`, `Report`, `TriggerWorkflow`, `SchedulerChanged`, `ThemeChanged`, `LabCreated` / `LabRemoved`, and `AgentCreated` / `AgentEdited` / `AgentRemoved`.
+  - `Effect` lists the work only the app can do: `Dispatch`, `Packet`, `Report`, `TriggerWorkflow`, `SchedulerChanged`, `ThemeChanged`, `LabCreated` / `LabRemoved`, `AgentCreated` / `AgentEdited` / `AgentRemoved`, and `MemoryChanged(agent_id)`.
 - **Loop guard** (`src/overseer/guard.rs`): `DispatchGuard` holds `TaskOrigin { sender, depth }` per agent and a rolling 60 s send window per overseer.
   - A user turn is depth 0. Each dispatch is the sender's depth + 1.
   - A dispatch is rejected when the depth would exceed `MAX_CHAIN_DEPTH` (3), or after `MAX_TASKS_PER_MINUTE` (10) tasks per overseer.
@@ -75,8 +77,8 @@ The CLIs (`claude -p`, `agy`) have no IPC back into the app. Their final text is
 
 ## Connected
 
-- **owns:** `src/overseer/*`, the Command Lab folder files (`CLAUDE.md`, `SKILL.md`, `memory.md`, `lab_memory/*.md`)
-- **owned-by:** `AgentLabApp` (fields `pending_feedback`, `dispatch_guard`, `reply_offsets`, `action_log`, `overseer_root`, `auto_watch_default`)
+- **owns:** `src/overseer/*`, the Command Lab folder files (`CLAUDE.md`, `SKILL.md`)
+- **owned-by:** `AgentLabApp` (fields `pending_feedback`, `dispatch_guard`, `reply_offsets`, `action_log`, `agent_memories`, `last_memory_prune`, `overseer_root`, `auto_watch_default`)
 - **joins:** [agent.md](../agents/agent.md) (`AgentKind`), [lab.md](../workspace/lab.md) (`LabKind`, Command Lab), [sqlite-store.md](sqlite-store.md) (`ensure_overseers`, protected deletes), [app-shell.md](../ui/app-shell.md) (event drain), [workflow.md](workflow.md) (`CreateWorkflow`/`TriggerWorkflow`)
 - **looks-like-but-is-not:** not an MCP server or tool. Overseers have no tools beyond their CLI's own; action blocks are plain text that the app interprets after the turn.
 
@@ -94,10 +96,10 @@ The CLIs (`claude -p`, `agy`) have no IPC back into the app. Their final text is
 | Surface | Role |
 |---|---|
 | `AgentLabApp::drain_runtime_events` | runs the executor on `TurnCompleted` of an overseer (not for workflow turns) |
-| Command Lab folder (`data_local_dir()/overseer`) | generated pack files (rewritten every start), memory files (append-only) |
-| SQLite `labs`/`agents`/`lab_links`/`workflows`/`app_settings` | written by applied actions, through the same `Store` calls the UI uses |
+| Command Lab folder (`data_local_dir()/overseer`) | generated pack files (rewritten every start); legacy `memory.md` / `lab_memory/*.md` renamed to `*.migrated` after one-time import |
+| SQLite `labs`/`agents`/`lab_links`/`workflows`/`app_settings`/`agent_memories` | written by applied actions and the Memory tab, through the same `Store` calls |
 
 ## See
 
-- Source: [src/overseer/mod.rs](../../../src/overseer/mod.rs), [src/overseer/actions.rs](../../../src/overseer/actions.rs), [src/overseer/executor.rs](../../../src/overseer/executor.rs), [src/overseer/guard.rs](../../../src/overseer/guard.rs), [src/overseer/knowledge.rs](../../../src/overseer/knowledge.rs), [src/overseer/snapshot.rs](../../../src/overseer/snapshot.rs), [src/overseer/log.rs](../../../src/overseer/log.rs), [src/overseer/watch.rs](../../../src/overseer/watch.rs)
+- Source: [src/overseer/mod.rs](../../../src/overseer/mod.rs), [src/overseer/actions.rs](../../../src/overseer/actions.rs), [src/overseer/executor.rs](../../../src/overseer/executor.rs), [src/overseer/guard.rs](../../../src/overseer/guard.rs), [src/overseer/knowledge.rs](../../../src/overseer/knowledge.rs), [src/overseer/memory.rs](../../../src/overseer/memory.rs), [src/overseer/snapshot.rs](../../../src/overseer/snapshot.rs), [src/overseer/log.rs](../../../src/overseer/log.rs), [src/overseer/watch.rs](../../../src/overseer/watch.rs)
 - Tests: [tests/overseer.rs](../../../tests/overseer.rs)

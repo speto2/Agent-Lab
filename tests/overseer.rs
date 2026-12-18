@@ -1,11 +1,12 @@
 //! Overseer: knowledge pack, snapshots, action protocol, executor and auto-watch.
 
 use agent_lab::model::{
-    AgentConfig, AgentStatus, ChatMessage, Lab, LabLink, LinkKind, MessageRole, Provider, Workflow,
+    AgentConfig, AgentStatus, ChatMessage, Lab, LabLink, LinkKind, MemoryEntry, MemorySource,
+    MessageRole, Provider, Workflow,
 };
 use agent_lab::overseer::knowledge::{
     compose_overseer_prompt, effective_system_prompt, worker_reminder, write_command_lab_files,
-    WorkerContext, ENV_OVERSEER_PACK, LAB_OVERSEER_PACK, MEMORY_FILE, WORKER_PACK,
+    WorkerContext, ENV_OVERSEER_PACK, LAB_MEMORY_DIR, LAB_OVERSEER_PACK, MEMORY_FILE, WORKER_PACK,
 };
 use agent_lab::overseer::snapshot::{
     build_env_snapshot, build_lab_snapshot, SnapshotInput, SNAPSHOT_MAX_BYTES, TRUNCATION_MARKER,
@@ -21,6 +22,7 @@ struct World {
     links: Vec<LabLink>,
     workflows: Vec<Workflow>,
     messages: HashMap<Uuid, Vec<ChatMessage>>,
+    memory: Vec<MemoryEntry>,
 }
 
 impl World {
@@ -36,7 +38,8 @@ impl World {
             theme_name: "Phosphor CRT",
             auto_watch_default: true,
             custom_presets: &[],
-            memory: "- user likes short answers",
+            memory: &self.memory,
+            memory_auto_prune: true,
         }
     }
 }
@@ -65,6 +68,8 @@ fn world() -> World {
     let link = LabLink::new(b.id, a.id, LinkKind::Manual, "API", true);
     let mut wf = Workflow::new("Nightly");
     wf.lab_id = Some(a.id);
+    let eo_id = eo.id;
+    let now = chrono::Utc::now();
     World {
         labs: vec![cmd, a, b],
         agents: vec![eo, lo_a, builder, designer],
@@ -72,6 +77,15 @@ fn world() -> World {
         links: vec![link],
         workflows: vec![wf],
         messages,
+        memory: vec![MemoryEntry {
+            id: 1,
+            agent_id: eo_id,
+            note: "user likes short answers".into(),
+            locked: false,
+            source: MemorySource::Overseer,
+            created_at: now,
+            updated_at: now,
+        }],
     }
 }
 
@@ -138,18 +152,25 @@ fn snapshots_are_capped_with_a_truncation_marker() {
     ] {
         assert!(s.len() <= SNAPSHOT_MAX_BYTES, "len {}", s.len());
         assert!(s.ends_with(TRUNCATION_MARKER));
+        // Memory is emitted before large agent lists so truncation never drops it.
+        assert!(s.contains("Memory 1/25 notes"), "memory dropped:\n{s}");
+        assert!(s.contains("user likes short answers"), "note dropped:\n{s}");
     }
     // Multi-byte text is cut on a char boundary (would panic otherwise).
     let mut w = world();
     w.messages.insert(
         w.agents[2].id,
-        vec![ChatMessage::new(w.agents[2].id, MessageRole::Assistant, "é".repeat(9000))],
+        vec![ChatMessage::new(
+            w.agents[2].id,
+            MessageRole::Assistant,
+            "é".repeat(9000),
+        )],
     );
     let _ = build_lab_snapshot(backend, &w.input());
 }
 
 #[test]
-fn command_lab_files_are_written_and_memory_is_never_overwritten() {
+fn command_lab_files_are_written_without_creating_legacy_memory_files() {
     let root = std::env::temp_dir().join(format!("agent-lab-pack-{}", Uuid::new_v4()));
     write_command_lab_files(&root).unwrap();
     let claude_md = std::fs::read_to_string(root.join("CLAUDE.md")).unwrap();
@@ -158,18 +179,29 @@ fn command_lab_files_are_written_and_memory_is_never_overwritten() {
     let skill = std::fs::read_to_string(root.join(".claude/skills/agent-lab/SKILL.md")).unwrap();
     assert!(skill.starts_with("---\nname: agent-lab\n"));
     assert!(skill.contains("SendTask"));
-    assert_eq!(std::fs::read_to_string(root.join(MEMORY_FILE)).unwrap(), "");
+    assert!(!root.join(MEMORY_FILE).exists());
+    assert!(!root.join(LAB_MEMORY_DIR).exists());
 
-    // Generated files are refreshed; memory is kept.
+    // Generated files are refreshed on start.
     std::fs::write(root.join("CLAUDE.md"), "stale").unwrap();
-    std::fs::write(root.join(MEMORY_FILE), "- keep me\n").unwrap();
     write_command_lab_files(&root).unwrap();
-    assert_ne!(std::fs::read_to_string(root.join("CLAUDE.md")).unwrap(), "stale");
-    assert_eq!(
-        std::fs::read_to_string(root.join(MEMORY_FILE)).unwrap(),
-        "- keep me\n"
+    assert_ne!(
+        std::fs::read_to_string(root.join("CLAUDE.md")).unwrap(),
+        "stale"
     );
+    assert!(!root.join(MEMORY_FILE).exists());
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn knowledge_packs_document_forget_and_replace_memory() {
+    let eo = agent_lab::overseer::knowledge::env_pack();
+    let lo = agent_lab::overseer::knowledge::lab_pack();
+    for pack in [eo, lo] {
+        assert!(pack.contains("ForgetMemory"));
+        assert!(pack.contains("ReplaceMemory"));
+        assert!(pack.contains("MAINTENANCE REQUIRED"));
+    }
 }
 
 #[test]
@@ -177,11 +209,14 @@ fn system_prompt_carries_the_pack_by_kind_and_provider() {
     let lab = Uuid::new_v4();
     let mut worker = AgentConfig::new(lab, "W", "r", Provider::Claude);
     worker.system_prompt = "Be terse.".into();
-    assert_eq!(effective_system_prompt(&worker, &[], None), "Be terse.");
+    assert_eq!(
+        effective_system_prompt(&worker, &[], None, &[]),
+        "Be terse."
+    );
 
     let mut lo = AgentConfig::new_lab_overseer(lab, Provider::Agy);
     lo.system_prompt = "Be terse.".into();
-    let p = effective_system_prompt(&lo, &[], None);
+    let p = effective_system_prompt(&lo, &[], None, &[]);
     assert!(p.starts_with(LAB_OVERSEER_PACK.trim()));
     assert!(p.contains("agentlab-actions"));
     assert!(p.contains("## Role: Coordinator"));
@@ -191,16 +226,16 @@ fn system_prompt_carries_the_pack_by_kind_and_provider() {
     // A claude EO reads the pack from CLAUDE.md / SKILL.md in its folder,
     // while still receiving its Role & Personality via --append-system-prompt.
     let mut eo_claude = AgentConfig::new_env_overseer(lab, Provider::Claude);
-    let eo_prompt = effective_system_prompt(&eo_claude, &[], None);
+    let eo_prompt = effective_system_prompt(&eo_claude, &[], None, &[]);
     assert!(!eo_prompt.contains(ENV_OVERSEER_PACK.trim()));
     assert!(eo_prompt.contains("## Role: Coordinator"));
     assert!(eo_prompt.contains("## Personality: Analytical"));
     eo_claude.role_id = None;
     eo_claude.personality_id = None;
-    assert_eq!(effective_system_prompt(&eo_claude, &[], None), "");
+    assert_eq!(effective_system_prompt(&eo_claude, &[], None, &[]), "");
     // agy has no project memory file: the pack rides on the system prompt.
     let eo_agy = AgentConfig::new_env_overseer(lab, Provider::Agy);
-    assert!(effective_system_prompt(&eo_agy, &[], None).starts_with(ENV_OVERSEER_PACK.trim()));
+    assert!(effective_system_prompt(&eo_agy, &[], None, &[]).starts_with(ENV_OVERSEER_PACK.trim()));
 }
 
 #[test]
@@ -217,7 +252,7 @@ fn worker_prompt_names_its_lab_overseer_and_the_report_action() {
     let ctx = WorkerContext::for_agent(&worker, &labs, &agents).unwrap();
     assert_eq!(ctx.lab_name, "Backend");
     assert_eq!(ctx.lab_overseer.as_deref(), Some(lo.name.as_str()));
-    let p = effective_system_prompt(&worker, &[], Some(&ctx));
+    let p = effective_system_prompt(&worker, &[], Some(&ctx), &[]);
     assert!(p.starts_with("Be terse."));
     assert!(p.contains(WORKER_PACK.trim()));
     assert!(p.contains("```agentlab-actions"));
@@ -229,14 +264,43 @@ fn worker_prompt_names_its_lab_overseer_and_the_report_action() {
     assert!(WorkerContext::for_agent(&lo, &labs, &agents).is_none());
     let lonely = WorkerContext::for_agent(&worker, &labs, &[worker.clone()]).unwrap();
     assert!(lonely.lab_overseer.is_none());
-    assert!(effective_system_prompt(&worker, &[], Some(&lonely)).contains("no Lab Overseer"));
+    assert!(effective_system_prompt(&worker, &[], Some(&lonely), &[]).contains("no Lab Overseer"));
 
     // A worker without its own prompt or presets gets just the pack.
     let mut bare = worker.clone();
     bare.system_prompt.clear();
     bare.role_id = None;
     bare.personality_id = None;
-    assert!(effective_system_prompt(&bare, &[], Some(&ctx)).starts_with(WORKER_PACK.trim()));
+    assert!(effective_system_prompt(&bare, &[], Some(&ctx), &[]).starts_with(WORKER_PACK.trim()));
+
+    // Phase D: user notes appear for workers (capped) and never for overseers.
+    let now = chrono::Utc::now();
+    let notes = vec![
+        MemoryEntry {
+            id: 1,
+            agent_id: worker.id,
+            note: "Always run cargo test".into(),
+            locked: true,
+            source: MemorySource::User,
+            created_at: now,
+            updated_at: now,
+        },
+        MemoryEntry {
+            id: 2,
+            agent_id: worker.id,
+            note: "x".repeat(2500),
+            locked: true,
+            source: MemorySource::User,
+            created_at: now - chrono::Duration::days(1),
+            updated_at: now - chrono::Duration::days(1),
+        },
+    ];
+    let with_notes = effective_system_prompt(&worker, &[], Some(&ctx), &notes);
+    assert!(with_notes.contains("## Notes from the user (keep in mind)"));
+    assert!(with_notes.contains("Always run cargo test"));
+    assert!(!with_notes.contains(&"x".repeat(100)));
+    let lo_with_notes = effective_system_prompt(&lo, &[], None, &notes);
+    assert!(!lo_with_notes.contains("Notes from the user"));
 }
 
 #[test]
@@ -259,7 +323,9 @@ use agent_lab::overseer::actions::{final_reply, parse_actions, OverseerAction};
 use agent_lab::overseer::executor::{
     execute_action, process_reply, ActionOutcome, Effect, OverseerWorld,
 };
-use agent_lab::overseer::guard::{DispatchGuard, TaskOrigin, MAX_CHAIN_DEPTH, MAX_TASKS_PER_MINUTE};
+use agent_lab::overseer::guard::{
+    DispatchGuard, TaskOrigin, MAX_CHAIN_DEPTH, MAX_TASKS_PER_MINUTE,
+};
 use agent_lab::ui::theme::ThemeConfig;
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
@@ -337,7 +403,11 @@ impl Fx {
         self.agents.iter().find(|a| a.name == name).unwrap().id
     }
     fn eo(&self) -> Uuid {
-        self.agents.iter().find(|a| a.kind == AgentKind::EnvOverseer).unwrap().id
+        self.agents
+            .iter()
+            .find(|a| a.kind == AgentKind::EnvOverseer)
+            .unwrap()
+            .id
     }
     fn lab(&self, name: &str) -> Uuid {
         self.labs.iter().find(|l| l.name == name).unwrap().id
@@ -498,16 +568,26 @@ fn lab_overseer_scope_is_enforced() {
         assert!(rejected(&o), "{json} -> {o:?}");
         assert!(e.is_empty());
     }
-    let (o, _) = fx.run(lo, r#"{"action":"EditAgent","agent":"Builder","role":"Tests"}"#);
+    let (o, _) = fx.run(
+        lo,
+        r#"{"action":"EditAgent","agent":"Builder","role":"Tests"}"#,
+    );
     assert!(matches!(o, ActionOutcome::Applied(_)), "{o:?}");
     assert_eq!(
         fx.agents.iter().find(|a| a.name == "Builder").unwrap().role,
         "Tests"
     );
-    let (o, e) = fx.run(lo, r#"{"action":"SendTask","target":"Builder","prompt":"fix"}"#);
+    let (o, e) = fx.run(
+        lo,
+        r#"{"action":"SendTask","target":"Builder","prompt":"fix"}"#,
+    );
     assert!(matches!(o, ActionOutcome::Applied(_)), "{o:?}");
-    assert!(e.iter().any(|x| matches!(x, Effect::Dispatch { depth: 1, .. })));
-    assert!(e.iter().any(|x| matches!(x, Effect::Packet { from_lab, to_lab, .. } if from_lab == to_lab)));
+    assert!(e
+        .iter()
+        .any(|x| matches!(x, Effect::Dispatch { depth: 1, .. })));
+    assert!(e
+        .iter()
+        .any(|x| matches!(x, Effect::Packet { from_lab, to_lab, .. } if from_lab == to_lab)));
 }
 
 #[test]
@@ -542,12 +622,24 @@ fn destructive_actions_are_queued_and_only_apply_when_approved() {
     };
     assert!(matches!(o, ActionOutcome::Pending(_)), "{o:?}");
     assert!(e.is_empty());
-    assert!(fx.store.load_all_labs().unwrap().iter().any(|l| l.id == frontend));
+    assert!(fx
+        .store
+        .load_all_labs()
+        .unwrap()
+        .iter()
+        .any(|l| l.id == frontend));
 
-    let (o, _) = fx.run(eo, r#"{"action":"LinkLabs","from":"Frontend","to":"Backend"}"#);
+    let (o, _) = fx.run(
+        eo,
+        r#"{"action":"LinkLabs","from":"Frontend","to":"Backend"}"#,
+    );
     assert!(matches!(o, ActionOutcome::Applied(_)), "{o:?}");
     assert!(rejected(
-        &fx.run(eo, r#"{"action":"UnlinkLabs","from":"Frontend","to":"Builder"}"#).0
+        &fx.run(
+            eo,
+            r#"{"action":"UnlinkLabs","from":"Frontend","to":"Builder"}"#
+        )
+        .0
     ));
     for json in [
         r#"{"action":"DeleteAgent","agent":"Builder"}"#,
@@ -559,7 +651,11 @@ fn destructive_actions_are_queued_and_only_apply_when_approved() {
         assert!(matches!(o, ActionOutcome::Pending(_)), "{json} -> {o:?}");
     }
     assert_eq!(
-        fx.agents.iter().find(|a| a.name == "Builder").unwrap().permission_mode,
+        fx.agents
+            .iter()
+            .find(|a| a.name == "Builder")
+            .unwrap()
+            .permission_mode,
         agent_lab::model::PermissionMode::AcceptEdits
     );
     assert!(!fx.agents.iter().any(|a| a.name == "Risky"));
@@ -572,7 +668,12 @@ fn destructive_actions_are_queued_and_only_apply_when_approved() {
     };
     assert!(matches!(o, ActionOutcome::Applied(_)), "{o:?}");
     assert!(e.contains(&Effect::LabRemoved(frontend)));
-    assert!(!fx.store.load_all_labs().unwrap().iter().any(|l| l.id == frontend));
+    assert!(!fx
+        .store
+        .load_all_labs()
+        .unwrap()
+        .iter()
+        .any(|l| l.id == frontend));
 }
 
 #[test]
@@ -588,12 +689,24 @@ fn chain_depth_and_rate_limit_stop_dispatch_loops() {
             depth: MAX_CHAIN_DEPTH,
         },
     );
-    let (o, _) = fx.run(lo, r#"{"action":"SendTask","target":"Builder","prompt":"x"}"#);
+    let (o, _) = fx.run(
+        lo,
+        r#"{"action":"SendTask","target":"Builder","prompt":"x"}"#,
+    );
     assert!(rejected(&o), "{o:?}");
 
     // Never back to the sender.
-    fx.guard.set_origin(lo, TaskOrigin { sender: Some(eo), depth: 1 });
-    let (o, _) = fx.run(lo, r#"{"action":"SendTask","target":"Builder","prompt":"x"}"#);
+    fx.guard.set_origin(
+        lo,
+        TaskOrigin {
+            sender: Some(eo),
+            depth: 1,
+        },
+    );
+    let (o, _) = fx.run(
+        lo,
+        r#"{"action":"SendTask","target":"Builder","prompt":"x"}"#,
+    );
     assert!(matches!(o, ActionOutcome::Applied(_)), "{o:?}");
 
     // Rate limit: at most N tasks per minute per overseer.
@@ -626,7 +739,10 @@ fn send_task_to_a_lab_reaches_its_overseer_and_busy_targets_are_refused() {
     let mut fx = Fx::new();
     let eo = fx.eo();
     let lo = fx.lo("Backend");
-    let (o, e) = fx.run(eo, r#"{"action":"SendTask","target":"Backend","prompt":"Ship it"}"#);
+    let (o, e) = fx.run(
+        eo,
+        r#"{"action":"SendTask","target":"Backend","prompt":"Ship it"}"#,
+    );
     assert!(matches!(o, ActionOutcome::Applied(_)), "{o:?}");
     assert!(e.iter().any(
         |x| matches!(x, Effect::Dispatch { to, depth: 1, from, .. } if *to == lo && *from == eo)
@@ -638,7 +754,10 @@ fn send_task_to_a_lab_reaches_its_overseer_and_busy_targets_are_refused() {
 
     let builder = fx.id("Builder");
     fx.statuses.insert(builder, AgentStatus::Thinking);
-    let (o, _) = fx.run(eo, r#"{"action":"SendTask","target":"Builder","prompt":"x"}"#);
+    let (o, _) = fx.run(
+        eo,
+        r#"{"action":"SendTask","target":"Builder","prompt":"x"}"#,
+    );
     assert!(rejected(&o), "busy");
     fx.statuses.insert(
         builder,
@@ -647,14 +766,32 @@ fn send_task_to_a_lab_reaches_its_overseer_and_busy_targets_are_refused() {
             pending_prompt: String::new(),
         },
     );
-    assert!(rejected(&fx.run(eo, r#"{"action":"SendTask","target":"Builder","prompt":"x"}"#).0));
+    assert!(rejected(
+        &fx.run(
+            eo,
+            r#"{"action":"SendTask","target":"Builder","prompt":"x"}"#
+        )
+        .0
+    ));
     fx.statuses.insert(builder, AgentStatus::Idle);
     fx.terminals.insert(builder);
-    assert!(rejected(&fx.run(eo, r#"{"action":"SendTask","target":"Builder","prompt":"x"}"#).0));
+    assert!(rejected(
+        &fx.run(
+            eo,
+            r#"{"action":"SendTask","target":"Builder","prompt":"x"}"#
+        )
+        .0
+    ));
 
     // A Lab whose LO was deleted cannot take Lab-level tasks.
     fx.agents.retain(|a| a.id != lo);
-    assert!(rejected(&fx.run(eo, r#"{"action":"SendTask","target":"Backend","prompt":"x"}"#).0));
+    assert!(rejected(
+        &fx.run(
+            eo,
+            r#"{"action":"SendTask","target":"Backend","prompt":"x"}"#
+        )
+        .0
+    ));
 }
 
 #[test]
@@ -667,14 +804,29 @@ fn names_resolve_by_id_or_unique_name_and_bad_ones_are_rejected() {
         &format!(r#"{{"action":"EditAgent","agent":"{builder}","role":"by id"}}"#),
     );
     assert!(matches!(o, ActionOutcome::Applied(_)), "{o:?}");
-    let (o, _) = fx.run(eo, r#"{"action":"EditAgent","agent":"builder","role":"by name"}"#);
-    assert!(matches!(o, ActionOutcome::Applied(_)), "case-insensitive: {o:?}");
-    match fx.run(eo, r#"{"action":"EditAgent","agent":"Nobody","role":"x"}"#).0 {
+    let (o, _) = fx.run(
+        eo,
+        r#"{"action":"EditAgent","agent":"builder","role":"by name"}"#,
+    );
+    assert!(
+        matches!(o, ActionOutcome::Applied(_)),
+        "case-insensitive: {o:?}"
+    );
+    match fx
+        .run(eo, r#"{"action":"EditAgent","agent":"Nobody","role":"x"}"#)
+        .0
+    {
         ActionOutcome::Rejected(m) => assert!(m.contains("Nobody"), "{m}"),
         o => panic!("{o:?}"),
     }
     // Both Labs have an agent named "Overseer": ambiguous.
-    match fx.run(eo, r#"{"action":"EditAgent","agent":"Overseer","role":"x"}"#).0 {
+    match fx
+        .run(
+            eo,
+            r#"{"action":"EditAgent","agent":"Overseer","role":"x"}"#,
+        )
+        .0
+    {
         ActionOutcome::Rejected(m) => assert!(m.contains("ambiguous"), "{m}"),
         o => panic!("{o:?}"),
     }
@@ -702,11 +854,19 @@ fn environment_overseer_can_build_and_configure_the_environment() {
         .find(|a| a.lab_id == docs_id && a.kind == AgentKind::LabOverseer)
         .expect("new Lab gets an LO");
     assert_eq!(lo.provider, Provider::Agy);
-    assert!(fx.store.load_all_labs().unwrap().iter().any(|l| l.id == docs_id));
+    assert!(fx
+        .store
+        .load_all_labs()
+        .unwrap()
+        .iter()
+        .any(|l| l.id == docs_id));
 
     assert!(rejected(
-        &fx.run(eo, r#"{"action":"CreateLab","name":"Ghost","root_path":"/no/such/dir"}"#)
-            .0
+        &fx.run(
+            eo,
+            r#"{"action":"CreateLab","name":"Ghost","root_path":"/no/such/dir"}"#
+        )
+        .0
     ));
 
     let (o, _) = fx.run(
@@ -714,10 +874,18 @@ fn environment_overseer_can_build_and_configure_the_environment() {
         r#"{"action":"CreateAgent","lab":"Docs","name":"Writer","provider":"claude","effort":"high"}"#,
     );
     assert!(matches!(o, ActionOutcome::Applied(_)), "{o:?}");
-    assert!(fx.store.load_all_agents().unwrap().iter().any(|a| a.name == "Writer"));
+    assert!(fx
+        .store
+        .load_all_agents()
+        .unwrap()
+        .iter()
+        .any(|a| a.name == "Writer"));
     assert!(rejected(
-        &fx.run(eo, r#"{"action":"CreateAgent","lab":"Docs","name":"X","provider":"gpt"}"#)
-            .0
+        &fx.run(
+            eo,
+            r#"{"action":"CreateAgent","lab":"Docs","name":"X","provider":"gpt"}"#
+        )
+        .0
     ));
 
     let (o, _) = fx.run(
@@ -753,47 +921,183 @@ fn environment_overseer_can_build_and_configure_the_environment() {
 
     let (_, e) = fx.run(eo, r#"{"action":"SetScheduler","enabled":true}"#);
     assert!(fx.scheduler && e.contains(&Effect::SchedulerChanged(true)));
-    assert_eq!(fx.store.get_setting("scheduler_enabled").unwrap().as_deref(), Some("true"));
+    assert_eq!(
+        fx.store
+            .get_setting("scheduler_enabled")
+            .unwrap()
+            .as_deref(),
+        Some("true")
+    );
 
     let (_, e) = fx.run(eo, r#"{"action":"SetTheme","preset":"classic blueprint"}"#);
     assert_eq!(fx.theme.preset_name, "Classic Blueprint");
     assert!(e.contains(&Effect::ThemeChanged));
-    assert!(rejected(&fx.run(eo, r#"{"action":"SetTheme","preset":"Neon"}"#).0));
+    assert!(rejected(
+        &fx.run(eo, r#"{"action":"SetTheme","preset":"Neon"}"#).0
+    ));
 
     fx.run(eo, r#"{"action":"SetAutoWatch","value":false}"#);
     assert!(!fx.auto_watch && !fx.store.auto_watch_default());
     fx.run(eo, r#"{"action":"SetAutoWatch","lab":"Docs","value":true}"#);
-    assert_eq!(fx.labs.iter().find(|l| l.id == docs_id).unwrap().auto_watch, Some(true));
-    assert!(rejected(&fx.run(eo, r#"{"action":"SetAutoWatch","value":null}"#).0));
+    assert_eq!(
+        fx.labs.iter().find(|l| l.id == docs_id).unwrap().auto_watch,
+        Some(true)
+    );
+    assert!(rejected(
+        &fx.run(eo, r#"{"action":"SetAutoWatch","value":null}"#).0
+    ));
 
     let (o, _) = fx.run(eo, r#"{"action":"EditLab","lab":"Docs","notes":"manual"}"#);
     assert!(matches!(o, ActionOutcome::Applied(_)));
     assert_eq!(
-        fx.store.load_all_labs().unwrap().iter().find(|l| l.id == docs_id).unwrap().notes,
+        fx.store
+            .load_all_labs()
+            .unwrap()
+            .iter()
+            .find(|l| l.id == docs_id)
+            .unwrap()
+            .notes,
         "manual"
     );
 
-    let (o, _) = fx.run(eo, r#"{"action":"Remember","note":"User likes claude"}"#);
+    let (o, e) = fx.run(eo, r#"{"action":"Remember","note":"User likes claude"}"#);
     assert!(matches!(o, ActionOutcome::Applied(_)));
-    let mem = std::fs::read_to_string(fx.root.join("memory.md")).unwrap();
-    assert!(mem.contains("User likes claude"));
+    assert!(e.contains(&Effect::MemoryChanged(eo)));
+    let mem = fx.store.list_memories(eo).unwrap();
+    assert_eq!(mem.len(), 1);
+    assert_eq!(mem[0].note, "User likes claude");
     let _ = std::fs::remove_dir_all(fx.root.parent().unwrap());
 }
 
 #[test]
-fn lab_overseer_reports_and_remembers_in_its_own_note_file() {
+fn lab_overseer_reports_and_remembers_in_sqlite() {
     let mut fx = Fx::new();
     let lo = fx.lo("Backend");
     let eo = fx.eo();
     let (o, e) = fx.run(lo, r#"{"action":"ReportToOverseer","summary":"CI green"}"#);
     assert!(matches!(o, ActionOutcome::Applied(_)));
-    assert!(e.iter().any(|x| matches!(x, Effect::Report { to, .. } if *to == eo)));
+    assert!(e
+        .iter()
+        .any(|x| matches!(x, Effect::Report { to, .. } if *to == eo)));
     let command = fx.labs.iter().find(|l| l.is_command()).unwrap().id;
-    assert!(e.iter().any(|x| matches!(x, Effect::Packet { to_lab, .. } if *to_lab == command)));
+    assert!(e
+        .iter()
+        .any(|x| matches!(x, Effect::Packet { to_lab, .. } if *to_lab == command)));
 
-    fx.run(lo, r#"{"action":"Remember","note":"flaky test in parser"}"#);
-    let path = agent_lab::overseer::knowledge::lab_memory_path(&fx.root, fx.lab("Backend"));
-    assert!(std::fs::read_to_string(path).unwrap().contains("flaky test"));
+    let (o, e) = fx.run(lo, r#"{"action":"Remember","note":"flaky test in parser"}"#);
+    assert!(matches!(o, ActionOutcome::Applied(_)));
+    assert!(e.contains(&Effect::MemoryChanged(lo)));
+    assert_eq!(
+        fx.store.list_memories(lo).unwrap()[0].note,
+        "flaky test in parser"
+    );
+    assert!(fx.store.list_memories(eo).unwrap().is_empty());
+    let _ = std::fs::remove_dir_all(fx.root.parent().unwrap());
+}
+
+#[test]
+fn memory_actions_enforce_locks_scope_duplicates_and_reply_limit() {
+    let mut fx = Fx::new();
+    let eo = fx.eo();
+    let lo = fx.lo("Backend");
+    let worker = fx.id("Builder");
+
+    // Workers cannot use Remember / ForgetMemory / ReplaceMemory.
+    let (o, _) = fx.run(worker, r#"{"action":"Remember","note":"sneaky"}"#);
+    assert!(matches!(o, ActionOutcome::Rejected(_)));
+
+    // Per-reply Remember limit: max 2 per reply.
+    let reply = r#"```agentlab-actions
+[
+  {"action":"Remember","note":"fact alpha"},
+  {"action":"Remember","note":"fact beta"},
+  {"action":"Remember","note":"fact gamma"}
+]
+```"#;
+    let (mut world, guard) = fx.world();
+    let report = process_reply(&mut world, guard, eo, reply, Instant::now());
+    assert!(matches!(report.results[0].1, ActionOutcome::Applied(_)));
+    assert!(matches!(report.results[1].1, ActionOutcome::Applied(_)));
+    assert!(matches!(report.results[2].1, ActionOutcome::Rejected(_)));
+
+    // Duplicate rejected.
+    let (o, _) = fx.run(
+        eo,
+        r#"{"action":"Remember","note":"2026-12-18 FACT ALPHA"}"#,
+    );
+    assert!(matches!(o, ActionOutcome::Rejected(ref m) if m.contains("duplicate")));
+
+    // Cross-agent id rejected.
+    let eo_notes = fx.store.list_memories(eo).unwrap();
+    let eo_id = eo_notes[0].id;
+    let (o, _) = fx.run(
+        lo,
+        &format!(r#"{{"action":"ForgetMemory","ids":[{eo_id}]}}"#),
+    );
+    assert!(matches!(o, ActionOutcome::Rejected(_)));
+
+    // Locked note rejected for both ReplaceMemory and ForgetMemory.
+    let locked = fx
+        .store
+        .add_memory(eo, "user rule", true, MemorySource::User)
+        .unwrap();
+    let (o, _) = fx.run(
+        eo,
+        &format!(r#"{{"action":"ForgetMemory","ids":[{}]}}"#, locked.id),
+    );
+    assert!(matches!(o, ActionOutcome::Rejected(ref m) if m.contains("locked")));
+    let (o, _) = fx.run(
+        eo,
+        &format!(
+            r#"{{"action":"ReplaceMemory","id":{},"note":"nope"}}"#,
+            locked.id
+        ),
+    );
+    assert!(matches!(o, ActionOutcome::Rejected(ref m) if m.contains("locked")));
+
+    // Negative / unknown id rejected.
+    let (o, _) = fx.run(eo, r#"{"action":"ForgetMemory","ids":[-1]}"#);
+    assert!(matches!(o, ActionOutcome::Rejected(_)));
+
+    // Valid ReplaceMemory + ForgetMemory apply immediately and emit MemoryChanged.
+    let (o, e) = fx.run(
+        eo,
+        &format!(r#"{{"action":"ReplaceMemory","id":{eo_id},"note":"updated fact"}}"#),
+    );
+    assert!(matches!(o, ActionOutcome::Applied(_)));
+    assert!(e.contains(&Effect::MemoryChanged(eo)));
+    assert_eq!(
+        fx.store.get_memory(eo_id).unwrap().unwrap().note,
+        "updated fact"
+    );
+
+    let (o, e) = fx.run(
+        eo,
+        &format!(r#"{{"action":"ForgetMemory","ids":[{eo_id}]}}"#),
+    );
+    assert!(matches!(o, ActionOutcome::Applied(_)));
+    assert!(e.contains(&Effect::MemoryChanged(eo)));
+    assert!(fx.store.get_memory(eo_id).unwrap().is_none());
+
+    // EditAgent by EO on an LO preserves memory_auto_prune.
+    let lo_idx = fx.agents.iter().position(|a| a.id == lo).unwrap();
+    fx.agents[lo_idx].memory_auto_prune = false;
+    fx.store.upsert_agent(&fx.agents[lo_idx]).unwrap();
+    let (o, _) = fx.run(
+        eo,
+        &format!(r#"{{"action":"EditAgent","agent":"{lo}","role":"Coordinator"}}"#),
+    );
+    assert!(matches!(o, ActionOutcome::Applied(_)));
+    assert!(
+        !fx.store
+            .load_all_agents()
+            .unwrap()
+            .iter()
+            .find(|a| a.id == lo)
+            .unwrap()
+            .memory_auto_prune
+    );
+
     let _ = std::fs::remove_dir_all(fx.root.parent().unwrap());
 }
 
@@ -837,7 +1141,9 @@ mod auto_watch {
         assert!(w.is_empty(), "a fired batch is consumed");
         let prompt = compose_watch_prompt(&due[0]);
         assert!(prompt.starts_with("[Auto-watch]"), "{prompt}");
-        assert!(prompt.contains("Worker") && prompt.contains("failed") && prompt.contains("exit 1"));
+        assert!(
+            prompt.contains("Worker") && prompt.contains("failed") && prompt.contains("exit 1")
+        );
     }
 
     #[test]
@@ -858,7 +1164,11 @@ mod auto_watch {
             ev(a, WatchKind::TaskDone("all green".into()), 1),
             t0 + Duration::from_secs(19),
         );
-        w.record(other_lab, ev(a, WatchKind::Failed("x".into()), 0), t0 + Duration::from_secs(15));
+        w.record(
+            other_lab,
+            ev(a, WatchKind::Failed("x".into()), 0),
+            t0 + Duration::from_secs(15),
+        );
         // The window runs from the first event, so a steady stream cannot starve the LO.
         let due = w.take_due(t0 + AUTO_WATCH_DEBOUNCE, |_| Readiness::Ready);
         assert_eq!(due.len(), 1);
@@ -899,10 +1209,16 @@ mod auto_watch {
         let t1 = t0 + AUTO_WATCH_DEBOUNCE;
         assert!(w.take_due(t1, |_| Readiness::Wait).is_empty());
         assert!(!w.is_empty(), "kept while the LO is busy");
-        assert_eq!(w.take_due(t1 + Duration::from_secs(1), |_| Readiness::Ready).len(), 1);
+        assert_eq!(
+            w.take_due(t1 + Duration::from_secs(1), |_| Readiness::Ready)
+                .len(),
+            1
+        );
 
         w.record(lab, ev(worker, WatchKind::Failed("e".into()), 0), t1);
-        assert!(w.take_due(t1 + AUTO_WATCH_DEBOUNCE, |_| Readiness::Drop).is_empty());
+        assert!(w
+            .take_due(t1 + AUTO_WATCH_DEBOUNCE, |_| Readiness::Drop)
+            .is_empty());
         assert!(w.is_empty(), "dropped once auto-watch is off");
     }
 
@@ -939,7 +1255,10 @@ mod auto_watch {
         let worker = AgentConfig::new(lab.id, "W", "r", Provider::Agy);
         let lo = AgentConfig::new_lab_overseer(lab.id, Provider::Claude);
         assert!(should_watch(&lab, &worker, true));
-        assert!(!should_watch(&lab, &lo, true), "the LO's own events never trigger");
+        assert!(
+            !should_watch(&lab, &lo, true),
+            "the LO's own events never trigger"
+        );
         assert!(!should_watch(&lab, &worker, false), "global default off");
         lab.auto_watch = Some(true);
         assert!(should_watch(&lab, &worker, false), "per-Lab override on");
@@ -997,7 +1316,8 @@ fn overseer_actions_and_snapshots_support_role_and_personality_presets() {
         theme_name: "Observatory Void",
         auto_watch_default: true,
         custom_presets: &[],
-        memory: "",
+        memory: &[],
+        memory_auto_prune: true,
     });
     assert!(snap.contains("role=\"Researcher\""), "{snap}");
     assert!(snap.contains("personality=\"Strict\""), "{snap}");

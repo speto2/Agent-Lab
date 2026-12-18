@@ -245,6 +245,13 @@ pub struct AgentConfig {
     pub created_at: DateTime<Utc>,
     #[serde(default)]
     pub kind: AgentKind,
+    /// When `true` (default), unlocked memories older than the TTL auto-expire.
+    #[serde(default = "default_true")]
+    pub memory_auto_prune: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl AgentConfig {
@@ -276,6 +283,7 @@ impl AgentConfig {
             session_id: None,
             created_at: Utc::now(),
             kind: AgentKind::Worker,
+            memory_auto_prune: true,
         }
     }
 

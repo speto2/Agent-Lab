@@ -9,8 +9,8 @@ use crate::db::Store;
 use crate::model::{
     ActivityEntry, AgentConfig, AgentStatus, AgentUsageStats, AgyQuotaSnapshot, BehaviorPreset,
     ChatMessage, ClaudeRateLimitWindow, ClaudeUsageSnapshot, DiscoveredMcp, Lab, LabGitStatus,
-    LabLink, MessageRole, ModelOption, PermissionMode, PresetKind, ToolCallRecord, ToolCallStatus,
-    Workflow, WorkflowRun,
+    LabLink, MemoryEntry, MemorySource, MessageRole, ModelOption, PermissionMode, PresetKind,
+    ToolCallRecord, ToolCallStatus, Workflow, WorkflowRun,
 };
 use crate::runtime::agy::build_agy_interactive_args;
 use crate::runtime::claude::build_claude_interactive_args;
@@ -208,6 +208,22 @@ pub fn merge_saved_lab(
     draft
 }
 
+/// Removes expired unlocked memories for agents with `memory_auto_prune` enabled.
+fn prune_expired_memories(store: &Store) -> usize {
+    let cutoff = Utc::now() - chrono::Duration::days(crate::overseer::memory::MEMORY_TTL_DAYS);
+    match store.prune_memories(cutoff) {
+        Ok(0) => 0,
+        Ok(n) => {
+            tracing::info!(pruned = n, "Pruned expired agent memories");
+            n
+        }
+        Err(e) => {
+            tracing::error!("Failed to prune expired agent memories: {e}");
+            0
+        }
+    }
+}
+
 pub struct AgentLabApp {
     store: Store,
     runtime: RuntimeHandle,
@@ -293,6 +309,10 @@ pub struct AgentLabApp {
     reply_offsets: HashMap<Uuid, usize>,
     /// Applied, pending and rejected overseer actions (Actions tab).
     action_log: Vec<crate::overseer::log::ActionLogEntry>,
+    /// Per-agent memory notes cached from SQLite (Memory tab, snapshots, worker prompts).
+    agent_memories: HashMap<Uuid, Vec<MemoryEntry>>,
+    /// When expired unlocked memories were last pruned.
+    last_memory_prune: Instant,
     /// The theme was changed outside the theme dialog; apply it next frame.
     theme_reapply: bool,
 }
@@ -311,6 +331,15 @@ impl AgentLabApp {
         let custom_presets = store.load_custom_presets().unwrap_or_default();
         let workflows = store.load_all_workflows().unwrap_or_default();
         let runs = store.load_recent_workflow_runs(40).unwrap_or_default();
+
+        match store.import_legacy_memory(&overseer_root) {
+            Ok(0) => {}
+            Ok(n) => tracing::info!(imported = n, "Imported legacy overseer memory notes"),
+            Err(e) => tracing::error!("Failed to import legacy overseer memory: {e}"),
+        }
+        prune_expired_memories(&store);
+        let agent_memories = store.load_all_memories().unwrap_or_default();
+        let last_memory_prune = Instant::now();
 
         let mut usage_stats = HashMap::new();
         for st in store.load_all_usage_stats().unwrap_or_default() {
@@ -412,6 +441,8 @@ impl AgentLabApp {
             auto_watch: Default::default(),
             reply_offsets: HashMap::new(),
             action_log: Vec::new(),
+            agent_memories,
+            last_memory_prune,
             theme_reapply: false,
         }
     }
@@ -628,27 +659,34 @@ impl AgentLabApp {
                     }
                 }
                 Effect::AgentRemoved(id) => self.forget_agent(id),
+                Effect::MemoryChanged(id) => self.reload_agent_memories(id),
             }
         }
     }
 
-    /// The memory text shown to an overseer: `memory.md` for the EO, the Lab's
-    /// note file for an LO.
-    fn overseer_memory(&self, agent: &AgentConfig) -> String {
-        use crate::overseer::knowledge::{lab_memory_path, memory_path, read_memory};
-        match agent.kind {
-            crate::model::AgentKind::EnvOverseer => read_memory(&memory_path(&self.overseer_root)),
-            crate::model::AgentKind::LabOverseer => {
-                read_memory(&lab_memory_path(&self.overseer_root, agent.lab_id))
+    fn reload_agent_memories(&mut self, agent_id: Uuid) {
+        match self.store.list_memories(agent_id) {
+            Ok(list) => {
+                if list.is_empty() {
+                    self.agent_memories.remove(&agent_id);
+                } else {
+                    self.agent_memories.insert(agent_id, list);
+                }
             }
-            crate::model::AgentKind::Worker => String::new(),
+            Err(e) => tracing::error!(%agent_id, "Failed to reload agent memories: {e}"),
         }
+    }
+
+    fn memories_for(&self, agent_id: Uuid) -> &[MemoryEntry] {
+        self.agent_memories
+            .get(&agent_id)
+            .map(|v| v.as_slice())
+            .unwrap_or(&[])
     }
 
     /// Snapshot an overseer sees at the start of a turn.
     fn overseer_snapshot(&self, agent: &AgentConfig) -> String {
         use crate::overseer::snapshot::{build_env_snapshot, build_lab_snapshot, SnapshotInput};
-        let memory = self.overseer_memory(agent);
         let input = SnapshotInput {
             labs: &self.labs,
             agents: &self.agents,
@@ -660,7 +698,8 @@ impl AgentLabApp {
             theme_name: &self.theme_config.preset_name,
             auto_watch_default: self.auto_watch_default,
             custom_presets: &self.custom_presets,
-            memory: &memory,
+            memory: self.memories_for(agent.id),
+            memory_auto_prune: agent.memory_auto_prune,
         };
         if agent.kind == crate::model::AgentKind::EnvOverseer {
             build_env_snapshot(&input)
@@ -1080,6 +1119,7 @@ impl AgentLabApp {
         self.slash_scans.remove(&agent_id);
         self.agy_persona_pending.remove(&agent_id);
         self.action_log.retain(|e| e.actor != agent_id);
+        self.agent_memories.remove(&agent_id);
         self.auto_watch.forget_agent(agent_id);
     }
 
@@ -1277,10 +1317,12 @@ impl AgentLabApp {
         let worker_reminder = worker_ctx
             .as_ref()
             .map(crate::overseer::knowledge::worker_reminder);
+        let memories = self.memories_for(agent_id);
         agent.system_prompt = crate::overseer::knowledge::effective_system_prompt(
             &agent,
             &self.custom_presets,
             worker_ctx.as_ref(),
+            memories,
         );
         let behavior_reminder =
             crate::overseer::knowledge::active_behavior_reminder(&agent, &self.custom_presets);
@@ -1382,8 +1424,13 @@ impl AgentLabApp {
         let mut turn_agent = agent.clone();
         // No worker pack: the app does not parse replies in a terminal, so a
         // report written there would never be delivered.
-        turn_agent.system_prompt =
-            crate::overseer::knowledge::effective_system_prompt(&agent, &self.custom_presets, None);
+        let memories = self.memories_for(agent_id);
+        turn_agent.system_prompt = crate::overseer::knowledge::effective_system_prompt(
+            &agent,
+            &self.custom_presets,
+            None,
+            memories,
+        );
         let behavior_reminder =
             crate::overseer::knowledge::active_behavior_reminder(&agent, &self.custom_presets);
         let req = TurnRequest {
@@ -1629,6 +1676,12 @@ impl eframe::App for AgentLabApp {
             theme::apply_all(ctx, &self.theme_config, &self.app_settings);
         }
         self.poll_auto_watch(Instant::now());
+        if self.last_memory_prune.elapsed() >= Duration::from_secs(24 * 60 * 60) {
+            self.last_memory_prune = Instant::now();
+            if prune_expired_memories(&self.store) > 0 {
+                self.agent_memories = self.store.load_all_memories().unwrap_or_default();
+            }
+        }
 
         // 2. Step 2D simulation
         let now = Instant::now();
@@ -1917,6 +1970,11 @@ impl eframe::App for AgentLabApp {
                 .unwrap_or_else(|| AgentUsageStats::empty(agent_id));
             let win_state = self.agent_window_states.entry(agent_id).or_default();
 
+            let memories = self
+                .agent_memories
+                .get(&agent_id)
+                .map(|v| v.as_slice())
+                .unwrap_or(&[]);
             let a_acts = show_agent_window(
                 ctx,
                 &agent,
@@ -1936,6 +1994,7 @@ impl eframe::App for AgentLabApp {
                     .get(&agent_id)
                     .map(|c| c.commands.as_slice())
                     .unwrap_or_default(),
+                memories,
             );
             collected_agent_actions.extend(a_acts);
         }
@@ -2055,6 +2114,65 @@ impl eframe::App for AgentLabApp {
                 },
                 AgentWindowAction::OpenPersonaManager(kind) => {
                     self.open_persona_manager(kind);
+                }
+                AgentWindowAction::MemoryAdd { agent_id, note } => {
+                    let clean: String = note
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                        .chars()
+                        .take(crate::overseer::memory::MAX_USER_NOTE_CHARS)
+                        .collect();
+                    if !clean.is_empty() {
+                        log_db(
+                            "add memory",
+                            self.store
+                                .add_memory(agent_id, &clean, true, MemorySource::User)
+                                .map(|_| ()),
+                        );
+                        self.reload_agent_memories(agent_id);
+                    }
+                }
+                AgentWindowAction::MemoryEdit { id, note } => {
+                    let clean: String = note
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                        .chars()
+                        .take(crate::overseer::memory::MAX_USER_NOTE_CHARS)
+                        .collect();
+                    if !clean.is_empty() {
+                        let owner = self.store.get_memory(id).ok().flatten().map(|e| e.agent_id);
+                        log_db(
+                            "edit memory",
+                            self.store
+                                .update_memory(id, &clean, true, MemorySource::User)
+                                .map(|_| ()),
+                        );
+                        if let Some(agent_id) = owner {
+                            self.reload_agent_memories(agent_id);
+                        }
+                    }
+                }
+                AgentWindowAction::MemoryDelete(id) => {
+                    let owner = self.store.get_memory(id).ok().flatten().map(|e| e.agent_id);
+                    log_db(
+                        "delete memory",
+                        self.store.delete_memories(&[id]).map(|_| ()),
+                    );
+                    if let Some(agent_id) = owner {
+                        self.reload_agent_memories(agent_id);
+                    }
+                }
+                AgentWindowAction::MemorySetLocked { id, locked } => {
+                    let owner = self.store.get_memory(id).ok().flatten().map(|e| e.agent_id);
+                    log_db(
+                        "set memory lock",
+                        self.store.set_memory_locked(id, locked).map(|_| ()),
+                    );
+                    if let Some(agent_id) = owner {
+                        self.reload_agent_memories(agent_id);
+                    }
                 }
             }
         }

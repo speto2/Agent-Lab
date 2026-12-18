@@ -14,15 +14,14 @@ use uuid::Uuid;
 use crate::db::Store;
 use crate::model::{
     find_preset, AgentConfig, AgentKind, AgentStatus, BehaviorPreset, EffortLevel, Lab, LabLink,
-    LinkKind, PermissionMode, PresetKind, Provider, Workflow, WorkflowStep, WorkflowTrigger,
+    LinkKind, MemorySource, PermissionMode, PresetKind, Provider, Workflow, WorkflowStep,
+    WorkflowTrigger,
 };
 use crate::overseer::actions::{parse_actions, OverseerAction, TriggerSpec};
 use crate::overseer::guard::{DispatchGuard, MAX_CHAIN_DEPTH};
-use crate::overseer::knowledge::{append_memory, lab_memory_path, memory_path};
+use crate::overseer::memory::{check_remember, check_replace, MAX_REMEMBER_PER_REPLY};
 use crate::ui::theme::ThemeConfig;
 
-/// Longest note a `Remember` action stores.
-const MAX_NOTE_CHARS: usize = 500;
 /// Longest summary a `ReportToOverseer` action delivers.
 const MAX_REPORT_CHARS: usize = 2000;
 /// Packet labels show the start of the task.
@@ -96,6 +95,8 @@ pub enum Effect {
     AgentEdited(Uuid),
     /// Deleted from the store; the app must forget it in memory.
     AgentRemoved(Uuid),
+    /// An overseer's memory notes changed in the store; reload its cache.
+    MemoryChanged(Uuid),
 }
 
 /// Result of processing one overseer reply.
@@ -114,7 +115,9 @@ impl ReplyReport {
             .iter()
             .map(|(a, o)| match o {
                 ActionOutcome::Applied(m) => format!("APPLIED {}: {m}", a.describe()),
-                ActionOutcome::Pending(m) => format!("WAITING FOR USER APPROVAL {}: {m}", a.describe()),
+                ActionOutcome::Pending(m) => {
+                    format!("WAITING FOR USER APPROVAL {}: {m}", a.describe())
+                }
                 ActionOutcome::Rejected(m) => format!("REJECTED {}: {m}", a.describe()),
             })
             .collect();
@@ -141,8 +144,17 @@ pub fn process_reply(
         parse_errors,
         ..Default::default()
     };
+    let mut remember_count = 0usize;
     for action in actions {
-        let (outcome, effects) = execute_action(world, guard, actor_id, &action, false, now);
+        let (outcome, effects) = execute_action_with_budget(
+            world,
+            guard,
+            actor_id,
+            &action,
+            false,
+            now,
+            &mut remember_count,
+        );
         report.effects.extend(effects);
         report.results.push((action, outcome));
     }
@@ -164,7 +176,36 @@ pub fn execute_action(
     approved: bool,
     now: Instant,
 ) -> (ActionOutcome, Vec<Effect>) {
-    match run(world, guard, actor_id, action, approved, now) {
+    let mut remember_count = 0usize;
+    execute_action_with_budget(
+        world,
+        guard,
+        actor_id,
+        action,
+        approved,
+        now,
+        &mut remember_count,
+    )
+}
+
+fn execute_action_with_budget(
+    world: &mut OverseerWorld<'_>,
+    guard: &mut DispatchGuard,
+    actor_id: Uuid,
+    action: &OverseerAction,
+    approved: bool,
+    now: Instant,
+    remember_count: &mut usize,
+) -> (ActionOutcome, Vec<Effect>) {
+    match run(
+        world,
+        guard,
+        actor_id,
+        action,
+        approved,
+        now,
+        remember_count,
+    ) {
         Ok(Step::Applied(msg, effects)) => (ActionOutcome::Applied(msg), effects),
         Ok(Step::Pending(msg)) => (ActionOutcome::Pending(msg), Vec::new()),
         Err(msg) => (ActionOutcome::Rejected(msg), Vec::new()),
@@ -179,7 +220,12 @@ enum Found {
     Many(usize),
 }
 
-fn find_by<T>(items: &[T], key: &str, id_of: impl Fn(&T) -> Uuid, name_of: impl Fn(&T) -> &str) -> Found {
+fn find_by<T>(
+    items: &[T],
+    key: &str,
+    id_of: impl Fn(&T) -> Uuid,
+    name_of: impl Fn(&T) -> &str,
+) -> Found {
     let key = key.trim();
     if let Ok(id) = Uuid::parse_str(key) {
         return match items.iter().position(|x| id_of(x) == id) {
@@ -187,7 +233,9 @@ fn find_by<T>(items: &[T], key: &str, id_of: impl Fn(&T) -> Uuid, name_of: impl 
             None => Found::None,
         };
     }
-    let exact: Vec<usize> = (0..items.len()).filter(|&i| name_of(&items[i]) == key).collect();
+    let exact: Vec<usize> = (0..items.len())
+        .filter(|&i| name_of(&items[i]) == key)
+        .collect();
     let hits = if exact.is_empty() {
         (0..items.len())
             .filter(|&i| name_of(&items[i]).eq_ignore_ascii_case(key))
@@ -242,7 +290,9 @@ fn parse_provider(s: &str) -> Result<Provider, String> {
     match s.trim().to_lowercase().as_str() {
         "claude" | "claude-code" => Ok(Provider::Claude),
         "agy" | "antigravity" => Ok(Provider::Agy),
-        other => Err(format!("unknown provider \"{other}\" (use \"claude\" or \"agy\")")),
+        other => Err(format!(
+            "unknown provider \"{other}\" (use \"claude\" or \"agy\")"
+        )),
     }
 }
 
@@ -274,7 +324,10 @@ fn non_empty<'s>(s: &'s str, what: &str) -> Result<&'s str, String> {
 fn packet_label(prompt: &str) -> String {
     let flat: String = prompt.split_whitespace().collect::<Vec<_>>().join(" ");
     if flat.chars().count() > PACKET_LABEL_CHARS {
-        format!("{}...", flat.chars().take(PACKET_LABEL_CHARS).collect::<String>())
+        format!(
+            "{}...",
+            flat.chars().take(PACKET_LABEL_CHARS).collect::<String>()
+        )
     } else {
         flat
     }
@@ -293,6 +346,7 @@ fn run(
     action: &OverseerAction,
     approved: bool,
     now: Instant,
+    remember_count: &mut usize,
 ) -> Result<Step, String> {
     let actor = world
         .agents
@@ -314,11 +368,15 @@ fn run(
                 OverseerAction::SendTask { .. }
                     | OverseerAction::EditAgent { .. }
                     | OverseerAction::Remember { .. }
+                    | OverseerAction::ForgetMemory { .. }
+                    | OverseerAction::ReplaceMemory { .. }
                     | OverseerAction::ReportToOverseer { .. }
             ) {
-                return Err("outside a Lab Overseer's scope (allowed: SendTask, EditAgent, \
-                            Remember, ReportToOverseer)"
-                    .to_string());
+                return Err(
+                    "outside a Lab Overseer's scope (allowed: SendTask, EditAgent, \
+                            Remember, ForgetMemory, ReplaceMemory, ReportToOverseer)"
+                        .to_string(),
+                );
             }
         }
         AgentKind::EnvOverseer => {
@@ -346,7 +404,10 @@ fn run(
                 None => Provider::Claude,
             };
             let pos = match world.labs.iter().rev().find(|l| !l.is_command()) {
-                Some(last) => [last.canvas_pos[0] + last.canvas_size[0] + 90.0, last.canvas_pos[1]],
+                Some(last) => [
+                    last.canvas_pos[0] + last.canvas_size[0] + 90.0,
+                    last.canvas_pos[1],
+                ],
                 None => [80.0, 90.0],
             };
             let lab = Lab::new(name.clone(), root_path.clone(), pos);
@@ -357,7 +418,10 @@ fn run(
             world.labs.push(lab);
             world.agents.push(lo);
             Ok(Step::Applied(
-                format!("created Lab \"{name}\" with a {} Lab Overseer", provider.as_str()),
+                format!(
+                    "created Lab \"{name}\" with a {} Lab Overseer",
+                    provider.as_str()
+                ),
                 vec![Effect::LabCreated(lab_id), Effect::AgentCreated(lo_id)],
             ))
         }
@@ -501,8 +565,10 @@ fn run(
             }
             // Same merge as a Config-tab save, with the live agent as baseline
             // so a permission change here is applied, not dropped.
-            let merged = crate::app::merge_saved_agent(&existing, updated, Some(&existing), world.labs);
-            let to_bypass = merged.permission_mode.is_elevated() && !existing.permission_mode.is_elevated();
+            let merged =
+                crate::app::merge_saved_agent(&existing, updated, Some(&existing), world.labs);
+            let to_bypass =
+                merged.permission_mode.is_elevated() && !existing.permission_mode.is_elevated();
             if to_bypass && !approved {
                 return Ok(Step::Pending(format!(
                     "switches \"{}\" to permission mode bypass",
@@ -549,7 +615,11 @@ fn run(
             if f == t {
                 return Err("a Lab cannot link to itself".to_string());
             }
-            if world.links.iter().any(|l| l.from_lab_id == f && l.to_lab_id == t) {
+            if world
+                .links
+                .iter()
+                .any(|l| l.from_lab_id == f && l.to_lab_id == t)
+            {
                 return Err("these Labs are already linked in this direction".to_string());
             }
             let share = share_workspace_dir.unwrap_or(false);
@@ -591,7 +661,10 @@ fn run(
                 db(world.store.delete_link(*id))?;
             }
             world.links.retain(|l| !ids.contains(&l.id));
-            Ok(Step::Applied(format!("removed {} link(s)", ids.len()), Vec::new()))
+            Ok(Step::Applied(
+                format!("removed {} link(s)", ids.len()),
+                Vec::new(),
+            ))
         }
 
         OverseerAction::SendTask { target, prompt } => {
@@ -605,7 +678,9 @@ fn run(
                     ))
                 }
                 (Found::Many(n), _) => {
-                    return Err(format!("target \"{target}\" is ambiguous ({n} agents); use its id"))
+                    return Err(format!(
+                        "target \"{target}\" is ambiguous ({n} agents); use its id"
+                    ))
                 }
                 (Found::One(i), Found::None) => world.agents[i].clone(),
                 (Found::None, Found::One(li)) => {
@@ -623,7 +698,9 @@ fn run(
                         })?
                 }
                 (Found::None, Found::Many(n)) => {
-                    return Err(format!("target \"{target}\" is ambiguous ({n} Labs); use its id"))
+                    return Err(format!(
+                        "target \"{target}\" is ambiguous ({n} Labs); use its id"
+                    ))
                 }
                 (Found::None, Found::None) => return Err(format!("unknown target \"{target}\"")),
             };
@@ -636,17 +713,25 @@ fn run(
             if actor.kind == AgentKind::LabOverseer
                 && (target_agent.lab_id != actor.lab_id || target_agent.kind != AgentKind::Worker)
             {
-                return Err("a Lab Overseer may only send tasks to workers in its own Lab".to_string());
+                return Err(
+                    "a Lab Overseer may only send tasks to workers in its own Lab".to_string(),
+                );
             }
             if guard.origin(actor.id).and_then(|o| o.sender) == Some(target_agent.id) {
                 return Err("a task is never sent back to the agent that sent it".to_string());
             }
             match world.statuses.get(&target_agent.id) {
                 Some(s) if s.is_busy() => {
-                    return Err(format!("\"{}\" is busy; try again later", target_agent.name))
+                    return Err(format!(
+                        "\"{}\" is busy; try again later",
+                        target_agent.name
+                    ))
                 }
                 Some(AgentStatus::NeedsApproval { .. }) => {
-                    return Err(format!("\"{}\" is waiting for user approval", target_agent.name))
+                    return Err(format!(
+                        "\"{}\" is waiting for user approval",
+                        target_agent.name
+                    ))
                 }
                 _ => {}
             }
@@ -713,7 +798,8 @@ fn run(
                         i + 1
                     ));
                 }
-                wf.steps.push(WorkflowStep::new(i, agent.id, step.prompt.clone()));
+                wf.steps
+                    .push(WorkflowStep::new(i, agent.id, step.prompt.clone()));
             }
             wf.enabled = enabled.unwrap_or(false);
             let wf = crate::ui::workflow_panel::prepare_for_save(&wf)?;
@@ -783,18 +869,77 @@ fn run(
                 updated.auto_watch = *value;
                 db(world.store.upsert_lab(&updated))?;
                 world.labs[li] = updated;
-                Ok(Step::Applied("Lab auto-watch updated".to_string(), Vec::new()))
+                Ok(Step::Applied(
+                    "Lab auto-watch updated".to_string(),
+                    Vec::new(),
+                ))
             }
         },
 
         OverseerAction::Remember { note } => {
-            let note: String = non_empty(note, "note")?.chars().take(MAX_NOTE_CHARS).collect();
-            let path = match actor.kind {
-                AgentKind::EnvOverseer => memory_path(world.command_root),
-                _ => lab_memory_path(world.command_root, actor.lab_id),
-            };
-            append_memory(&path, &note).map_err(|e| format!("not saved: {e}"))?;
-            Ok(Step::Applied("noted in memory".to_string(), Vec::new()))
+            if *remember_count >= MAX_REMEMBER_PER_REPLY {
+                return Err(format!(
+                    "at most {MAX_REMEMBER_PER_REPLY} Remember actions per reply; consolidate instead"
+                ));
+            }
+            let existing = db(world.store.list_memories(actor.id))?;
+            let normalized = check_remember(&existing, note)?;
+            let entry =
+                db(world
+                    .store
+                    .add_memory(actor.id, &normalized, false, MemorySource::Overseer))?;
+            *remember_count += 1;
+            Ok(Step::Applied(
+                format!("saved memory #{}", entry.id),
+                vec![Effect::MemoryChanged(actor.id)],
+            ))
+        }
+
+        OverseerAction::ForgetMemory { ids } => {
+            if ids.is_empty() {
+                return Err("ids must not be empty".to_string());
+            }
+            let mut unique = Vec::new();
+            for &id in ids {
+                if id <= 0 {
+                    return Err(format!("invalid memory id #{id}"));
+                }
+                let entry = db(world.store.get_memory(id))?
+                    .filter(|e| e.agent_id == actor.id)
+                    .ok_or_else(|| format!("unknown memory note #{id}"))?;
+                if entry.locked {
+                    return Err(format!("note #{id} is locked by the user"));
+                }
+                if !unique.contains(&id) {
+                    unique.push(id);
+                }
+            }
+            let removed = db(world.store.delete_memories(&unique))?;
+            Ok(Step::Applied(
+                format!("forgot {removed} note(s)"),
+                vec![Effect::MemoryChanged(actor.id)],
+            ))
+        }
+
+        OverseerAction::ReplaceMemory { id, note } => {
+            if *id <= 0 {
+                return Err(format!("invalid memory id #{id}"));
+            }
+            let target = db(world.store.get_memory(*id))?
+                .filter(|e| e.agent_id == actor.id)
+                .ok_or_else(|| format!("unknown memory note #{id}"))?;
+            if target.locked {
+                return Err(format!("note #{id} is locked by the user"));
+            }
+            let existing = db(world.store.list_memories(actor.id))?;
+            let normalized = check_replace(&existing, *id, note)?;
+            db(world
+                .store
+                .update_memory(*id, &normalized, false, MemorySource::Overseer))?;
+            Ok(Step::Applied(
+                format!("replaced memory #{id}"),
+                vec![Effect::MemoryChanged(actor.id)],
+            ))
         }
 
         OverseerAction::ReportToOverseer { summary } => {
