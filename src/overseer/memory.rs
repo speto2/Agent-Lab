@@ -38,8 +38,7 @@ pub fn normalize_note(raw: &str) -> String {
 pub fn strip_leading_dates(mut s: &str) -> &str {
     loop {
         let trimmed = s.trim_start();
-        if trimmed.len() >= 10 {
-            let candidate = &trimmed[..10];
+        if let Some(candidate) = trimmed.get(..10) {
             if candidate.is_ascii() && NaiveDate::parse_from_str(candidate, "%Y-%m-%d").is_ok() {
                 let rest = &trimmed[10..];
                 if rest.is_empty() {
@@ -106,7 +105,8 @@ pub fn check_remember(existing: &[MemoryEntry], raw: &str) -> Result<String, Str
 }
 
 /// Validates and normalizes an overseer `ReplaceMemory` note for `target_id`.
-/// Skips hard count/byte caps so consolidation always succeeds even when over budget.
+/// Allows shrinking or equal-byte edits while over budget so consolidation can
+/// proceed, but rejects edits that grow unlocked memory past [`UNLOCKED_BUDGET_BYTES`].
 pub fn check_replace(
     existing: &[MemoryEntry],
     target_id: i64,
@@ -129,6 +129,25 @@ pub fn check_replace(
         return Err(format!(
             "duplicate of #{}; use ForgetMemory or merge them",
             dup.id
+        ));
+    }
+    let unlocked_bytes: usize = existing
+        .iter()
+        .filter(|e| !e.locked)
+        .map(|e| e.note.len())
+        .sum();
+    let old_bytes = existing
+        .iter()
+        .find(|e| e.id == target_id && !e.locked)
+        .map(|e| e.note.len())
+        .unwrap_or(0);
+    let new_bytes = note.len();
+    let new_total = unlocked_bytes.saturating_sub(old_bytes) + new_bytes;
+    if new_bytes > old_bytes && new_total > UNLOCKED_BUDGET_BYTES {
+        return Err(format!(
+            "memory budget full ({:.1}/{:.1} KB): shorten note or ForgetMemory first",
+            new_total as f64 / 1024.0,
+            UNLOCKED_BUDGET_BYTES as f64 / 1024.0
         ));
     }
     Ok(note)
@@ -284,8 +303,21 @@ mod tests {
             "2026-12-18 User prefers claude for reviews",
             "prefers claude"
         ));
+        assert!(is_duplicate("2026-12-18 日本語のメモ", "日本語のメモ"));
+        assert!(!is_duplicate("日本語のメモ", "別の内容です"));
         assert!(!is_duplicate("alpha", "beta"));
         assert!(!is_duplicate("", "alpha"));
+    }
+
+    #[test]
+    fn utf8_straddling_byte_10_does_not_panic() {
+        // 3-byte CJK chars: byte 10 sits inside the 4th character ('の', bytes 9..12).
+        let cjk = "日本語のメモ";
+        assert!(!cjk.is_char_boundary(10));
+        assert_eq!(normalize_note(cjk), cjk);
+        assert_eq!(normalize_note("2026-12-18 日本語のメモ"), cjk);
+        assert!(is_duplicate(cjk, "日本語"));
+        assert_eq!(check_remember(&[], cjk).unwrap(), cjk);
     }
 
     #[test]
@@ -328,13 +360,29 @@ mod tests {
     }
 
     #[test]
-    fn check_replace_allows_updating_self_and_consolidating_over_budget() {
+    fn check_replace_enforces_byte_budget_while_allowing_shrinking() {
+        // Over budget (~2.8 KB): shrinking or equal-byte replace succeeds; growing fails.
         let mut full: Vec<MemoryEntry> = (1..=HARD_NOTES as i64)
             .map(|i| entry(i, &format!("fact-{i:03}-{}", "b".repeat(110)), false, 0))
             .collect();
         full.push(entry(99, "User prefers claude", false, 0));
-        assert!(check_replace(&full, 99, "User prefers claude for reviews").is_ok());
+        assert!(check_replace(&full, 99, "User prefers").is_ok());
+        assert!(check_replace(&full, 99, "User prefers codecs").is_ok());
+        let err = check_replace(&full, 99, "User prefers claude for reviews").unwrap_err();
+        assert!(err.contains("budget full"), "{err}");
         assert!(check_replace(&full, 99, "fact-001").is_err());
+
+        // Under budget (2500 bytes): growing within budget succeeds; past budget fails.
+        let mut near_cap: Vec<MemoryEntry> = (1..=9)
+            .map(|i| entry(i, &format!("item-{i:02}-{}", "a".repeat(258)), false, 0))
+            .collect();
+        // 9 * 266 = 2394 bytes; target is 106 bytes -> total = 2500 bytes.
+        near_cap.push(entry(50, &format!("t-{}", "c".repeat(104)), false, 0));
+        // 166 bytes -> total 2560 (exact budget limit, allowed).
+        assert!(check_replace(&near_cap, 50, &format!("t-{}", "c".repeat(164))).is_ok());
+        // 167 bytes -> total 2561 (over budget, rejected).
+        let err = check_replace(&near_cap, 50, &format!("t-{}", "c".repeat(165))).unwrap_err();
+        assert!(err.contains("budget full"), "{err}");
     }
 
     #[test]

@@ -916,10 +916,13 @@ fn agent_memories_crud_cascades_prune_and_v8_migration() {
     store.upsert_lab(&lab).unwrap();
     let mut a1 = AgentConfig::new_lab_overseer(lab.id, Provider::Claude);
     a1.memory_auto_prune = true;
-    let mut a2 = AgentConfig::new(lab.id, "W", "r", Provider::Agy);
+    let mut a2 = AgentConfig::new_lab_overseer(lab.id, Provider::Agy);
     a2.memory_auto_prune = false;
+    let worker = AgentConfig::new(lab.id, "W", "r", Provider::Agy);
+    assert!(worker.memory_auto_prune);
     store.upsert_agent(&a1).unwrap();
     store.upsert_agent(&a2).unwrap();
+    store.upsert_agent(&worker).unwrap();
 
     let n1 = store
         .add_memory(a1.id, "fresh", false, MemorySource::Overseer)
@@ -954,8 +957,28 @@ fn agent_memories_crud_cascades_prune_and_v8_migration() {
             Utc::now() - Duration::days(60),
         )
         .unwrap();
+    let n_worker = store
+        .add_memory_at(
+            worker.id,
+            "old worker note",
+            false,
+            MemorySource::User,
+            Utc::now() - Duration::days(60),
+            Utc::now() - Duration::days(60),
+        )
+        .unwrap();
+    let n_unlock = store
+        .add_memory_at(
+            a1.id,
+            "old locked then unlocked",
+            true,
+            MemorySource::User,
+            Utc::now() - Duration::days(60),
+            Utc::now() - Duration::days(60),
+        )
+        .unwrap();
 
-    assert_eq!(store.list_memories(a1.id).unwrap().len(), 3);
+    assert_eq!(store.list_memories(a1.id).unwrap().len(), 4);
     assert!(store
         .update_memory(n1.id, "updated", true, MemorySource::User)
         .unwrap());
@@ -963,7 +986,14 @@ fn agent_memories_crud_cascades_prune_and_v8_migration() {
     assert!(store.set_memory_locked(n1.id, false).unwrap());
     assert!(!store.get_memory(n1.id).unwrap().unwrap().locked);
 
-    // 3. Prune deletes only old unlocked notes where memory_auto_prune = 1.
+    // Unlocking an old locked note refreshes updated_at so it survives immediate prune.
+    let before_unlock = store.get_memory(n_unlock.id).unwrap().unwrap().updated_at;
+    assert!(store.set_memory_locked(n_unlock.id, false).unwrap());
+    let after_unlock = store.get_memory(n_unlock.id).unwrap().unwrap();
+    assert!(!after_unlock.locked);
+    assert!(after_unlock.updated_at > before_unlock);
+
+    // 3. Prune deletes only old unlocked overseer notes where memory_auto_prune = 1.
     let pruned = store
         .prune_memories(Utc::now() - Duration::days(45))
         .unwrap();
@@ -971,8 +1001,12 @@ fn agent_memories_crud_cascades_prune_and_v8_migration() {
     assert!(store.get_memory(n2.id).unwrap().is_none());
     assert!(store.get_memory(n3.id).unwrap().is_some());
     assert!(store.get_memory(n4.id).unwrap().is_some());
+    assert!(store.get_memory(n_worker.id).unwrap().is_some());
+    assert!(store.get_memory(n_unlock.id).unwrap().is_some());
 
     // 4. Manual cascades on delete_agent and delete_lab.
+    store.delete_agent(worker.id).unwrap();
+    assert!(store.list_memories(worker.id).unwrap().is_empty());
     store.delete_agent(a2.id).unwrap();
     assert!(store.list_memories(a2.id).unwrap().is_empty());
     store.delete_lab(lab.id).unwrap();
@@ -1011,7 +1045,7 @@ fn legacy_memory_import_is_idempotent_and_renames_files() {
 
     std::fs::write(
         dir.join(MEMORY_FILE),
-        "- 2026-12-01 2026-12-01 User prefers claude\nunparsed note\n",
+        "- 2026-12-01 2026-12-01 User prefers claude\n- 日本語のメモ\nunparsed note\n",
     )
     .unwrap();
     std::fs::write(
@@ -1025,7 +1059,7 @@ fn legacy_memory_import_is_idempotent_and_renames_files() {
     std::fs::write(&orphan_file, "- 2026-12-10 wait for LO\n").unwrap();
 
     let imported = store.import_legacy_memory(&dir).unwrap();
-    assert_eq!(imported, 3);
+    assert_eq!(imported, 4);
     assert!(!dir.join(MEMORY_FILE).exists());
     assert!(dir.join("memory.md.migrated").exists());
     assert!(dir
@@ -1036,10 +1070,13 @@ fn legacy_memory_import_is_idempotent_and_renames_files() {
     assert!(orphan_file.exists());
 
     let eo_notes = store.list_memories(boot.env_overseer_id).unwrap();
-    assert_eq!(eo_notes.len(), 2);
+    assert_eq!(eo_notes.len(), 3);
     assert!(eo_notes
         .iter()
         .any(|n| n.note == "User prefers claude" && n.source == MemorySource::Import));
+    assert!(eo_notes
+        .iter()
+        .any(|n| n.note == "日本語のメモ" && n.source == MemorySource::Import));
     assert!(eo_notes
         .iter()
         .any(|n| n.note == "unparsed note" && n.source == MemorySource::Import));
@@ -1051,7 +1088,7 @@ fn legacy_memory_import_is_idempotent_and_renames_files() {
     // Idempotent: recreating memory.md does not double-import when rows exist.
     std::fs::write(dir.join(MEMORY_FILE), "- 2026-12-18 should skip\n").unwrap();
     assert_eq!(store.import_legacy_memory(&dir).unwrap(), 0);
-    assert_eq!(store.list_memories(boot.env_overseer_id).unwrap().len(), 2);
+    assert_eq!(store.list_memories(boot.env_overseer_id).unwrap().len(), 3);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

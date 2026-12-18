@@ -1306,10 +1306,17 @@ impl Store {
 
     pub fn set_memory_locked(&self, id: i64, locked: bool) -> Result<bool, DbError> {
         let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
-        let n = conn.execute(
-            "UPDATE agent_memories SET locked = ?1 WHERE id = ?2",
-            params![if locked { 1i64 } else { 0i64 }, id],
-        )?;
+        let n = if locked {
+            conn.execute(
+                "UPDATE agent_memories SET locked = 1 WHERE id = ?1",
+                params![id],
+            )?
+        } else {
+            conn.execute(
+                "UPDATE agent_memories SET locked = 0, updated_at = ?1 WHERE id = ?2",
+                params![Utc::now().to_rfc3339(), id],
+            )?
+        };
         Ok(n > 0)
     }
 
@@ -1328,7 +1335,8 @@ impl Store {
     }
 
     /// Deletes unlocked memories whose `updated_at` is older than `cutoff`,
-    /// only for agents with `memory_auto_prune = 1`.
+    /// only for overseer agents (`env_overseer`, `lab_overseer`) with
+    /// `memory_auto_prune = 1`. Worker notes never auto-expire.
     pub fn prune_memories(&self, cutoff: DateTime<Utc>) -> Result<usize, DbError> {
         let mut conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
         let tx = conn.transaction()?;
@@ -1337,7 +1345,9 @@ impl Store {
                 "SELECT m.id, m.updated_at
                  FROM agent_memories m
                  INNER JOIN agents a ON a.id = m.agent_id
-                 WHERE m.locked = 0 AND a.memory_auto_prune = 1",
+                 WHERE m.locked = 0
+                   AND a.memory_auto_prune = 1
+                   AND a.kind IN ('env_overseer', 'lab_overseer')",
             )?;
             let rows = stmt.query_map([], |row| {
                 let id: i64 = row.get(0)?;
@@ -1496,19 +1506,28 @@ fn parse_legacy_memory_lines(
         }
         if let Some(after_dash) = trimmed.strip_prefix("- ") {
             let after_dash = after_dash.trim_start();
-            if after_dash.len() >= 10 && after_dash[..10].is_ascii() {
-                if let Ok(date) = NaiveDate::parse_from_str(&after_dash[..10], "%Y-%m-%d") {
-                    let rest = &after_dash[10..];
-                    if rest.starts_with(char::is_whitespace) || rest.is_empty() {
-                        let note = normalize_note(rest);
-                        if !note.is_empty() {
-                            let ts = Utc
-                                .with_ymd_and_hms(date.year(), date.month(), date.day(), 12, 0, 0)
-                                .single()
-                                .unwrap_or(fallback);
-                            out.push((ts, note));
+            if let Some(candidate) = after_dash.get(..10) {
+                if candidate.is_ascii() {
+                    if let Ok(date) = NaiveDate::parse_from_str(candidate, "%Y-%m-%d") {
+                        let rest = &after_dash[10..];
+                        if rest.starts_with(char::is_whitespace) || rest.is_empty() {
+                            let note = normalize_note(rest);
+                            if !note.is_empty() {
+                                let ts = Utc
+                                    .with_ymd_and_hms(
+                                        date.year(),
+                                        date.month(),
+                                        date.day(),
+                                        12,
+                                        0,
+                                        0,
+                                    )
+                                    .single()
+                                    .unwrap_or(fallback);
+                                out.push((ts, note));
+                            }
+                            continue;
                         }
-                        continue;
                     }
                 }
             }
