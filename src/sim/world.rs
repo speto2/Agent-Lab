@@ -3,8 +3,8 @@ use std::path::PathBuf;
 use uuid::Uuid;
 
 use crate::model::{
-    ActivityChip, ActivityChipKind, AgentConfig, AgentSimState, AgentStatus, DiscoveredMcp, Lab,
-    LabLink, LinkKind, McpStatus, StationKind, Workflow,
+    ActivityChip, ActivityChipKind, AgentConfig, AgentKind, AgentSimState, AgentStatus,
+    DiscoveredMcp, Lab, LabLink, LinkKind, McpStatus, StationKind, Workflow,
 };
 
 #[derive(Debug, Clone)]
@@ -155,6 +155,7 @@ impl WorldSim {
             if let Some(existing) = chips.iter_mut().find(|c| c.call_id == call_id) {
                 existing.label = label;
                 existing.kind = kind;
+                existing.station = station.clone();
                 existing.active = true;
                 existing.last_touched = self.elapsed;
                 is_new_call = false;
@@ -163,6 +164,7 @@ impl WorldSim {
                     call_id: call_id.to_string(),
                     label,
                     kind,
+                    station: station.clone(),
                     active: true,
                     last_touched: self.elapsed,
                 });
@@ -172,6 +174,7 @@ impl WorldSim {
                 call_id: String::new(),
                 label,
                 kind,
+                station: station.clone(),
                 active: true,
                 last_touched: self.elapsed,
             });
@@ -290,8 +293,6 @@ impl WorldSim {
         labs: &[Lab],
         agents: &[AgentConfig],
         statuses: &HashMap<Uuid, AgentStatus>,
-        mcps: &[DiscoveredMcp],
-        links: &[LabLink],
     ) {
         let dt = dt.clamp(0.001, 0.1);
         self.elapsed += dt;
@@ -302,9 +303,9 @@ impl WorldSim {
         }
         self.packets.retain(|p| p.progress < 1.0);
 
-        // Prune faded inactive chips (> 12s)
+        // Prune faded inactive chips (> CHIP_FADE_SECS)
         for chips in self.agent_chips.values_mut() {
-            chips.retain(|c| c.active || (self.elapsed - c.last_touched) <= 12.0);
+            chips.retain(|c| c.active || (self.elapsed - c.last_touched) <= CHIP_FADE_SECS);
         }
         self.agent_chips.retain(|_, chips| !chips.is_empty());
 
@@ -318,118 +319,31 @@ impl WorldSim {
             busy_labs.contains(lab_id) || (self.elapsed - heat.last_hit_elapsed) <= 45.0
         });
 
-        // Precompute station layouts per lab
-        let labs_map: HashMap<Uuid, &Lab> = labs.iter().map(|l| (l.id, l)).collect();
-        let mut lab_stations: HashMap<Uuid, Vec<StationLayout>> = HashMap::new();
+        // Fixed layout: the overseer at the Lab center, everyone else on a ring.
         for lab in labs {
             let lab_agents: Vec<&AgentConfig> =
                 agents.iter().filter(|a| a.lab_id == lab.id).collect();
-            let linked_dirs = collect_linked_dirs_for_lab(lab.id, &labs_map, links);
-            let active_skills = self.active_skills_for_lab(lab.id, agents);
-            lab_stations.insert(
-                lab.id,
-                compute_lab_stations(lab, &lab_agents, &linked_dirs, mcps, &active_skills),
-            );
-        }
-
-        // Group agents per lab so we can compute clean non-overlapping slot offsets
-        let mut per_lab_index: HashMap<Uuid, usize> = HashMap::new();
-
-        for agent in agents {
-            let Some(lab) = labs_map.get(&agent.lab_id) else {
-                continue;
-            };
-            let idx = *per_lab_index
-                .entry(lab.id)
-                .and_modify(|c| *c += 1)
-                .or_insert(0);
-
-            let stations = lab_stations
-                .get(&lab.id)
-                .map(|v| v.as_slice())
-                .unwrap_or(&[]);
-
-            let status = statuses
-                .get(&agent.id)
-                .cloned()
-                .unwrap_or(AgentStatus::Idle);
-            let target_station = status.target_station();
-
-            let seed = (agent.id.as_u128() % 997) as f32;
-            let state = self.agents.entry(agent.id).or_insert_with(|| {
-                let start =
-                    find_station_anchor(stations, &StationKind::IdleLounge, lab.canvas_size);
-                let offset = slot_offset(idx);
-                AgentSimState {
-                    local_pos: [start[0] + offset[0], start[1] + offset[1]],
-                    target_pos: [start[0] + offset[0], start[1] + offset[1]],
-                    bob_phase: seed * 0.13,
-                    roam_timer: 1.5 + (seed % 4.0),
-                    pulse_phase: 0.0,
-                    active_station: StationKind::IdleLounge,
-                    activity_label: "Idle".to_string(),
-                }
-            });
-
-            state.bob_phase += dt * if status.is_busy() { 5.2 } else { 2.0 };
-            state.pulse_phase += dt * 3.5;
-            state.active_station = target_station.clone();
-            state.activity_label = status.short_text();
-
-            let (w, h) = (lab.canvas_size[0], lab.canvas_size[1]);
-            let notes_offset = if lab.notes.trim().is_empty() { 0.0 } else { 18.0 };
-            let arena_min_x = 152.0_f32.min(w * 0.34);
-            let arena_max_x = (w - 156.0).max(arena_min_x + 80.0);
-            let arena_min_y = 64.0 + notes_offset;
-            let arena_max_y = (h - 102.0).max(arena_min_y + 52.0);
-
-            let command_post = if agent.is_overseer() && matches!(status, AgentStatus::Idle) {
-                stations
-                    .iter()
-                    .find(|s| s.kind == StationKind::Command)
-                    .map(|s| s.center())
-            } else {
-                None
-            };
-            if let Some(anchor) = command_post {
-                // Overseers wait at their console or desk instead of roaming.
-                state.active_station = StationKind::Command;
-                let stand_pos = approach_point(anchor, lab.canvas_size, idx);
-                state.target_pos = [
-                    stand_pos[0].clamp(arena_min_x - 8.0, arena_max_x + 8.0),
-                    stand_pos[1].clamp(arena_min_y - 4.0, arena_max_y + 12.0),
-                ];
-            } else if matches!(status, AgentStatus::Idle) {
-                state.roam_timer -= dt;
-                if state.roam_timer <= 0.0 {
-                    state.roam_timer = 3.5 + ((self.elapsed * 13.7 + seed).sin().abs() * 4.5);
-                    let rx =
-                        ((self.elapsed * 0.73 + seed * 1.17).sin() * 0.5 + 0.5).clamp(0.12, 0.88);
-                    let ry =
-                        ((self.elapsed * 0.51 + seed * 2.31).cos() * 0.5 + 0.5).clamp(0.18, 0.86);
-                    state.target_pos = [
-                        arena_min_x + rx * (arena_max_x - arena_min_x),
-                        arena_min_y + ry * (arena_max_y - arena_min_y),
-                    ];
-                }
-            } else {
-                let anchor = find_station_anchor(stations, &target_station, lab.canvas_size);
-                let stand_pos = approach_point(anchor, lab.canvas_size, idx);
-                state.target_pos = [
-                    stand_pos[0].clamp(arena_min_x - 8.0, arena_max_x + 8.0),
-                    stand_pos[1].clamp(arena_min_y - 4.0, arena_max_y + 12.0),
-                ];
-            }
-
-            // Smooth exponential steering toward target_pos
-            let dx = state.target_pos[0] - state.local_pos[0];
-            let dy = state.target_pos[1] - state.local_pos[1];
-            let dist = (dx * dx + dy * dy).sqrt();
-            if dist > 0.5 {
-                let speed = if status.is_busy() { 230.0 } else { 42.0 };
-                let step_len = (speed * dt).min(dist);
-                state.local_pos[0] += (dx / dist) * step_len;
-                state.local_pos[1] += (dy / dist) * step_len;
+            for (agent_id, pos) in lab_agent_positions(lab, &lab_agents) {
+                let status = statuses
+                    .get(&agent_id)
+                    .cloned()
+                    .unwrap_or(AgentStatus::Idle);
+                let seed = (agent_id.as_u128() % 997) as f32;
+                let state = self
+                    .agents
+                    .entry(agent_id)
+                    .or_insert_with(|| AgentSimState {
+                        local_pos: pos,
+                        bob_phase: seed * 0.13,
+                        pulse_phase: 0.0,
+                        active_station: StationKind::IdleLounge,
+                        activity_label: "Idle".to_string(),
+                    });
+                state.local_pos = pos;
+                state.bob_phase += dt * if status.is_busy() { 5.2 } else { 2.0 };
+                state.pulse_phase += dt * 3.5;
+                state.active_station = status.target_station();
+                state.activity_label = status.short_text();
             }
         }
 
@@ -441,24 +355,37 @@ impl WorldSim {
     }
 }
 
-fn slot_offset(idx: usize) -> [f32; 2] {
-    let angle = (idx as f32) * 2.094 + 0.4;
-    let r = if idx == 0 { 0.0 } else { 22.0 };
-    [angle.cos() * r, angle.sin() * r]
-}
-
-fn approach_point(anchor: [f32; 2], lab_size: [f32; 2], idx: usize) -> [f32; 2] {
-    let cx = lab_size[0] * 0.5;
-    let cy = lab_size[1] * 0.5;
-    let vx = cx - anchor[0];
-    let vy = cy - anchor[1];
-    let len = (vx * vx + vy * vy).sqrt().max(1.0);
-    let standoff = 34.0;
-    let jitter = slot_offset(idx);
-    [
-        anchor[0] + (vx / len) * standoff + jitter[0] * 0.55,
-        anchor[1] + (vy / len) * standoff + jitter[1] * 0.55,
-    ]
+/// Finds the laid-out station for `target`: exact match first, then a
+/// case-insensitive MCP name match (partial either way) or skill name match.
+/// Returns `None` when the station is not on screen (e.g. a skill outside the
+/// 3-tile rack or a folder past the column limit).
+pub fn resolve_station<'a>(
+    stations: &'a [StationLayout],
+    target: &StationKind,
+) -> Option<&'a StationLayout> {
+    if let Some(st) = stations.iter().find(|s| &s.kind == target) {
+        return Some(st);
+    }
+    match target {
+        StationKind::Mcp(wanted) => {
+            let wl = wanted.to_lowercase();
+            stations.iter().find(|s| match &s.kind {
+                StationKind::Mcp(name) => {
+                    let nl = name.to_lowercase();
+                    nl == wl || nl.contains(&wl) || wl.contains(&nl)
+                }
+                _ => false,
+            })
+        }
+        StationKind::Skill(wanted) => {
+            let wl = wanted.to_lowercase();
+            stations.iter().find(|s| match &s.kind {
+                StationKind::Skill(name) => name.to_lowercase() == wl,
+                _ => false,
+            })
+        }
+        _ => None,
+    }
 }
 
 pub fn find_station_anchor(
@@ -466,66 +393,207 @@ pub fn find_station_anchor(
     target: &StationKind,
     lab_size: [f32; 2],
 ) -> [f32; 2] {
-    // Exact match first
-    if let Some(st) = stations.iter().find(|s| &s.kind == target) {
+    if let Some(st) = resolve_station(stations, target) {
         return st.center();
     }
-    // Case-insensitive partial MCP match
-    if let StationKind::Mcp(ref wanted) = target {
-        let wl = wanted.to_lowercase();
-        if let Some(st) = stations.iter().find(|s| {
-            if let StationKind::Mcp(ref name) = s.kind {
-                let nl = name.to_lowercase();
-                nl == wl || nl.contains(&wl) || wl.contains(&nl)
-            } else {
-                false
-            }
-        }) {
-            return st.center();
+    // Fall back to the first station of the same family, then the Lab center.
+    let same_family = |s: &&StationLayout| match target {
+        StationKind::Mcp(_) => matches!(s.kind, StationKind::Mcp(_)),
+        StationKind::Skill(_) => matches!(s.kind, StationKind::Skill(_)),
+        StationKind::Folder(_) => matches!(s.kind, StationKind::Folder(_)),
+        _ => false,
+    };
+    stations
+        .iter()
+        .find(same_family)
+        .map(|s| s.center())
+        .unwrap_or([lab_size[0] * 0.5, lab_size[1] * 0.5])
+}
+
+/// One live line from an agent to a station it is using now or used in the
+/// last [`CHIP_FADE_SECS`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct LiveEdge {
+    /// Station center, relative to the Lab's top-left corner.
+    pub anchor: [f32; 2],
+    pub kind: StationKind,
+    pub active: bool,
+    /// 1.0 while active, then a linear fade to 0.0 over [`CHIP_FADE_SECS`].
+    pub glow: f32,
+}
+
+/// Live usage edges for one agent: one per laid-out station touched by its
+/// activity chips. Chips whose station is not laid out are skipped. An agent
+/// with no recent tool use gets no edges.
+pub fn agent_live_edges(
+    sim: &WorldSim,
+    agent_id: Uuid,
+    stations: &[StationLayout],
+) -> Vec<LiveEdge> {
+    let Some(chips) = sim.agent_chips.get(&agent_id) else {
+        return Vec::new();
+    };
+    let mut edges: Vec<LiveEdge> = Vec::new();
+    for chip in chips {
+        let glow = if chip.active {
+            1.0
+        } else {
+            (1.0 - (sim.elapsed - chip.last_touched) / CHIP_FADE_SECS).clamp(0.0, 1.0)
+        };
+        if glow <= 0.0 {
+            continue;
         }
-        // Fallback to first MCP station if any
-        if let Some(st) = stations
-            .iter()
-            .find(|s| matches!(s.kind, StationKind::Mcp(_)))
-        {
-            return st.center();
+        let Some(st) = resolve_station(stations, &chip.station) else {
+            continue;
+        };
+        if let Some(existing) = edges.iter_mut().find(|e| e.kind == st.kind) {
+            existing.active |= chip.active;
+            existing.glow = existing.glow.max(glow);
+        } else {
+            edges.push(LiveEdge {
+                anchor: st.center(),
+                kind: st.kind.clone(),
+                active: chip.active,
+                glow,
+            });
         }
     }
-    // Skill match (case-insensitive, then fallback to first skill or ThinkingDesk)
-    if let StationKind::Skill(ref wanted) = target {
-        let wl = wanted.to_lowercase();
-        if let Some(st) = stations.iter().find(|s| {
-            if let StationKind::Skill(ref name) = s.kind {
-                name.to_lowercase() == wl
-            } else {
-                false
-            }
-        }) {
-            return st.center();
-        }
-        if let Some(st) = stations
-            .iter()
-            .find(|s| matches!(s.kind, StationKind::Skill(_)))
-        {
-            return st.center();
-        }
-        if let Some(st) = stations
-            .iter()
-            .find(|s| matches!(s.kind, StationKind::ThinkingDesk))
-        {
-            return st.center();
-        }
+    edges
+}
+
+/// Seconds an inactive activity chip (and its live edge) lingers before it is pruned.
+pub const CHIP_FADE_SECS: f32 = 12.0;
+
+/// Arc length kept between neighbouring avatars on a ring.
+const RING_SPACING: f32 = 60.0;
+/// Smallest ring radius: keeps ring avatars clear of the center agent and its nameplate.
+const RING_MIN_RADIUS: f32 = 56.0;
+/// Radial gap between the inner and the outer ring.
+const RING_GAP: f32 = 48.0;
+/// Largest ring radius, so lines to the side columns stay short in a huge Lab.
+const RING_MAX_RADIUS: f32 = 170.0;
+/// Workers above this count split into an inner and an outer ring.
+const SINGLE_RING_MAX: usize = 8;
+/// Horizontal clearance between a ring avatar and the side columns.
+const RING_SIDE_PAD: f32 = 18.0;
+/// Room above the ring for an avatar's activity pill.
+const RING_TOP_PAD: f32 = 38.0;
+/// Room below the ring for an avatar's nameplate.
+const RING_BOTTOM_PAD: f32 = 34.0;
+/// Top of the activity strip, measured up from the Lab's bottom edge.
+const STRIP_TOP_FROM_BOTTOM: f32 = 68.0;
+
+fn notes_offset_for(lab: &Lab) -> f32 {
+    if lab.notes.trim().is_empty() {
+        0.0
+    } else {
+        18.0
     }
-    // Folder fallback to root folder
-    if matches!(target, StationKind::Folder(_)) {
-        if let Some(st) = stations
-            .iter()
-            .find(|s| matches!(s.kind, StationKind::Folder(_)))
-        {
-            return st.center();
-        }
+}
+
+/// Center of the agent ring and the largest radius that keeps the ring clear
+/// of the folder column, the MCP/skill column and the activity strip/tool bay.
+pub fn ring_center(lab_size: [f32; 2], notes_offset: f32) -> ([f32; 2], f32) {
+    let [w, h] = lab_size;
+    let left = 12.0 + 122.0_f32.min(w * 0.27) + RING_SIDE_PAD;
+    let right = w - 12.0 - 128.0_f32.min(w * 0.28) - RING_SIDE_PAD;
+    let top = 62.0 + notes_offset + RING_TOP_PAD;
+    let bottom = h - STRIP_TOP_FROM_BOTTOM - RING_BOTTOM_PAD;
+    let center = [(left + right) * 0.5, (top + bottom) * 0.5];
+    let max_radius = ((right - left) * 0.5).min((bottom - top) * 0.5).max(0.0);
+    (center, max_radius)
+}
+
+/// (inner, outer) ring sizes for `n` ring agents.
+fn ring_split(n: usize) -> (usize, usize) {
+    if n <= SINGLE_RING_MAX {
+        (0, n)
+    } else {
+        (n / 3, n - n / 3)
     }
-    [lab_size[0] * 0.5, lab_size[1] * 0.5]
+}
+
+fn radius_for_count(count: usize) -> f32 {
+    (count as f32 * RING_SPACING / std::f32::consts::TAU).max(RING_MIN_RADIUS)
+}
+
+/// Outer ring radius `n` ring agents need to sit `RING_SPACING` apart.
+fn required_ring_radius(n: usize) -> f32 {
+    match ring_split(n) {
+        (0, outer) => radius_for_count(outer),
+        (inner, outer) => radius_for_count(outer).max(radius_for_count(inner) + RING_GAP),
+    }
+}
+
+/// Smallest Lab size whose ring area fits `ring_agents` agents without crowding.
+pub fn ring_min_lab_size(ring_agents: usize, notes_offset: f32) -> [f32; 2] {
+    let r = required_ring_radius(ring_agents);
+    // Side columns at full width: 12 + 122 + pad on the left, 12 + 128 + pad on the right.
+    let w = 12.0 + 122.0 + 12.0 + 128.0 + RING_SIDE_PAD * 2.0 + r * 2.0;
+    let h = 62.0 + notes_offset + RING_TOP_PAD + RING_BOTTOM_PAD + STRIP_TOP_FROM_BOTTOM + r * 2.0;
+    [w, h]
+}
+
+/// Fixed ring slots (Lab-local) for `n` agents around [`ring_center`]. One
+/// ring up to `SINGLE_RING_MAX` agents, else an inner and an outer ring.
+/// Slot 0 sits at the top; the outer ring is staggered half a step.
+pub fn ring_layout(lab_size: [f32; 2], notes_offset: f32, n: usize) -> Vec<[f32; 2]> {
+    let (center, max_radius) = ring_center(lab_size, notes_offset);
+    // Cap the radius in a huge Lab, but never below what `n` agents need.
+    let cap = RING_MAX_RADIUS.max(required_ring_radius(n));
+    let outer_r = max_radius.min(cap).max(RING_MIN_RADIUS);
+    let (inner_n, outer_n) = ring_split(n);
+    let inner_r = (outer_r - RING_GAP).max(RING_MIN_RADIUS * 0.8);
+    let ring = |count: usize, radius: f32, stagger: f32| {
+        (0..count).map(move |i| {
+            let angle = -std::f32::consts::FRAC_PI_2
+                + (i as f32 + stagger) * std::f32::consts::TAU / count as f32;
+            [
+                center[0] + radius * angle.cos(),
+                center[1] + radius * angle.sin(),
+            ]
+        })
+    };
+    let stagger = if inner_n > 0 { 0.5 } else { 0.0 };
+    ring(inner_n, inner_r, 0.0)
+        .chain(ring(outer_n, outer_r, stagger))
+        .collect()
+}
+
+fn center_kind_for(lab: &Lab) -> AgentKind {
+    if lab.is_command() {
+        AgentKind::EnvOverseer
+    } else {
+        AgentKind::LabOverseer
+    }
+}
+
+/// Number of `lab_agents` that sit on the ring (everyone except the center overseer).
+pub fn ring_agent_count(lab: &Lab, lab_agents: &[&AgentConfig]) -> usize {
+    let center_kind = center_kind_for(lab);
+    let has_center = lab_agents.iter().any(|a| a.kind == center_kind);
+    lab_agents.len() - usize::from(has_center)
+}
+
+/// Fixed position of every agent in `lab_agents`: the Lab's overseer (Environment
+/// Overseer in the Command Lab, Lab Overseer elsewhere) at the ring center, all
+/// others on ring slots in stable (creation time, id) order. A Lab with no
+/// overseer puts everyone on the ring.
+pub fn lab_agent_positions(lab: &Lab, lab_agents: &[&AgentConfig]) -> Vec<(Uuid, [f32; 2])> {
+    let center_kind = center_kind_for(lab);
+    let mut ordered: Vec<&AgentConfig> = lab_agents.to_vec();
+    ordered.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
+    let center_agent = ordered.iter().position(|a| a.kind == center_kind);
+    let center_agent = center_agent.map(|i| ordered.remove(i));
+
+    let notes_offset = notes_offset_for(lab);
+    let mut out = Vec::with_capacity(lab_agents.len());
+    if let Some(a) = center_agent {
+        out.push((a.id, ring_center(lab.canvas_size, notes_offset).0));
+    }
+    let slots = ring_layout(lab.canvas_size, notes_offset, ordered.len());
+    out.extend(ordered.iter().zip(slots).map(|(a, pos)| (a.id, pos)));
+    out
 }
 
 pub fn collect_linked_dirs_for_lab(
@@ -587,7 +655,7 @@ pub fn compute_lab_auto_fit_size(
     }
     let mcp_count = seen_mcps.len().min(6);
     let skill_count = active_skills.len().min(3);
-    let notes_offset = if lab.notes.trim().is_empty() { 0.0 } else { 18.0 };
+    let notes_offset = notes_offset_for(lab);
 
     let left_h = 62.0 + notes_offset + (folder_count as f32) * 34.0 + 78.0;
     let skill_block = if skill_count > 0 {
@@ -596,44 +664,23 @@ pub fn compute_lab_auto_fit_size(
         0.0
     };
     let right_h = 62.0 + notes_offset + (mcp_count as f32) * 32.0 + skill_block + 78.0;
-    let agent_bonus_h = if lab_agents.len() > 3 { 32.0 } else { 0.0 };
-    let raw_h = left_h.max(right_h).max(340.0 + agent_bonus_h).clamp(340.0, 540.0);
+    // The ring (and the center agent) must fit between the columns and the bay.
+    let ring = ring_min_lab_size(ring_agent_count(lab, lab_agents), notes_offset);
+    let raw_h = left_h.max(right_h).max(ring[1]).max(340.0);
 
-    let agent_bonus_w = if lab_agents.len() > 2 {
-        ((lab_agents.len() - 2) as f32) * 40.0
-    } else {
-        0.0
-    };
-    let skill_bonus_w = if skill_count > 0 { 32.0 } else { 0.0 };
-    let raw_w = (520.0 + agent_bonus_w + skill_bonus_w).clamp(520.0, 680.0);
+    let skill_bonus_w: f32 = if skill_count > 0 { 32.0 } else { 0.0 };
+    let raw_w = (520.0 + skill_bonus_w).max(ring[0]);
 
-    let snapped_w = ((raw_w / 32.0).ceil() * 32.0).clamp(512.0, 672.0);
-    let snapped_h = ((raw_h / 32.0).ceil() * 32.0).clamp(352.0, 544.0);
+    let snapped_w = ((raw_w / 32.0).ceil() * 32.0).max(512.0);
+    let snapped_h = ((raw_h / 32.0).ceil() * 32.0).max(352.0);
     [snapped_w, snapped_h]
 }
 
-/// Computes the visual positions of all stations (Folders, MCPs/Services, Skills, Tools, Desk, Lounge) inside a Lab.
-/// Stations of the Command Lab: its folder column (already in `stations`),
-/// the overseer console in the middle, the think desk, the lounge and the
-/// tool bay (the Environment Overseer's own tool calls still need a
+/// Stations of the Command Lab: its folder column (already in `stations`)
+/// and the tool bay (the Environment Overseer's own tool calls still need a
 /// destination). There is no MCP or skill rack: no workers live here.
-fn command_lab_stations(lab: &Lab, mut stations: Vec<StationLayout>, notes_offset: f32) -> Vec<StationLayout> {
-    let w = lab.canvas_size[0];
-    let h = lab.canvas_size[1];
-    push_tool_bay(&mut stations, w, h);
-    let cx = w * 0.5;
-    let center_top_y = 66.0 + notes_offset;
-    let center_bot_y = (h - 108.0).max(center_top_y + 44.0);
-    let console_y = ((center_top_y + center_bot_y) * 0.5 - 15.0).max(center_top_y + 32.0);
-    stations.push(StationLayout {
-        kind: StationKind::Command,
-        label: "CONSOLE".to_string(),
-        sublabel: "overseer".to_string(),
-        local_min: [cx - 62.0, console_y],
-        local_size: [124.0, 30.0],
-        status_dot: None,
-    });
-    push_center_pads(&mut stations, w, center_top_y, center_bot_y);
+fn command_lab_stations(lab: &Lab, mut stations: Vec<StationLayout>) -> Vec<StationLayout> {
+    push_tool_bay(&mut stations, lab.canvas_size[0], lab.canvas_size[1]);
     stations
 }
 
@@ -661,26 +708,8 @@ fn push_tool_bay(stations: &mut Vec<StationLayout>, w: f32, h: f32) {
     }
 }
 
-fn push_center_pads(stations: &mut Vec<StationLayout>, w: f32, center_top_y: f32, center_bot_y: f32) {
-    let cx = w * 0.5;
-    stations.push(StationLayout {
-        kind: StationKind::ThinkingDesk,
-        label: "THINK DESK".to_string(),
-        sublabel: "plan".to_string(),
-        local_min: [cx - 44.0, center_top_y],
-        local_size: [88.0, 26.0],
-        status_dot: None,
-    });
-    stations.push(StationLayout {
-        kind: StationKind::IdleLounge,
-        label: "LOUNGE".to_string(),
-        sublabel: "idle".to_string(),
-        local_min: [cx - 40.0, center_bot_y],
-        local_size: [80.0, 24.0],
-        status_dot: None,
-    });
-}
-
+/// Computes the visual positions of all stations (Folders, MCPs/Services, Skills, Tools) inside
+/// a Lab. The middle of the Lab is left free for the agent ring (see [`ring_layout`]).
 pub fn compute_lab_stations(
     lab: &Lab,
     lab_agents: &[&AgentConfig],
@@ -691,7 +720,7 @@ pub fn compute_lab_stations(
     let mut stations = Vec::new();
     let w = lab.canvas_size[0];
     let h = lab.canvas_size[1];
-    let notes_offset = if lab.notes.trim().is_empty() { 0.0 } else { 18.0 };
+    let notes_offset = notes_offset_for(lab);
     let col_top_y = 62.0 + notes_offset;
     let col_avail_h = (h - 72.0 - col_top_y).max(34.0);
 
@@ -727,7 +756,7 @@ pub fn compute_lab_stations(
     }
 
     if lab.is_command() {
-        return command_lab_stations(lab, stations, notes_offset);
+        return command_lab_stations(lab, stations);
     }
 
     // 2. Right column: Connected Services & MCPs + Active Skills mini-rack
@@ -802,9 +831,8 @@ pub fn compute_lab_stations(
     }
 
     if skill_count > 0 {
-        let skills_start_y = col_top_y
-            + (placed_mcps as f32) * 32.0
-            + if placed_mcps > 0 { 18.0 } else { 14.0 };
+        let skills_start_y =
+            col_top_y + (placed_mcps as f32) * 32.0 + if placed_mcps > 0 { 18.0 } else { 14.0 };
         for (i, skill) in active_skills.iter().take(skill_count).enumerate() {
             stations.push(StationLayout {
                 kind: StationKind::Skill(skill.clone()),
@@ -819,26 +847,6 @@ pub fn compute_lab_stations(
 
     // 3. Bottom bay: Core Tool Workbenches
     push_tool_bay(&mut stations, w, h);
-
-    // 4. Center arena pads: Thinking Desk & Idle Lounge
-    let center_top_y = 66.0 + notes_offset;
-    let center_bot_y = (h - 108.0).max(center_top_y + 44.0);
-    push_center_pads(&mut stations, w, center_top_y, center_bot_y);
-
-    // 5. Overseer desk between the think desk and the lounge, when the Lab has one
-    if lab_agents.iter().any(|a| a.kind == crate::model::AgentKind::LabOverseer) {
-        let desk_h = 24.0;
-        let gap_top = center_top_y + 26.0;
-        let desk_y = ((gap_top + center_bot_y) * 0.5 - desk_h * 0.5).max(gap_top + 2.0);
-        stations.push(StationLayout {
-            kind: StationKind::Command,
-            label: "OVERSEER".to_string(),
-            sublabel: "desk".to_string(),
-            local_min: [w * 0.5 - 48.0, desk_y],
-            local_size: [96.0, desk_h],
-            status_dot: None,
-        });
-    }
 
     stations
 }
@@ -956,4 +964,108 @@ pub fn derive_effective_conduits(
     }
 
     conduits
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dist(a: [f32; 2], b: [f32; 2]) -> f32 {
+        ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)).sqrt()
+    }
+
+    fn check_ring(n: usize) {
+        let size = ring_min_lab_size(n, 0.0).map(|v| v.max(520.0));
+        let pts = ring_layout(size, 0.0, n);
+        assert_eq!(pts.len(), n);
+        let (center, _) = ring_center(size, 0.0);
+        let (inner_n, _) = ring_split(n);
+        for (i, a) in pts.iter().enumerate() {
+            assert!(
+                a[0] > 0.0 && a[0] < size[0] && a[1] > 0.0 && a[1] < size[1],
+                "{a:?}"
+            );
+            assert!(
+                dist(*a, center) >= RING_MIN_RADIUS * 0.8 - 0.01,
+                "clear of center"
+            );
+            for b in &pts[i + 1..] {
+                assert!(dist(*a, *b) > 30.0, "n={n}: {a:?} vs {b:?} too close");
+            }
+        }
+        // Every point on the same ring is equidistant from the center.
+        for ring in [&pts[..inner_n], &pts[inner_n..]] {
+            if let Some(first) = ring.first() {
+                let r = dist(*first, center);
+                for p in ring {
+                    assert!((dist(*p, center) - r).abs() < 0.01, "n={n}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ring_layout_places_distinct_equidistant_points_inside_the_lab() {
+        for n in [1, 3, 9, 12] {
+            check_ring(n);
+        }
+        assert!(ring_layout([520.0, 360.0], 0.0, 0).is_empty());
+    }
+
+    #[test]
+    fn ring_splits_into_two_rings_past_eight_agents() {
+        assert_eq!(ring_split(8), (0, 8));
+        assert_eq!(ring_split(9), (3, 6));
+        assert_eq!(ring_split(12), (4, 8));
+    }
+
+    #[test]
+    fn ring_stays_clear_of_the_side_columns_and_bay() {
+        let size = [520.0, 360.0];
+        let (center, max_r) = ring_center(size, 0.0);
+        let left_col_right = 12.0 + 122.0_f32.min(size[0] * 0.27);
+        let right_col_left = size[0] - 12.0 - 128.0_f32.min(size[0] * 0.28);
+        for p in ring_layout(size, 0.0, 4) {
+            assert!(p[0] > left_col_right && p[0] < right_col_left, "{p:?}");
+            assert!(p[1] < size[1] - STRIP_TOP_FROM_BOTTOM, "{p:?}");
+        }
+        assert!(max_r > RING_MIN_RADIUS, "default Lab fits a ring");
+        assert!(center[0] > left_col_right && center[0] < right_col_left);
+    }
+
+    #[test]
+    fn auto_fit_grows_with_worker_count() {
+        let lab = Lab::new("A", PathBuf::from("/tmp/a"), [0.0, 0.0]);
+        let few: Vec<AgentConfig> = (0..2)
+            .map(|i| AgentConfig::new(lab.id, format!("w{i}"), "", crate::model::Provider::Agy))
+            .collect();
+        let many: Vec<AgentConfig> = (0..12)
+            .map(|i| AgentConfig::new(lab.id, format!("w{i}"), "", crate::model::Provider::Agy))
+            .collect();
+        let few_refs: Vec<&AgentConfig> = few.iter().collect();
+        let many_refs: Vec<&AgentConfig> = many.iter().collect();
+        let small = compute_lab_auto_fit_size(&lab, &few_refs, &[], &[], &[]);
+        let big = compute_lab_auto_fit_size(&lab, &many_refs, &[], &[], &[]);
+        assert!(big[0] >= small[0] && big[1] > small[1], "{small:?} {big:?}");
+        let (_, max_r) = ring_center(big, 0.0);
+        assert!(
+            max_r >= required_ring_radius(12) - 0.01,
+            "auto-fit Lab holds the ring"
+        );
+    }
+
+    #[test]
+    fn overseer_takes_the_center_only_in_its_own_lab_kind() {
+        let lab = Lab::new("A", PathBuf::from("/tmp/a"), [0.0, 0.0]);
+        let lo = AgentConfig::new_lab_overseer(lab.id, crate::model::Provider::Claude);
+        let w = AgentConfig::new(lab.id, "w", "", crate::model::Provider::Agy);
+        let pos = lab_agent_positions(&lab, &[&w, &lo]);
+        let (center, _) = ring_center(lab.canvas_size, 0.0);
+        assert_eq!(pos.iter().find(|(id, _)| *id == lo.id).unwrap().1, center);
+        assert_ne!(pos.iter().find(|(id, _)| *id == w.id).unwrap().1, center);
+
+        // No overseer: full ring, nobody at the center.
+        let pos = lab_agent_positions(&lab, &[&w]);
+        assert_ne!(pos[0].1, center);
+    }
 }

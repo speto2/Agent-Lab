@@ -33,7 +33,7 @@ Write-through persistence on every mutation eliminates "unsaved changes" state a
 ## If you change this
 
 - **Hits:** [sqlite-store.md](../objects/runtime/sqlite-store.md), [app-shell.md](../objects/ui/app-shell.md), [runtime-manager.md](../objects/runtime/runtime-manager.md), [tests/db_store.rs](../../tests/db_store.rs)
-- **Does not hit:** [world-canvas.md](../objects/ui/world-canvas.md) rendering or [station-and-world-sim.md](../objects/workspace/station-and-world-sim.md) steering
+- **Does not hit:** [world-canvas.md](../objects/ui/world-canvas.md) rendering or [station-and-world-sim.md](../objects/workspace/station-and-world-sim.md) layout
 
 ## Surfaces
 

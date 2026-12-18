@@ -14,7 +14,7 @@ Executes one conversational or workflow prompt against a local `agy` or `claude`
 
 ## Input -> Movement -> Output
 
-Input is a user prompt from an open agent window (or a rendered workflow step prompt) paired with `AgentConfig`, `Lab`, and resolved `linked_dirs`. Movement spawns `agy` or `claude` in `lab.root_path`, parses NDJSON `stream-json` lines into `RuntimeEvent`s, steers the avatar across stations, and wakes the UI frame loop. Output is a persisted `ChatMessage`, updated `AgentConfig.session_id`, incremented `AgentUsageStats`, and a post-turn subscription quota refresh.
+Input is a user prompt from an open agent window (or a rendered workflow step prompt) paired with `AgentConfig`, `Lab`, and resolved `linked_dirs`. Movement spawns `agy` or `claude` in `lab.root_path`, parses NDJSON `stream-json` lines into `RuntimeEvent`s, drives live agent-to-station usage edges, and wakes the UI frame loop. Output is a persisted `ChatMessage`, updated `AgentConfig.session_id`, incremented `AgentUsageStats`, and a post-turn subscription quota refresh.
 
 ## Why this shape
 

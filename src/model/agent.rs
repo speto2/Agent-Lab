@@ -378,10 +378,9 @@ impl AgentStatus {
 
 #[derive(Debug, Clone)]
 pub struct AgentSimState {
+    /// Fixed slot inside the Lab: center for the overseer, a ring slot for workers.
     pub local_pos: [f32; 2],
-    pub target_pos: [f32; 2],
     pub bob_phase: f32,
-    pub roam_timer: f32,
     pub pulse_phase: f32,
     pub active_station: StationKind,
     pub activity_label: String,
@@ -391,9 +390,7 @@ impl Default for AgentSimState {
     fn default() -> Self {
         Self {
             local_pos: [240.0, 180.0],
-            target_pos: [240.0, 180.0],
             bob_phase: 0.0,
-            roam_timer: 2.0,
             pulse_phase: 0.0,
             active_station: StationKind::IdleLounge,
             activity_label: "Idle".to_string(),

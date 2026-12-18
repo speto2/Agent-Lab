@@ -15,7 +15,7 @@ An AI worker living inside a Lab, intentionally split across persisted configura
 
 ## Why this shape
 
-Persisting only `AgentConfig` keeps SQLite clean across restarts while allowing transient execution status (`Thinking`, `RunningTool`, `NeedsApproval`, `Error`) and frame-rate avatar steering (`AgentSimState`) to mutate continuously without disk writes.
+Persisting only `AgentConfig` keeps SQLite clean across restarts while allowing transient execution status (`Thinking`, `RunningTool`, `NeedsApproval`, `Error`) and frame-rate avatar animation (`AgentSimState`) to mutate continuously without disk writes.
 
 ## Shape
 
@@ -27,7 +27,7 @@ Persisting only `AgentConfig` keeps SQLite clean across restarts while allowing 
 - `BehaviorPreset` / `PresetKind` (`src/model/preset.rs`): 8 built-in Roles (`Researcher`, `Engineer`, `Reviewer`, `Architect`, `Debugger`, `QA / Tester`, `Technical Writer`, `Coordinator`) and 8 built-in Personalities (`Strict`, `Analytical`, `Creative`, `Pragmatic`, `Concise`, `Mentor`, `Skeptical`, `Proactive`), plus user-created custom presets persisted in SQLite `agent_presets`. Always composed into `effective_system_prompt` (and `active_behavior_reminder` for resumed `agy` turns). Overseers default to `role:coordinator` + `personality:analytical`.
 - `AgentKind`: `Worker | LabOverseer | EnvOverseer` (`src/model/agent.rs:185`), stored as plain text `worker|lab_overseer|env_overseer` (migration v5); `AgentConfig.kind` has `#[serde(default)]` (`src/model/agent.rs:241`). Constructors `new_lab_overseer` / `new_env_overseer` (`src/model/agent.rs:275-290`) default to `PermissionMode::Plan`. `merge_saved_agent` (`src/app.rs:101`) always keeps the live `kind`, keeps an overseer's `lab_id`, and never moves an agent into the Command Lab. Add Agent always creates a `Worker`. The EO cannot be deleted (`Store::delete_agent` -> `DbError::Protected`); deleting an LO is allowed and it is not re-created (see [sqlite-store.md](../runtime/sqlite-store.md) backfill rule).
 - `AgentStatus` (`src/model/agent.rs:231-281`): `Idle`, `Thinking`, `RunningTool { tool_name, summary, target_station }`, `NeedsApproval { reason, pending_prompt }`, `Error(String)`. `target_station()` drives where the avatar walks.
-- `AgentSimState` (`src/model/agent.rs:284-306`): Lab-local `local_pos`, `target_pos`, `bob_phase`, `roam_timer`, `pulse_phase`, `active_station`, `activity_label`.
+- `AgentSimState` (`src/model/agent.rs`): Lab-local fixed `local_pos` (center or ring slot, see [station-and-world-sim.md](../workspace/station-and-world-sim.md)), `bob_phase`, `pulse_phase`, `active_station`, `activity_label`.
 
 ## Connected to
 
