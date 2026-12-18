@@ -124,6 +124,7 @@ fn agent_usage_tab_and_top_bar_render_finite_geometry_without_panicking() {
             AgentTab::Status,
             AgentTab::Usage,
             AgentTab::Config,
+            AgentTab::Memory,
         ] {
             let mut win_state = AgentWindowState {
                 active_tab: tab,
@@ -168,6 +169,7 @@ fn agent_usage_tab_and_top_bar_render_finite_geometry_without_panicking() {
                         Some(&claude_stats),
                         &mut win_state,
                         None,
+                        &[],
                         &[],
                         &[],
                         &[],
@@ -1070,6 +1072,7 @@ fn actions_tab_lists_pending_applied_and_rejected_items_with_approve_buttons() {
             &log,
             &[],
             &[],
+            &[],
         );
     });
     let joined = texts.join("\n");
@@ -1103,6 +1106,7 @@ fn actions_tab_lists_pending_applied_and_rejected_items_with_approve_buttons() {
             None,
             &mut ws,
             None,
+            &[],
             &[],
             &[],
             &[],
@@ -1853,6 +1857,7 @@ fn agy_usage_displays_used_percent_in_top_bar_and_usage_tab() {
             &[],
             &[],
             &[],
+            &[],
         );
     })
     .join("\n");
@@ -2013,6 +2018,7 @@ cargo test";
             &[],
             &[],
             &[],
+            &[],
         );
     })
     .join("\n");
@@ -2039,6 +2045,7 @@ cargo test";
             None,
             &mut win_state,
             None,
+            &[],
             &[],
             &[],
             &[],
@@ -2147,6 +2154,7 @@ fn agent_window_size_stays_stable_across_frames_on_all_tabs() {
                 AgentTab::Status,
                 AgentTab::Usage,
                 AgentTab::Config,
+                AgentTab::Memory,
             ] {
                 let ctx = egui::Context::default();
                 theme::apply_all(&ctx, &ThemeConfig::default(), &settings_variant);
@@ -2187,6 +2195,7 @@ fn agent_window_size_stays_stable_across_frames_on_all_tabs() {
                             &[],
                             &[],
                             &[],
+                            &[],
                         );
                     });
                     let cur = ctx.memory(|m| m.area_rect(win_id));
@@ -2218,4 +2227,212 @@ fn agent_window_size_stays_stable_across_frames_on_all_tabs() {
     // Restore global defaults so other parallel tests are unaffected.
     let reset_ctx = egui::Context::default();
     theme::apply_all(&reset_ctx, &ThemeConfig::default(), &AppSettings::default());
+}
+
+#[test]
+fn memory_tab_renders_empty_and_populated_for_worker_and_overseer() {
+    let _theme = theme_guard();
+    use agent_lab::model::{MemoryEntry, MemorySource};
+    use chrono::Utc;
+
+    let ctx = egui::Context::default();
+    let lab = Lab::new("Mem", PathBuf::from("/tmp/mem"), [0.0, 0.0]);
+    let lo = AgentConfig::new_lab_overseer(lab.id, Provider::Claude);
+    let worker = AgentConfig::new(lab.id, "Forge", "Engineer", Provider::Agy);
+    let labs = vec![lab];
+
+    // Empty state: overseer and worker show their respective messages.
+    let mut lo_state = AgentWindowState {
+        active_tab: AgentTab::Memory,
+        ..Default::default()
+    };
+    let lo_stats = AgentUsageStats::empty(lo.id);
+    let lo_empty = frame_texts(&ctx, |ctx| {
+        let _ = show_agent_window(
+            ctx,
+            &lo,
+            &labs,
+            &AgentStatus::Idle,
+            &[],
+            &[],
+            &lo_stats,
+            None,
+            &[],
+            None,
+            &mut lo_state,
+            None,
+            &[],
+            &[],
+            &[],
+            &[],
+        );
+    })
+    .join("\n");
+    assert!(
+        lo_empty.contains("No notes yet. This overseer saves durable facts here."),
+        "{lo_empty}"
+    );
+    assert!(lo_empty.contains("auto-remove 45d"), "{lo_empty}");
+
+    let mut w_state = AgentWindowState {
+        active_tab: AgentTab::Memory,
+        ..Default::default()
+    };
+    let w_stats = AgentUsageStats::empty(worker.id);
+    let w_empty = frame_texts(&ctx, |ctx| {
+        let _ = show_agent_window(
+            ctx,
+            &worker,
+            &labs,
+            &AgentStatus::Idle,
+            &[],
+            &[],
+            &w_stats,
+            None,
+            &[],
+            None,
+            &mut w_state,
+            None,
+            &[],
+            &[],
+            &[],
+            &[],
+        );
+    })
+    .join("\n");
+    assert!(
+        w_empty.contains("Workers do not write memories yet."),
+        "{w_empty}"
+    );
+    assert!(
+        w_empty.contains("Notes you add here are sent to this agent with each task."),
+        "{w_empty}"
+    );
+
+    // Populated state: lock badge, source labels, controls.
+    let now = Utc::now();
+    let entries = vec![
+        MemoryEntry {
+            id: 1,
+            agent_id: lo.id,
+            note: "Prefer claude for reviews".into(),
+            locked: true,
+            source: MemorySource::User,
+            created_at: now,
+            updated_at: now,
+        },
+        MemoryEntry {
+            id: 2,
+            agent_id: lo.id,
+            note: "Repo uses cargo test".into(),
+            locked: false,
+            source: MemorySource::Overseer,
+            created_at: now,
+            updated_at: now,
+        },
+    ];
+    let lo_pop = frame_texts(&ctx, |ctx| {
+        let _ = show_agent_window(
+            ctx,
+            &lo,
+            &labs,
+            &AgentStatus::Idle,
+            &[],
+            &[],
+            &lo_stats,
+            None,
+            &[],
+            None,
+            &mut lo_state,
+            None,
+            &[],
+            &[],
+            &[],
+            &entries,
+        );
+    })
+    .join("\n");
+    for needle in [
+        "LOCKED",
+        "you",
+        "overseer",
+        "Prefer claude for reviews",
+        "Repo uses cargo test",
+        "Unlock",
+        "Lock",
+        "Edit",
+        "Delete",
+    ] {
+        assert!(lo_pop.contains(needle), "missing {needle:?} in:\n{lo_pop}");
+    }
+
+    // Config tab shows auto-prune toggle for overseers, not workers.
+    // Scroll the Config ScrollArea down so sections below the fold are painted.
+    let render_config_scrolled = |agent: &AgentConfig,
+                                  win_state: &mut AgentWindowState,
+                                  stats: &AgentUsageStats,
+                                  entries: &[MemoryEntry]|
+     -> String {
+        let cfg_ctx = egui::Context::default();
+        win_state.active_tab = AgentTab::Config;
+        let win_id = egui::Id::new(("agent_win", agent.id));
+        let mut last_texts = Vec::new();
+        for frame in 0..6 {
+            let mut events = Vec::new();
+            if frame == 2 {
+                if let Some(rect) = cfg_ctx.memory(|m| m.area_rect(win_id)) {
+                    let center = rect.center();
+                    events.push(egui::Event::PointerMoved(center));
+                    events.push(egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: egui::vec2(0.0, -500.0),
+                        modifiers: egui::Modifiers::NONE,
+                    });
+                }
+            }
+            let out = cfg_ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1400.0, 900.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    let _ = show_agent_window(
+                        ctx,
+                        agent,
+                        &labs,
+                        &AgentStatus::Idle,
+                        &[],
+                        &[],
+                        stats,
+                        None,
+                        &[],
+                        None,
+                        win_state,
+                        None,
+                        &[],
+                        &[],
+                        &[],
+                        entries,
+                    );
+                },
+            );
+            last_texts = rendered_texts(&out.shapes);
+        }
+        last_texts.join("\n")
+    };
+    let lo_cfg = render_config_scrolled(&lo, &mut lo_state, &lo_stats, &entries);
+    assert!(
+        lo_cfg.contains("Automatically remove old memories (45 days)"),
+        "{lo_cfg}"
+    );
+
+    let w_cfg = render_config_scrolled(&worker, &mut w_state, &w_stats, &[]);
+    assert!(
+        !w_cfg.contains("Automatically remove old memories"),
+        "{w_cfg}"
+    );
 }

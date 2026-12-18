@@ -36,7 +36,9 @@ snapshot). Optional fields can be left out.
 | `SetScheduler` | `enabled` | EO |
 | `SetTheme` | `preset` (`"Observatory Void"`, `"Phosphor CRT"`, `"Classic Blueprint"`) | EO |
 | `SetAutoWatch` | `lab`? (omit for the global default), `value` (`true`, `false`, or `null` = follow the global default) | EO |
-| `Remember` | `note` | EO, LO |
+| `Remember` | `note` (max 300 chars, no date prefix; max 2 per reply) | EO, LO |
+| `ForgetMemory` | `ids` (array of note ids from the snapshot) | EO, LO (own unlocked notes only) |
+| `ReplaceMemory` | `id`, `note` (max 300 chars, no date prefix) | EO, LO (own unlocked notes only) |
 | `ReportToOverseer` | `summary` | LO (to the EO); workers (to their Lab Overseer) |
 
 Any change of a `permission_mode` to `"bypass"`, and every `DeleteLab`,
@@ -95,6 +97,12 @@ More examples, one per action:
 ```
 ```agentlab-actions
 {"action": "Remember", "note": "The user prefers claude for code review agents."}
+```
+```agentlab-actions
+{"action": "ForgetMemory", "ids": [3, 7]}
+```
+```agentlab-actions
+{"action": "ReplaceMemory", "id": 3, "note": "The user prefers claude for code review and refactoring."}
 ```
 ```agentlab-actions
 {"action": "ReportToOverseer", "summary": "Backend CI is green again; Tester fixed two flaky tests."}

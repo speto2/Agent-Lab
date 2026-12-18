@@ -1,5 +1,6 @@
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Datelike, NaiveDate, TimeZone, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use thiserror::Error;
@@ -7,8 +8,9 @@ use uuid::Uuid;
 
 use crate::model::{
     AgentConfig, AgentKind, AgentUsageStats, AvatarShape, BehaviorPreset, ChatMessage, EffortLevel,
-    Lab, LabKind, LabLink, LinkKind, MessageRole, PermissionMode, PresetKind, Provider, RunStatus,
-    StepRun, ToolCallRecord, Workflow, WorkflowRun, WorkflowStep, WorkflowTrigger,
+    Lab, LabKind, LabLink, LinkKind, MemoryEntry, MemorySource, MessageRole, PermissionMode,
+    PresetKind, Provider, RunStatus, StepRun, ToolCallRecord, Workflow, WorkflowRun, WorkflowStep,
+    WorkflowTrigger,
 };
 
 #[derive(Debug, Error)]
@@ -173,6 +175,17 @@ impl Store {
                 instructions TEXT NOT NULL,
                 created_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS agent_memories (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                agent_id TEXT NOT NULL,
+                note TEXT NOT NULL,
+                locked INTEGER NOT NULL DEFAULT 0,
+                source TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_agent_memories_agent_id ON agent_memories(agent_id);
             ",
         )?;
         run_migrations(&conn, MIGRATIONS)?;
@@ -333,6 +346,10 @@ impl Store {
             params![&id],
         )?;
         tx.execute(
+            "DELETE FROM agent_memories WHERE agent_id IN (SELECT id FROM agents WHERE lab_id = ?1)",
+            params![&id],
+        )?;
+        tx.execute(
             "DELETE FROM lab_links WHERE from_lab_id = ?1 OR to_lab_id = ?1",
             params![&id],
         )?;
@@ -426,7 +443,7 @@ impl Store {
         let mut stmt = conn.prepare(
             "SELECT id, lab_id, name, role, provider, model, permission_mode, effort,
                     system_prompt, extra_dirs_json, avatar_rgb_json, avatar_shape, session_id, created_at, kind,
-                    role_id, personality_id
+                    role_id, personality_id, memory_auto_prune
              FROM agents ORDER BY created_at ASC",
         )?;
         let rows = stmt.query_map([], |row| {
@@ -447,6 +464,7 @@ impl Store {
             let kind_s: String = row.get(14)?;
             let role_id: Option<String> = row.get(15)?;
             let personality_id: Option<String> = row.get(16)?;
+            let memory_auto_prune: bool = row.get::<_, i64>(17).unwrap_or(1) != 0;
 
             let effort = effort_s
                 .as_deref()
@@ -473,6 +491,7 @@ impl Store {
                     .map(|dt| dt.with_timezone(&Utc))
                     .unwrap_or_else(|_| Utc::now()),
                 kind: AgentKind::from_str_lossy(&kind_s),
+                memory_auto_prune,
             })
         })?;
 
@@ -494,8 +513,8 @@ impl Store {
             "INSERT INTO agents (
                 id, lab_id, name, role, provider, model, permission_mode, effort,
                 system_prompt, extra_dirs_json, avatar_rgb_json, avatar_shape, session_id, created_at, kind,
-                role_id, personality_id
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+                role_id, personality_id, memory_auto_prune
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
              ON CONFLICT(id) DO UPDATE SET
                 lab_id=excluded.lab_id,
                 name=excluded.name,
@@ -511,7 +530,8 @@ impl Store {
                 session_id=excluded.session_id,
                 kind=excluded.kind,
                 role_id=excluded.role_id,
-                personality_id=excluded.personality_id",
+                personality_id=excluded.personality_id,
+                memory_auto_prune=excluded.memory_auto_prune",
             params![
                 agent.id.to_string(),
                 agent.lab_id.to_string(),
@@ -530,6 +550,7 @@ impl Store {
                 agent.kind.as_str(),
                 agent.role_id,
                 agent.personality_id,
+                if agent.memory_auto_prune { 1i64 } else { 0i64 },
             ],
         )?;
         Ok(())
@@ -566,6 +587,10 @@ impl Store {
         let tx = conn.transaction()?;
         tx.execute("DELETE FROM messages WHERE agent_id = ?1", params![&id])?;
         tx.execute("DELETE FROM usage_stats WHERE agent_id = ?1", params![&id])?;
+        tx.execute(
+            "DELETE FROM agent_memories WHERE agent_id = ?1",
+            params![&id],
+        )?;
         tx.execute("DELETE FROM agents WHERE id = ?1", params![&id])?;
         tx.execute(
             "DELETE FROM app_settings WHERE key = ?1",
@@ -976,7 +1001,10 @@ impl Store {
     ///   At most one LO per Lab is kept; extras become Workers.
     pub fn ensure_overseers(&self, overseer_root: &Path) -> Result<OverseerBootstrap, DbError> {
         if let Err(e) = std::fs::create_dir_all(overseer_root) {
-            tracing::warn!("Could not create overseer folder {}: {e}", overseer_root.display());
+            tracing::warn!(
+                "Could not create overseer folder {}: {e}",
+                overseer_root.display()
+            );
         }
         let labs = self.load_all_labs()?;
 
@@ -1145,7 +1173,10 @@ impl Store {
     pub fn delete_custom_preset(&self, preset_id: &str) -> Result<(), DbError> {
         let mut conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
         let tx = conn.transaction()?;
-        tx.execute("DELETE FROM agent_presets WHERE id = ?1", params![preset_id])?;
+        tx.execute(
+            "DELETE FROM agent_presets WHERE id = ?1",
+            params![preset_id],
+        )?;
         tx.execute(
             "UPDATE agents SET role_id = NULL, role = '' WHERE role_id = ?1",
             params![preset_id],
@@ -1157,6 +1188,342 @@ impl Store {
         tx.commit()?;
         Ok(())
     }
+
+    // --- Agent Memories ---
+
+    pub fn list_memories(&self, agent_id: Uuid) -> Result<Vec<MemoryEntry>, DbError> {
+        let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
+        let mut stmt = conn.prepare(
+            "SELECT id, agent_id, note, locked, source, created_at, updated_at
+             FROM agent_memories
+             WHERE agent_id = ?1
+             ORDER BY locked DESC, updated_at DESC, id DESC",
+        )?;
+        let rows = stmt.query_map(params![agent_id.to_string()], map_memory_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn load_all_memories(&self) -> Result<HashMap<Uuid, Vec<MemoryEntry>>, DbError> {
+        let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
+        let mut stmt = conn.prepare(
+            "SELECT id, agent_id, note, locked, source, created_at, updated_at
+             FROM agent_memories
+             ORDER BY locked DESC, updated_at DESC, id DESC",
+        )?;
+        let rows = stmt.query_map([], map_memory_row)?;
+        let mut map: HashMap<Uuid, Vec<MemoryEntry>> = HashMap::new();
+        for row in rows {
+            let entry = row?;
+            map.entry(entry.agent_id).or_default().push(entry);
+        }
+        Ok(map)
+    }
+
+    pub fn get_memory(&self, id: i64) -> Result<Option<MemoryEntry>, DbError> {
+        let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
+        conn.query_row(
+            "SELECT id, agent_id, note, locked, source, created_at, updated_at
+             FROM agent_memories WHERE id = ?1",
+            params![id],
+            map_memory_row,
+        )
+        .optional()
+        .map_err(DbError::from)
+    }
+
+    pub fn add_memory(
+        &self,
+        agent_id: Uuid,
+        note: &str,
+        locked: bool,
+        source: MemorySource,
+    ) -> Result<MemoryEntry, DbError> {
+        let now = Utc::now();
+        self.add_memory_at(agent_id, note, locked, source, now, now)
+    }
+
+    pub fn add_memory_at(
+        &self,
+        agent_id: Uuid,
+        note: &str,
+        locked: bool,
+        source: MemorySource,
+        created_at: DateTime<Utc>,
+        updated_at: DateTime<Utc>,
+    ) -> Result<MemoryEntry, DbError> {
+        let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
+        conn.execute(
+            "INSERT INTO agent_memories (agent_id, note, locked, source, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                agent_id.to_string(),
+                note,
+                if locked { 1i64 } else { 0i64 },
+                source.as_str(),
+                created_at.to_rfc3339(),
+                updated_at.to_rfc3339(),
+            ],
+        )?;
+        let id = conn.last_insert_rowid();
+        Ok(MemoryEntry {
+            id,
+            agent_id,
+            note: note.to_string(),
+            locked,
+            source,
+            created_at,
+            updated_at,
+        })
+    }
+
+    pub fn update_memory(
+        &self,
+        id: i64,
+        note: &str,
+        locked: bool,
+        source: MemorySource,
+    ) -> Result<bool, DbError> {
+        let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
+        let updated_at = Utc::now().to_rfc3339();
+        let n = conn.execute(
+            "UPDATE agent_memories
+             SET note = ?1, locked = ?2, source = ?3, updated_at = ?4
+             WHERE id = ?5",
+            params![
+                note,
+                if locked { 1i64 } else { 0i64 },
+                source.as_str(),
+                updated_at,
+                id
+            ],
+        )?;
+        Ok(n > 0)
+    }
+
+    pub fn set_memory_locked(&self, id: i64, locked: bool) -> Result<bool, DbError> {
+        let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
+        let n = conn.execute(
+            "UPDATE agent_memories SET locked = ?1 WHERE id = ?2",
+            params![if locked { 1i64 } else { 0i64 }, id],
+        )?;
+        Ok(n > 0)
+    }
+
+    pub fn delete_memories(&self, ids: &[i64]) -> Result<usize, DbError> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
+        let tx = conn.transaction()?;
+        let mut deleted = 0usize;
+        for id in ids {
+            deleted += tx.execute("DELETE FROM agent_memories WHERE id = ?1", params![id])?;
+        }
+        tx.commit()?;
+        Ok(deleted)
+    }
+
+    /// Deletes unlocked memories whose `updated_at` is older than `cutoff`,
+    /// only for agents with `memory_auto_prune = 1`.
+    pub fn prune_memories(&self, cutoff: DateTime<Utc>) -> Result<usize, DbError> {
+        let mut conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
+        let tx = conn.transaction()?;
+        let to_delete: Vec<i64> = {
+            let mut stmt = tx.prepare(
+                "SELECT m.id, m.updated_at
+                 FROM agent_memories m
+                 INNER JOIN agents a ON a.id = m.agent_id
+                 WHERE m.locked = 0 AND a.memory_auto_prune = 1",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                let id: i64 = row.get(0)?;
+                let updated_s: String = row.get(1)?;
+                Ok((id, updated_s))
+            })?;
+            let mut ids = Vec::new();
+            for row in rows {
+                let (id, updated_s) = row?;
+                if let Ok(dt) = DateTime::parse_from_rfc3339(&updated_s) {
+                    if dt.with_timezone(&Utc) < cutoff {
+                        ids.push(id);
+                    }
+                }
+            }
+            ids
+        };
+        for id in &to_delete {
+            tx.execute("DELETE FROM agent_memories WHERE id = ?1", params![id])?;
+        }
+        tx.commit()?;
+        Ok(to_delete.len())
+    }
+
+    /// Imports legacy `memory.md` (EO) and `lab_memory/<lab_id>.md` (LOs) into
+    /// `agent_memories`, renaming each imported file to `*.migrated`. Idempotent:
+    /// skips any agent that already has memory rows. Leaves files whose Lab has
+    /// no Lab Overseer yet untouched.
+    pub fn import_legacy_memory(&self, root: &Path) -> Result<usize, DbError> {
+        use crate::overseer::knowledge::{LAB_MEMORY_DIR, MEMORY_FILE};
+
+        let agents = self.load_all_agents()?;
+        let mut total = 0usize;
+
+        let eo_path = root.join(MEMORY_FILE);
+        if eo_path.is_file() {
+            if let Some(eo) = agents.iter().find(|a| a.kind == AgentKind::EnvOverseer) {
+                total += self.import_legacy_file(&eo_path, eo.id)?;
+            }
+        }
+
+        let lab_dir = root.join(LAB_MEMORY_DIR);
+        if lab_dir.is_dir() {
+            if let Ok(entries) = std::fs::read_dir(&lab_dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if !path.is_file() {
+                        continue;
+                    }
+                    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+                        continue;
+                    };
+                    if ext != "md" {
+                        continue;
+                    }
+                    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                        continue;
+                    };
+                    let Ok(lab_id) = Uuid::parse_str(stem) else {
+                        continue;
+                    };
+                    if let Some(lo) = agents
+                        .iter()
+                        .find(|a| a.lab_id == lab_id && a.kind == AgentKind::LabOverseer)
+                    {
+                        total += self.import_legacy_file(&path, lo.id)?;
+                    }
+                }
+            }
+        }
+
+        Ok(total)
+    }
+
+    fn import_legacy_file(&self, path: &Path, agent_id: Uuid) -> Result<usize, DbError> {
+        let Ok(content) = std::fs::read_to_string(path) else {
+            return Ok(0);
+        };
+        let mut conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
+        let existing_count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM agent_memories WHERE agent_id = ?1",
+            params![agent_id.to_string()],
+            |r| r.get(0),
+        )?;
+        if existing_count > 0 {
+            return Ok(0);
+        }
+
+        let today = Utc::now();
+        let parsed = parse_legacy_memory_lines(&content, today);
+        let tx = conn.transaction()?;
+        for (ts, note) in &parsed {
+            let ts_s = ts.to_rfc3339();
+            tx.execute(
+                "INSERT INTO agent_memories (agent_id, note, locked, source, created_at, updated_at)
+                 VALUES (?1, ?2, 0, ?3, ?4, ?5)",
+                params![
+                    agent_id.to_string(),
+                    note,
+                    MemorySource::Import.as_str(),
+                    ts_s,
+                    ts_s,
+                ],
+            )?;
+        }
+        tx.commit()?;
+        drop(conn);
+
+        let mut migrated = path.as_os_str().to_os_string();
+        migrated.push(".migrated");
+        let migrated_path = PathBuf::from(migrated);
+        if let Err(e) = std::fs::rename(path, &migrated_path) {
+            tracing::warn!(
+                from = %path.display(),
+                to = %migrated_path.display(),
+                "Imported legacy memory but failed to rename file: {e}"
+            );
+        }
+        Ok(parsed.len())
+    }
+}
+
+fn map_memory_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryEntry> {
+    let id: i64 = row.get(0)?;
+    let agent_s: String = row.get(1)?;
+    let note: String = row.get(2)?;
+    let locked: bool = row.get::<_, i64>(3).unwrap_or(0) != 0;
+    let source_s: String = row.get(4)?;
+    let created_s: String = row.get(5)?;
+    let updated_s: String = row.get(6)?;
+    Ok(MemoryEntry {
+        id,
+        agent_id: Uuid::parse_str(&agent_s).unwrap_or_else(|_| Uuid::nil()),
+        note,
+        locked,
+        source: MemorySource::from_str_lossy(&source_s),
+        created_at: DateTime::parse_from_rfc3339(&created_s)
+            .map(|dt| dt.with_timezone(&Utc))
+            .unwrap_or_else(|_| Utc::now()),
+        updated_at: DateTime::parse_from_rfc3339(&updated_s)
+            .map(|dt| dt.with_timezone(&Utc))
+            .unwrap_or_else(|_| Utc::now()),
+    })
+}
+
+fn parse_legacy_memory_lines(
+    content: &str,
+    fallback: DateTime<Utc>,
+) -> Vec<(DateTime<Utc>, String)> {
+    use crate::overseer::memory::normalize_note;
+    let mut out = Vec::new();
+    for raw_line in content.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(after_dash) = trimmed.strip_prefix("- ") {
+            let after_dash = after_dash.trim_start();
+            if after_dash.len() >= 10 && after_dash[..10].is_ascii() {
+                if let Ok(date) = NaiveDate::parse_from_str(&after_dash[..10], "%Y-%m-%d") {
+                    let rest = &after_dash[10..];
+                    if rest.starts_with(char::is_whitespace) || rest.is_empty() {
+                        let note = normalize_note(rest);
+                        if !note.is_empty() {
+                            let ts = Utc
+                                .with_ymd_and_hms(date.year(), date.month(), date.day(), 12, 0, 0)
+                                .single()
+                                .unwrap_or(fallback);
+                            out.push((ts, note));
+                        }
+                        continue;
+                    }
+                }
+            }
+            let note = normalize_note(after_dash);
+            if !note.is_empty() {
+                out.push((fallback, note));
+            }
+        } else {
+            let note = normalize_note(trimmed);
+            if !note.is_empty() {
+                out.push((fallback, note));
+            }
+        }
+    }
+    out
 }
 
 // --- Schema migrations ---
@@ -1211,6 +1578,28 @@ pub const MIGRATIONS: &[Migration] = &[
         )?;
         add_column_if_missing(c, "agents", "role_id", "TEXT")?;
         add_column_if_missing(c, "agents", "personality_id", "TEXT")?;
+        Ok(())
+    },
+    // v8: per-agent SQLite memory (`agent_memories`) and per-agent auto-prune flag.
+    |c| {
+        c.execute_batch(
+            "CREATE TABLE IF NOT EXISTS agent_memories (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                agent_id TEXT NOT NULL,
+                note TEXT NOT NULL,
+                locked INTEGER NOT NULL DEFAULT 0,
+                source TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_agent_memories_agent_id ON agent_memories(agent_id);",
+        )?;
+        add_column_if_missing(
+            c,
+            "agents",
+            "memory_auto_prune",
+            "INTEGER NOT NULL DEFAULT 1",
+        )?;
         Ok(())
     },
 ];

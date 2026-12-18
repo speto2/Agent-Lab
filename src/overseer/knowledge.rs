@@ -8,12 +8,11 @@
 //! their Lab Overseer, also through the system prompt.
 
 use std::io;
-use std::path::{Path, PathBuf};
-use uuid::Uuid;
+use std::path::Path;
 
 use crate::model::{
     find_preset_by_id, format_role_and_personality, AgentConfig, AgentKind, BehaviorPreset, Lab,
-    Provider,
+    MemoryEntry, Provider,
 };
 
 /// Environment Overseer concepts, scope and safety rules.
@@ -25,9 +24,9 @@ pub const ACTIONS_SCHEMA: &str = include_str!("knowledge/actions.md");
 /// What a worker knows: how to report to its Lab Overseer.
 pub const WORKER_PACK: &str = include_str!("knowledge/worker.md");
 
-/// The EO's long-term memory, in the Command Lab folder. Never overwritten.
+/// Legacy EO memory filename in the Command Lab folder (kept for one-time import).
 pub const MEMORY_FILE: &str = "memory.md";
-/// Folder (in the Command Lab folder) holding one memory file per Lab Overseer.
+/// Legacy LO memory directory in the Command Lab folder (kept for one-time import).
 pub const LAB_MEMORY_DIR: &str = "lab_memory";
 
 pub fn env_pack() -> String {
@@ -83,7 +82,7 @@ pub fn worker_pack(ctx: &WorkerContext) -> String {
 }
 
 /// Writes the generated pack files into the Command Lab folder, replacing old
-/// copies, and creates an empty `memory.md` only when it is missing.
+/// copies. Memory now lives in SQLite, so legacy memory files are no longer created.
 pub fn write_command_lab_files(root: &Path) -> io::Result<()> {
     std::fs::create_dir_all(root)?;
     let pack = env_pack();
@@ -101,39 +100,7 @@ pub fn write_command_lab_files(root: &Path) -> io::Result<()> {
              agentlab-actions blocks. Use for every Agent Lab request.\n---\n\n{pack}\n"
         ),
     )?;
-    let memory = root.join(MEMORY_FILE);
-    if !memory.exists() {
-        std::fs::write(&memory, "")?;
-    }
-    std::fs::create_dir_all(root.join(LAB_MEMORY_DIR))?;
     Ok(())
-}
-
-pub fn memory_path(command_root: &Path) -> PathBuf {
-    command_root.join(MEMORY_FILE)
-}
-
-pub fn lab_memory_path(command_root: &Path, lab_id: Uuid) -> PathBuf {
-    command_root.join(LAB_MEMORY_DIR).join(format!("{lab_id}.md"))
-}
-
-/// Reads a memory file; a missing or unreadable file reads as empty.
-pub fn read_memory(path: &Path) -> String {
-    std::fs::read_to_string(path).unwrap_or_default()
-}
-
-/// Appends one dated note to a memory file (created when missing).
-pub fn append_memory(path: &Path, note: &str) -> io::Result<()> {
-    use std::io::Write;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let mut f = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)?;
-    let line = note.trim().replace('\n', " ");
-    writeln!(f, "- {} {}", chrono::Local::now().format("%Y-%m-%d"), line)
 }
 
 /// Returns the compact Role + Personality behavioral instructions for `agent`,
@@ -177,11 +144,13 @@ pub fn worker_reminder(ctx: &WorkerContext) -> String {
 /// The system prompt a turn of `agent` runs with: the knowledge pack (when
 /// the agent needs it there) followed by the agent's Role + Personality presets
 /// and the user's own custom instructions. A worker gets the worker pack after
-/// its persona, and only when `worker` is given. Never stored.
+/// its persona (only when `worker` is given), plus user-authored notes from
+/// `memories` (capped at `WORKER_NOTES_MAX_BYTES`). Never stored.
 pub fn effective_system_prompt(
     agent: &AgentConfig,
     custom_presets: &[BehaviorPreset],
     worker: Option<&WorkerContext>,
+    memories: &[MemoryEntry],
 ) -> String {
     let behavior = active_behavior_reminder(agent, custom_presets);
     let custom = agent.system_prompt.trim();
@@ -192,11 +161,19 @@ pub fn effective_system_prompt(
         (None, false) => custom.to_string(),
     };
     if agent.kind == AgentKind::Worker {
-        return match worker.map(worker_pack) {
+        let mut out = match worker.map(worker_pack) {
             None => persona,
             Some(p) if persona.is_empty() => p,
             Some(p) => format!("{persona}\n\n{p}"),
         };
+        if let Some(notes) = crate::overseer::memory::format_worker_notes(memories) {
+            if out.is_empty() {
+                out = notes;
+            } else {
+                out = format!("{out}\n\n{notes}");
+            }
+        }
+        return out;
     }
     let pack = match (agent.kind, agent.provider) {
         (AgentKind::Worker, _) => None,

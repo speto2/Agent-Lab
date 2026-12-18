@@ -8,5 +8,6 @@ pub mod executor;
 pub mod guard;
 pub mod knowledge;
 pub mod log;
+pub mod memory;
 pub mod snapshot;
 pub mod watch;

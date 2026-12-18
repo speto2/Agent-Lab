@@ -310,8 +310,13 @@ pub async fn execute_workflow<E: StepExecutor>(
 
         let linked_dirs = resolve_linked_dirs(lab.id, &labs_map, &links);
         let mut turn_agent = agent.clone();
-        turn_agent.system_prompt =
-            crate::overseer::knowledge::effective_system_prompt(&agent, &custom_presets, None);
+        let memories = store.list_memories(agent.id).unwrap_or_default();
+        turn_agent.system_prompt = crate::overseer::knowledge::effective_system_prompt(
+            &agent,
+            &custom_presets,
+            None,
+            &memories,
+        );
         let behavior_reminder =
             crate::overseer::knowledge::active_behavior_reminder(&agent, &custom_presets);
         let req = TurnRequest {

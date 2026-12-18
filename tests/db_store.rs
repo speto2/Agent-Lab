@@ -555,14 +555,20 @@ fn lab_kind_auto_watch_and_agent_kind_round_trip() {
     store.upsert_agent(&a).unwrap();
     a.kind = AgentKind::LabOverseer;
     store.upsert_agent(&a).unwrap();
-    assert_eq!(store.load_all_agents().unwrap()[0].kind, AgentKind::LabOverseer);
+    assert_eq!(
+        store.load_all_agents().unwrap()[0].kind,
+        AgentKind::LabOverseer
+    );
 
     // auto_watch can be cleared back to "follow global default".
     let mut std2 = std_l.clone();
     std2.auto_watch = None;
     store.upsert_lab(&std2).unwrap();
     let again = store.load_all_labs().unwrap();
-    assert_eq!(again.iter().find(|l| l.id == lab.id).unwrap().auto_watch, None);
+    assert_eq!(
+        again.iter().find(|l| l.id == lab.id).unwrap().auto_watch,
+        None
+    );
 }
 
 #[test]
@@ -613,7 +619,10 @@ fn ensure_overseers_backfills_los_once_and_keeps_deleted_lo_deleted() {
     store.upsert_lab(&a).unwrap();
     store.upsert_lab(&b).unwrap();
     assert_eq!(
-        store.get_setting(LO_BACKFILL_PENDING_KEY).unwrap().as_deref(),
+        store
+            .get_setting(LO_BACKFILL_PENDING_KEY)
+            .unwrap()
+            .as_deref(),
         Some("1"),
         "migration v5 marks the backfill as pending"
     );
@@ -662,10 +671,16 @@ fn ensure_overseers_repairs_duplicate_command_labs_and_eos() {
     assert_eq!(report.command_lab_id, c1.id, "oldest Command Lab is kept");
     assert_eq!(report.env_overseer_id, e1.id, "oldest EO is kept");
     let labs = store.load_all_labs().unwrap();
-    assert_eq!(labs.iter().filter(|l| l.kind == LabKind::Command).count(), 1);
+    assert_eq!(
+        labs.iter().filter(|l| l.kind == LabKind::Command).count(),
+        1
+    );
     let agents = store.load_all_agents().unwrap();
     assert_eq!(
-        agents.iter().filter(|a| a.kind == AgentKind::EnvOverseer).count(),
+        agents
+            .iter()
+            .filter(|a| a.kind == AgentKind::EnvOverseer)
+            .count(),
         1
     );
     let _ = std::fs::remove_dir_all(&root);
@@ -844,4 +859,199 @@ fn custom_presets_and_agent_role_personality_round_trip_and_cleanup() {
         loaded[0].personality_id.as_deref(),
         Some(custom_personality.id.as_str())
     );
+}
+
+#[test]
+fn agent_memories_crud_cascades_prune_and_v8_migration() {
+    use agent_lab::model::MemorySource;
+    use chrono::{Duration, Utc};
+    use rusqlite::Connection;
+
+    // 1. Migrate a v7 database without agent_memories or agents.memory_auto_prune.
+    let dir = std::env::temp_dir().join(format!("agent-lab-v8-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("agent_lab.db");
+    let old_agent_id = uuid::Uuid::new_v4();
+    let old_lab_id = uuid::Uuid::new_v4();
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE labs (
+                id TEXT PRIMARY KEY, name TEXT NOT NULL, root_path TEXT NOT NULL,
+                extra_dirs_json TEXT NOT NULL, canvas_x REAL NOT NULL, canvas_y REAL NOT NULL,
+                canvas_w REAL NOT NULL, canvas_h REAL NOT NULL, accent_rgb_json TEXT NOT NULL,
+                pinned_mcps_json TEXT NOT NULL, notes TEXT NOT NULL, created_at TEXT NOT NULL,
+                collapsed INTEGER NOT NULL DEFAULT 0, kind TEXT NOT NULL DEFAULT 'standard',
+                auto_watch INTEGER
+             );
+             CREATE TABLE agents (
+                id TEXT PRIMARY KEY, lab_id TEXT NOT NULL, name TEXT NOT NULL, role TEXT NOT NULL,
+                provider TEXT NOT NULL, model TEXT, permission_mode TEXT NOT NULL, effort TEXT,
+                system_prompt TEXT NOT NULL, extra_dirs_json TEXT NOT NULL,
+                avatar_rgb_json TEXT NOT NULL, avatar_shape TEXT NOT NULL, session_id TEXT,
+                created_at TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'worker',
+                role_id TEXT, personality_id TEXT
+             );
+             CREATE TABLE workflows (
+                id TEXT PRIMARY KEY, name TEXT NOT NULL, description TEXT NOT NULL,
+                enabled INTEGER NOT NULL, trigger_json TEXT NOT NULL, steps_json TEXT NOT NULL,
+                last_run_at TEXT, next_run_at TEXT, created_at TEXT NOT NULL, lab_id TEXT
+             );
+             CREATE TABLE app_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO agents VALUES (?1, ?2, 'Old', '', 'claude', NULL, 'plan', NULL, '', '[]', '[1,2,3]', '\"Circle\"', NULL, ?3, 'lab_overseer', NULL, NULL)",
+            rusqlite::params![old_agent_id.to_string(), old_lab_id.to_string(), Utc::now().to_rfc3339()],
+        )
+        .unwrap();
+        conn.execute_batch("PRAGMA user_version = 7;").unwrap();
+    }
+    let store = Store::open(&path).unwrap();
+    assert_eq!(store.schema_version().unwrap(), 8);
+    assert!(store.load_all_agents().unwrap()[0].memory_auto_prune);
+
+    // 2. CRUD + persistence of memory_auto_prune.
+    let lab = Lab::new("MemLab", PathBuf::from("/tmp/mem"), [0.0, 0.0]);
+    store.upsert_lab(&lab).unwrap();
+    let mut a1 = AgentConfig::new_lab_overseer(lab.id, Provider::Claude);
+    a1.memory_auto_prune = true;
+    let mut a2 = AgentConfig::new(lab.id, "W", "r", Provider::Agy);
+    a2.memory_auto_prune = false;
+    store.upsert_agent(&a1).unwrap();
+    store.upsert_agent(&a2).unwrap();
+
+    let n1 = store
+        .add_memory(a1.id, "fresh", false, MemorySource::Overseer)
+        .unwrap();
+    let n2 = store
+        .add_memory_at(
+            a1.id,
+            "old unlocked",
+            false,
+            MemorySource::Overseer,
+            Utc::now() - Duration::days(60),
+            Utc::now() - Duration::days(60),
+        )
+        .unwrap();
+    let n3 = store
+        .add_memory_at(
+            a1.id,
+            "old locked",
+            true,
+            MemorySource::User,
+            Utc::now() - Duration::days(60),
+            Utc::now() - Duration::days(60),
+        )
+        .unwrap();
+    let n4 = store
+        .add_memory_at(
+            a2.id,
+            "old prune-off",
+            false,
+            MemorySource::Overseer,
+            Utc::now() - Duration::days(60),
+            Utc::now() - Duration::days(60),
+        )
+        .unwrap();
+
+    assert_eq!(store.list_memories(a1.id).unwrap().len(), 3);
+    assert!(store
+        .update_memory(n1.id, "updated", true, MemorySource::User)
+        .unwrap());
+    assert!(store.get_memory(n1.id).unwrap().unwrap().locked);
+    assert!(store.set_memory_locked(n1.id, false).unwrap());
+    assert!(!store.get_memory(n1.id).unwrap().unwrap().locked);
+
+    // 3. Prune deletes only old unlocked notes where memory_auto_prune = 1.
+    let pruned = store
+        .prune_memories(Utc::now() - Duration::days(45))
+        .unwrap();
+    assert_eq!(pruned, 1);
+    assert!(store.get_memory(n2.id).unwrap().is_none());
+    assert!(store.get_memory(n3.id).unwrap().is_some());
+    assert!(store.get_memory(n4.id).unwrap().is_some());
+
+    // 4. Manual cascades on delete_agent and delete_lab.
+    store.delete_agent(a2.id).unwrap();
+    assert!(store.list_memories(a2.id).unwrap().is_empty());
+    store.delete_lab(lab.id).unwrap();
+    assert!(store.list_memories(a1.id).unwrap().is_empty());
+
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn legacy_memory_import_is_idempotent_and_renames_files() {
+    use agent_lab::model::MemorySource;
+    use agent_lab::overseer::knowledge::{LAB_MEMORY_DIR, MEMORY_FILE};
+
+    let dir = std::env::temp_dir().join(format!("agent-lab-import-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(dir.join(LAB_MEMORY_DIR)).unwrap();
+
+    let store = Store::open_in_memory().unwrap();
+    let lab = Lab::new("Backend", dir.clone(), [0.0, 0.0]);
+    store.upsert_lab(&lab).unwrap();
+    let orphan_lab = Lab::new("Lonely", dir.clone(), [0.0, 0.0]);
+    store.upsert_lab(&orphan_lab).unwrap();
+    let boot = store.ensure_overseers(&dir).unwrap();
+    // Remove the backfilled LO for orphan_lab so it genuinely has no LO yet.
+    for a in store.load_all_agents().unwrap() {
+        if a.lab_id == orphan_lab.id {
+            store.delete_agent(a.id).unwrap();
+        }
+    }
+    let lo = store
+        .load_all_agents()
+        .unwrap()
+        .into_iter()
+        .find(|a| a.lab_id == lab.id && a.kind == agent_lab::model::AgentKind::LabOverseer)
+        .unwrap();
+
+    std::fs::write(
+        dir.join(MEMORY_FILE),
+        "- 2026-12-01 2026-12-01 User prefers claude\nunparsed note\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join(LAB_MEMORY_DIR).join(format!("{}.md", lab.id)),
+        "- 2026-12-10 Build uses cargo test\n",
+    )
+    .unwrap();
+    let orphan_file = dir
+        .join(LAB_MEMORY_DIR)
+        .join(format!("{}.md", orphan_lab.id));
+    std::fs::write(&orphan_file, "- 2026-12-10 wait for LO\n").unwrap();
+
+    let imported = store.import_legacy_memory(&dir).unwrap();
+    assert_eq!(imported, 3);
+    assert!(!dir.join(MEMORY_FILE).exists());
+    assert!(dir.join("memory.md.migrated").exists());
+    assert!(dir
+        .join(LAB_MEMORY_DIR)
+        .join(format!("{}.md.migrated", lab.id))
+        .exists());
+    // Orphan lab has no LO yet, so its file stays untouched.
+    assert!(orphan_file.exists());
+
+    let eo_notes = store.list_memories(boot.env_overseer_id).unwrap();
+    assert_eq!(eo_notes.len(), 2);
+    assert!(eo_notes
+        .iter()
+        .any(|n| n.note == "User prefers claude" && n.source == MemorySource::Import));
+    assert!(eo_notes
+        .iter()
+        .any(|n| n.note == "unparsed note" && n.source == MemorySource::Import));
+    assert_eq!(
+        store.list_memories(lo.id).unwrap()[0].note,
+        "Build uses cargo test"
+    );
+
+    // Idempotent: recreating memory.md does not double-import when rows exist.
+    std::fs::write(dir.join(MEMORY_FILE), "- 2026-12-18 should skip\n").unwrap();
+    assert_eq!(store.import_legacy_memory(&dir).unwrap(), 0);
+    assert_eq!(store.list_memories(boot.env_overseer_id).unwrap().len(), 2);
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

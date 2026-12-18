@@ -57,6 +57,18 @@ request. Base every action on the snapshot, not on memory of earlier turns.
 
 ## Memory
 
-`memory.md` in this folder is your long-term memory. It is shown to you in the
-snapshot. Add a fact with a `Remember` action; Agent Lab appends it with a
-date. Remember durable facts about the user and their projects, not chatter.
+Your memory is stored by Agent Lab (per agent, not in a file) and shown in the
+snapshot with note ids (`#12`), dates, and `[locked]` markers.
+
+- Store only durable facts: user preferences, decisions, conventions, and
+  stable identifiers.
+- Never store task progress, results, status, or worker reports; those are
+  already in the transcript and snapshot.
+- One fact per note, at most 300 characters, with no date prefix (Agent Lab
+  adds the date).
+- Merge before adding (`ReplaceMemory`) and drop obsolete notes
+  (`ForgetMemory`). Locked notes belong to the user and cannot be changed or
+  removed.
+- When the snapshot says `MAINTENANCE REQUIRED`, trim with `ReplaceMemory` or
+  `ForgetMemory` before other work. At most 2 `Remember` actions are accepted
+  per reply.
