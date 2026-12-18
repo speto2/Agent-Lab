@@ -567,6 +567,10 @@ impl Store {
         tx.execute("DELETE FROM messages WHERE agent_id = ?1", params![&id])?;
         tx.execute("DELETE FROM usage_stats WHERE agent_id = ?1", params![&id])?;
         tx.execute("DELETE FROM agents WHERE id = ?1", params![&id])?;
+        tx.execute(
+            "DELETE FROM app_settings WHERE key = ?1",
+            params![agy_persona_pending_key(agent_id)],
+        )?;
         tx.commit()?;
         Ok(())
     }
@@ -921,6 +925,25 @@ impl Store {
         Ok(())
     }
 
+    /// Whether an `agy` agent still owes its persona header: its session
+    /// started with a raw slash command, so the first normal turn must carry
+    /// `[System Persona & Instructions]`. Kept across restarts.
+    pub fn agy_persona_pending(&self, agent_id: Uuid) -> bool {
+        self.get_setting(&agy_persona_pending_key(agent_id))
+            .ok()
+            .flatten()
+            .is_some()
+    }
+
+    pub fn set_agy_persona_pending(&self, agent_id: Uuid, pending: bool) -> Result<(), DbError> {
+        let key = agy_persona_pending_key(agent_id);
+        if pending {
+            self.set_setting(&key, "1")
+        } else {
+            self.delete_setting(&key)
+        }
+    }
+
     pub fn delete_setting(&self, key: &str) -> Result<(), DbError> {
         let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
         conn.execute("DELETE FROM app_settings WHERE key = ?1", params![key])?;
@@ -1137,6 +1160,10 @@ impl Store {
 }
 
 // --- Schema migrations ---
+
+fn agy_persona_pending_key(agent_id: Uuid) -> String {
+    format!("agy_persona_pending:{agent_id}")
+}
 
 /// One schema change, applied after the baseline `CREATE TABLE IF NOT EXISTS` block.
 pub type Migration = fn(&Connection) -> rusqlite::Result<()>;

@@ -149,6 +149,9 @@ pub enum RuntimeEvent {
         provider: Provider,
         commands: Vec<crate::runtime::slash::SlashCommandInfo>,
         from_cli: bool,
+        /// The `ScanSlashCommands::scan_id` a folder scan answers; `None`
+        /// for a CLI list.
+        scan_id: Option<u64>,
     },
 }
 

@@ -47,6 +47,8 @@ pub enum RuntimeCommand {
         agent_id: Uuid,
         provider: Provider,
         lab_root: std::path::PathBuf,
+        /// Echoed back so the app can drop a scan made stale meanwhile.
+        scan_id: u64,
     },
 }
 
@@ -445,11 +447,13 @@ pub fn spawn_runtime(store: Store, initial_scheduler_enabled: bool) -> RuntimeHa
                             agent_id,
                             provider,
                             lab_root,
+                            scan_id,
                         } => {
                             spawn_slash_scan(
                                 agent_id,
                                 provider,
                                 lab_root,
+                                scan_id,
                                 event_tx.clone(),
                                 repaint_for_thread.clone(),
                             );
@@ -532,6 +536,7 @@ fn spawn_slash_scan(
     agent_id: Uuid,
     provider: Provider,
     lab_root: std::path::PathBuf,
+    scan_id: u64,
     event_tx: mpsc::UnboundedSender<RuntimeEvent>,
     repaint_ctx: Arc<Mutex<Option<eframe::egui::Context>>>,
 ) {
@@ -545,7 +550,7 @@ fn spawn_slash_scan(
                 crate::runtime::slash::scan_claude_commands(&home.join(".claude"), &lab_root)
             }
             Provider::Agy => {
-                crate::runtime::slash::scan_agy_commands(&home.join(".gemini/config"), &lab_root)
+                crate::runtime::slash::scan_agy_commands(&home, &lab_root)
             }
         })
         .await;
@@ -561,6 +566,7 @@ fn spawn_slash_scan(
             provider,
             commands,
             from_cli: false,
+            scan_id: Some(scan_id),
         });
         if let Ok(guard) = repaint_ctx.lock() {
             if let Some(ref ctx) = *guard {

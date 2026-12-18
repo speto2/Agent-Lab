@@ -293,6 +293,7 @@ pub async fn run_agy_turn(
                                         provider: Provider::Agy,
                                         commands,
                                         from_cli: true,
+                                        scan_id: None,
                                     });
                                 }
                                 ParsedStreamItem::FinalResult {

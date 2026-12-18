@@ -15,7 +15,7 @@ use crate::model::{
 use crate::runtime::agy::build_agy_interactive_args;
 use crate::runtime::claude::build_claude_interactive_args;
 use crate::runtime::scheduler::{compute_next_run, resolve_linked_dirs};
-use crate::runtime::slash::{slash_invocation, SlashCatalog};
+use crate::runtime::slash::{builtin_slash_commands, slash_invocation, SlashCatalog};
 use crate::runtime::terminal::{GridSize, TerminalSession};
 use crate::runtime::{RuntimeCommand, RuntimeEvent, RuntimeHandle, TurnRequest};
 use crate::sim::WorldSim;
@@ -48,18 +48,43 @@ fn log_db<E: std::fmt::Display>(what: &str, res: Result<(), E>) {
 /// and `agy -p` only expand a slash command when it is first in the prompt,
 /// so no feedback, snapshot, or persona/reminder header may go in front of it.
 ///
-/// Only the CLI's own list includes built-ins (`/compact`, `/plan`, ...) and
-/// non-folder commands; with a folder scan alone, any command-shaped name counts.
+/// The CLI's own list is authoritative. Before it arrives, a folder scan
+/// lists only skills and custom commands, so the name must be in the scan or
+/// in the provider's known built-ins (`/compact`, `/usage`, ...), so a stray
+/// `/etc is broken` stays plain text. With nothing discovered yet, any
+/// command-shaped name counts.
 pub fn sends_prompt_unchanged(
-    _agent: &AgentConfig,
+    agent: &AgentConfig,
     prompt: &str,
     catalog: Option<&SlashCatalog>,
 ) -> bool {
-    let known = catalog
-        .filter(|c| c.from_cli)
-        .map(|c| c.commands.as_slice())
-        .unwrap_or_default();
-    slash_invocation(prompt, known).is_some()
+    let Some(name) = slash_invocation(prompt, &[]) else {
+        return false;
+    };
+    let Some(catalog) = catalog.filter(|c| !c.commands.is_empty()) else {
+        return true;
+    };
+    catalog.commands.iter().any(|c| c.name == name)
+        || (!catalog.from_cli && builtin_slash_commands(agent.provider).contains(&name))
+}
+
+/// Persona handling for one `agy` turn. Returns whether this turn must carry
+/// `[System Persona & Instructions]` on a resumed session (`force`), and
+/// whether the persona is still owed after it (`pending`).
+///
+/// A raw slash command skips the persona header, so when it opens a fresh
+/// session the persona stays owed until the next normal turn.
+pub fn agy_persona_step(
+    raw_prompt: bool,
+    has_session: bool,
+    has_system_prompt: bool,
+    pending: bool,
+) -> (bool, bool) {
+    if raw_prompt {
+        (false, pending || (!has_session && has_system_prompt))
+    } else {
+        (pending, false)
+    }
 }
 
 /// The agent a runtime event is about, or `None` for global events.
@@ -235,11 +260,14 @@ pub struct AgentLabApp {
     terminal_exit_seen: HashSet<Uuid>,
     /// Slash commands and skills per agent (chat composer suggestions).
     slash_catalogs: HashMap<Uuid, SlashCatalog>,
-    /// Agents whose skill folders were already scanned (or are being scanned).
-    slash_scan_requested: HashSet<Uuid>,
+    /// Folder scan id per agent whose skill folders were scanned (or are being
+    /// scanned). A result whose id no longer matches is stale and dropped.
+    slash_scans: HashMap<Uuid, u64>,
+    /// Last folder scan id handed out.
+    last_slash_scan_id: u64,
     /// `agy` agents whose first turn was a `raw_prompt` slash command and
     /// therefore still need `[System Persona & Instructions]` on their next
-    /// normal turn.
+    /// normal turn. Mirrored in the store so it survives a restart.
     agy_persona_pending: HashSet<Uuid>,
     lab_dialog: Option<LabDialogState>,
     add_agent_dialog: Option<AddAgentDialogState>,
@@ -288,6 +316,13 @@ impl AgentLabApp {
         for st in store.load_all_usage_stats().unwrap_or_default() {
             usage_stats.insert(st.agent_id, st);
         }
+
+        let agy_persona_pending: HashSet<Uuid> = agents
+            .iter()
+            .filter(|a| a.provider == crate::model::Provider::Agy)
+            .map(|a| a.id)
+            .filter(|id| store.agy_persona_pending(*id))
+            .collect();
 
         let mut messages = HashMap::new();
         let mut statuses = HashMap::new();
@@ -361,8 +396,9 @@ impl AgentLabApp {
             terminals: HashMap::new(),
             terminal_exit_seen: HashSet::new(),
             slash_catalogs: HashMap::new(),
-            slash_scan_requested: HashSet::new(),
-            agy_persona_pending: HashSet::new(),
+            slash_scans: HashMap::new(),
+            last_slash_scan_id: 0,
+            agy_persona_pending,
             lab_dialog: None,
             add_agent_dialog: None,
             connect_labs_dialog: None,
@@ -944,14 +980,19 @@ impl AgentLabApp {
                     provider,
                     commands,
                     from_cli,
+                    scan_id,
                 } => {
                     // Drop results for deleted agents, provider switches, and
-                    // folder scans made stale by a lab/provider change meanwhile.
+                    // folder scans made stale by a lab/provider change meanwhile
+                    // (even when a newer scan is already running).
                     let provider_matches = self
                         .agents
                         .iter()
                         .any(|a| a.id == agent_id && a.provider == provider);
-                    let scan_current = from_cli || self.slash_scan_requested.contains(&agent_id);
+                    let scan_current = match scan_id {
+                        None => from_cli,
+                        Some(id) => self.slash_scans.get(&agent_id) == Some(&id),
+                    };
                     if !provider_matches || !scan_current {
                         continue;
                     }
@@ -1036,7 +1077,7 @@ impl AgentLabApp {
         self.pending_feedback.remove(&agent_id);
         self.reply_offsets.remove(&agent_id);
         self.slash_catalogs.remove(&agent_id);
-        self.slash_scan_requested.remove(&agent_id);
+        self.slash_scans.remove(&agent_id);
         self.agy_persona_pending.remove(&agent_id);
         self.action_log.retain(|e| e.actor != agent_id);
         self.auto_watch.forget_agent(agent_id);
@@ -1245,14 +1286,17 @@ impl AgentLabApp {
             crate::overseer::knowledge::active_behavior_reminder(&agent, &self.custom_presets);
         let has_session = agent.session_id.as_deref().is_some_and(|s| !s.is_empty());
         let force_system_prompt = if agent.provider == crate::model::Provider::Agy {
-            if raw_prompt {
-                if !has_session && !agent.system_prompt.trim().is_empty() {
-                    self.agy_persona_pending.insert(agent_id);
-                }
-                false
-            } else {
-                self.agy_persona_pending.remove(&agent_id)
+            let was_pending = self.agy_persona_pending.contains(&agent_id);
+            let (force, pending) = agy_persona_step(
+                raw_prompt,
+                has_session,
+                !agent.system_prompt.trim().is_empty(),
+                was_pending,
+            );
+            if pending != was_pending {
+                self.set_agy_persona_pending(agent_id, pending);
             }
+            force
         } else {
             false
         };
@@ -1276,20 +1320,37 @@ impl AgentLabApp {
 
     /// Starts one folder scan of an agent's skills and commands.
     fn request_slash_scan(&mut self, agent_id: Uuid) {
+        if self.slash_scans.contains_key(&agent_id) {
+            return;
+        }
         let Some(agent) = self.agents.iter().find(|a| a.id == agent_id) else {
             return;
         };
-        if !self.slash_scan_requested.insert(agent_id) {
-            return;
-        }
         let Some(lab) = self.labs.iter().find(|l| l.id == agent.lab_id) else {
             return;
         };
+        self.last_slash_scan_id += 1;
+        let scan_id = self.last_slash_scan_id;
+        self.slash_scans.insert(agent_id, scan_id);
         self.runtime.send(RuntimeCommand::ScanSlashCommands {
             agent_id,
             provider: agent.provider,
             lab_root: lab.root_path.clone(),
+            scan_id,
         });
+    }
+
+    /// Updates the persona-owed flag in memory and in the store.
+    fn set_agy_persona_pending(&mut self, agent_id: Uuid, pending: bool) {
+        if pending {
+            self.agy_persona_pending.insert(agent_id);
+        } else {
+            self.agy_persona_pending.remove(&agent_id);
+        }
+        log_db(
+            "save agy persona flag",
+            self.store.set_agy_persona_pending(agent_id, pending),
+        );
     }
 
     fn push_system_message(&mut self, agent_id: Uuid, text: String) {
@@ -1903,7 +1964,7 @@ impl eframe::App for AgentLabApp {
                     log_db("clear messages", self.store.clear_messages(agent_id));
                     self.messages.insert(agent_id, Vec::new());
                     self.statuses.insert(agent_id, AgentStatus::Idle);
-                    self.agy_persona_pending.remove(&agent_id);
+                    self.set_agy_persona_pending(agent_id, false);
                 }
                 AgentWindowAction::SaveConfig(updated) => {
                     let updated = *updated;
@@ -1928,8 +1989,8 @@ impl eframe::App for AgentLabApp {
                     // Commands depend on the Lab folder and the CLI: rediscover.
                     if commands_stale {
                         self.slash_catalogs.remove(&updated_id);
-                        self.slash_scan_requested.remove(&updated_id);
-                        self.agy_persona_pending.remove(&updated_id);
+                        self.slash_scans.remove(&updated_id);
+                        self.set_agy_persona_pending(updated_id, false);
                     }
                 }
                 AgentWindowAction::RequestSlashCommands(agent_id) => {
@@ -2023,7 +2084,7 @@ impl eframe::App for AgentLabApp {
                     if root_changed {
                         for agent in self.agents.iter().filter(|a| a.lab_id == lab_id) {
                             self.slash_catalogs.remove(&agent.id);
-                            self.slash_scan_requested.remove(&agent.id);
+                            self.slash_scans.remove(&agent.id);
                         }
                     }
                     if is_new {

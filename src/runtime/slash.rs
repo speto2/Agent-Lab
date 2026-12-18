@@ -19,6 +19,8 @@
 use std::collections::HashMap;
 use std::path::Path;
 
+use crate::model::Provider;
+
 /// Longest description kept per command (characters).
 const MAX_DESCRIPTION_CHARS: usize = 240;
 /// Skill or command files larger than this are skipped by the folder scan.
@@ -92,6 +94,37 @@ impl SlashCatalog {
             commands,
             from_cli: true,
         }
+    }
+}
+
+/// Built-in commands each CLI expands in print mode (`-p`). A folder scan
+/// cannot see these, so they count as commands before the CLI's own list
+/// arrives. Not exhaustive: the CLI list replaces this after the first turn.
+pub fn builtin_slash_commands(provider: Provider) -> &'static [&'static str] {
+    match provider {
+        Provider::Claude => &[
+            "compact",
+            "context",
+            "cost",
+            "init",
+            "pr-comments",
+            "release-notes",
+            "review",
+            "security-review",
+        ],
+        Provider::Agy => &[
+            "clear",
+            "compact",
+            "config",
+            "credits",
+            "model",
+            "permissions",
+            "plan",
+            "plugin",
+            "settings",
+            "skills",
+            "usage",
+        ],
     }
 }
 
@@ -201,35 +234,42 @@ pub fn scan_claude_commands(user_claude_dir: &Path, lab_root: &Path) -> Vec<Slas
     out
 }
 
-/// Scans `<lab_root>` workspace customization roots (`.agents`, `.agent`,
-/// `_agents`, `_agent`) and `user_gemini_config_dir` (`~/.gemini/config`) for
-/// `agy` skills (`skills/<dir>/SKILL.md` and enabled `plugins/*/skills/<dir>/SKILL.md`).
-/// Workspace entries win over global entries on a name clash. Unreadable
-/// folders are skipped.
-pub fn scan_agy_commands(
-    user_gemini_config_dir: &Path,
-    lab_root: &Path,
-) -> Vec<SlashCommandInfo> {
-    let mut overrides = read_agy_plugin_overrides(&user_gemini_config_dir.join("settings.json"));
+/// Scans `agy` skills and workflows, highest precedence first:
+/// - Lab workspace roots (`.agents`, `.agent`, `_agents`, `_agent`):
+///   `skills/<dir>/SKILL.md`, enabled `plugins/*/skills/<dir>/SKILL.md`, and
+///   deprecated `workflows/*.md`;
+/// - `<home>/.gemini/config`: the same, plus `global_workflows/*.md`;
+/// - `<home>/.agents/skills` (cross-tool user skills, below `~/.gemini`).
+///
+/// The first entry wins on a name clash. Unreadable folders are skipped.
+pub fn scan_agy_commands(home: &Path, lab_root: &Path) -> Vec<SlashCommandInfo> {
+    let gemini_config = home.join(".gemini/config");
+    let mut overrides = read_agy_plugin_overrides(&gemini_config.join("settings.json"));
     // config.json takes precedence over settings.json if both specify a plugin.
     overrides.extend(read_agy_plugin_overrides(
-        &user_gemini_config_dir.join("config.json"),
+        &gemini_config.join("config.json"),
     ));
-    let mut bases: Vec<std::path::PathBuf> = [".agents", ".agent", "_agents", "_agent"]
-        .into_iter()
-        .map(|d| lab_root.join(d))
-        .collect();
-    bases.push(user_gemini_config_dir.to_path_buf());
+
+    let mut found: Vec<SlashCommandInfo> = Vec::new();
+    for root in [".agents", ".agent", "_agents", "_agent"] {
+        let base = lab_root.join(root);
+        found.extend(scan_skills(&base.join("skills")));
+        found.extend(scan_agy_plugin_skills(&base.join("plugins"), &overrides));
+        found.extend(scan_commands(&base.join("workflows")));
+    }
+    found.extend(scan_skills(&gemini_config.join("skills")));
+    found.extend(scan_agy_plugin_skills(
+        &gemini_config.join("plugins"),
+        &overrides,
+    ));
+    found.extend(scan_commands(&gemini_config.join("global_workflows")));
+    found.extend(scan_commands(&gemini_config.join("workflows")));
+    found.extend(scan_skills(&home.join(".agents/skills")));
 
     let mut out: Vec<SlashCommandInfo> = Vec::new();
-    for base in bases {
-        for found in scan_skills(&base.join("skills"))
-            .into_iter()
-            .chain(scan_agy_plugin_skills(&base.join("plugins"), &overrides))
-        {
-            if !out.iter().any(|c| c.name == found.name) {
-                out.push(found);
-            }
+    for cmd in found {
+        if !out.iter().any(|c| c.name == cmd.name) {
+            out.push(cmd);
         }
     }
     out
@@ -353,7 +393,7 @@ fn scan_commands(dir: &Path) -> Vec<SlashCommandInfo> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
-    entries
+    let mut files: Vec<(String, std::path::PathBuf)> = entries
         .filter_map(Result::ok)
         .filter_map(|entry| {
             let path = entry.path();
@@ -361,6 +401,13 @@ fn scan_commands(dir: &Path) -> Vec<SlashCommandInfo> {
                 return None;
             }
             let name = path.file_stem()?.to_string_lossy().to_string();
+            is_command_name(&name).then_some((name, path))
+        })
+        .collect();
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    files
+        .into_iter()
+        .filter_map(|(name, path)| {
             let text = read_definition(&path)?;
             Some(SlashCommandInfo {
                 name,
@@ -391,10 +438,11 @@ struct Frontmatter {
     description: Option<String>,
 }
 
-/// Reads `name` and `description` from a leading `---` YAML block. Handles
-/// plain, quoted and block (`>` / `|`) scalars; anything else is ignored.
+/// Reads `name` and `description` from a leading `---` YAML block (a UTF-8
+/// BOM before it is allowed). Handles plain (also multi-line), quoted and
+/// block (`>` / `|`) scalars; anything else is ignored.
 fn parse_frontmatter(text: &str) -> Frontmatter {
-    let mut lines = text.lines();
+    let mut lines = text.trim_start_matches('\u{feff}').lines();
     if lines.next().map(str::trim) != Some("---") {
         return Frontmatter::default();
     }
@@ -403,16 +451,24 @@ fn parse_frontmatter(text: &str) -> Frontmatter {
         let prefix = format!("{key}:");
         let idx = block.iter().position(|l| l.starts_with(&prefix))?;
         let raw = block[idx][prefix.len()..].trim();
-        let value = if raw.is_empty() || raw.starts_with('>') || raw.starts_with('|') {
+        let continuation = || {
             block[idx + 1..]
                 .iter()
                 .take_while(|l| l.starts_with(' ') || l.starts_with('\t') || l.is_empty())
                 .map(|l| l.trim())
                 .filter(|l| !l.is_empty())
                 .collect::<Vec<_>>()
-                .join(" ")
-        } else {
+        };
+        let value = if raw.is_empty() || raw.starts_with('>') || raw.starts_with('|') {
+            continuation().join(" ")
+        } else if raw.starts_with('"') || raw.starts_with('\'') {
             unquote(raw).to_string()
+        } else {
+            // A plain scalar may continue on more-indented lines.
+            std::iter::once(raw)
+                .chain(continuation())
+                .collect::<Vec<_>>()
+                .join(" ")
         };
         let value: String = value.chars().take(MAX_DESCRIPTION_CHARS).collect();
         (!value.is_empty()).then_some(value)
@@ -593,7 +649,8 @@ mod tests {
     fn scan_agy_reads_workspace_global_and_enabled_plugin_skills() {
         let root =
             std::env::temp_dir().join(format!("agentlab-agy-slash-{}", uuid::Uuid::new_v4()));
-        let user = root.join("gemini-config");
+        let home = root.join("home");
+        let user = home.join(".gemini/config");
         let lab = root.join("lab");
         let write = |p: std::path::PathBuf, body: &str| {
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
@@ -680,7 +737,26 @@ mod tests {
             "---\ndescription: from .agent\n---\n",
         );
 
-        let mut got = scan_agy_commands(&user, &lab);
+        // Deprecated workflows and cross-tool `~/.agents/skills` also count;
+        // `~/.gemini` wins over `~/.agents` on a clash.
+        write(
+            lab.join(".agents/workflows/ship.md"),
+            "---\ndescription: Ship it\n---\n",
+        );
+        write(
+            user.join("global_workflows/tidy.md"),
+            "---\ndescription: Tidy up\n---\n",
+        );
+        write(
+            home.join(".agents/skills/cross/SKILL.md"),
+            "---\ndescription: Cross-tool\n---\n",
+        );
+        write(
+            home.join(".agents/skills/shared/SKILL.md"),
+            "---\ndescription: loses to gemini\n---\n",
+        );
+
+        let mut got = scan_agy_commands(&home, &lab);
         got.sort_by(|a, b| a.name.cmp(&b.name));
         std::fs::remove_dir_all(&root).ok();
 
@@ -690,9 +766,12 @@ mod tests {
             .collect();
         let mut expected = vec![
             ("alpha-skill", Some("Alpha skill")),
+            ("cross", Some("Cross-tool")),
             ("delta-skill", Some("Re-enabled by config")),
             ("global-only", Some("Global skill")),
             ("shared", Some("workspace shared")),
+            ("ship", Some("Ship it")),
+            ("tidy", Some("Tidy up")),
             ("ws-only", Some("from .agents")),
         ];
         #[cfg(unix)]
@@ -701,6 +780,41 @@ mod tests {
             expected.sort_by_key(|(name, _)| *name);
         }
         assert_eq!(summary, expected);
-        assert!(got.iter().all(|c| c.is_skill));
+        let workflows: Vec<&str> = got
+            .iter()
+            .filter(|c| !c.is_skill)
+            .map(|c| c.name.as_str())
+            .collect();
+        assert_eq!(workflows, vec!["ship", "tidy"]);
+    }
+
+    #[test]
+    fn frontmatter_skips_bom_and_joins_multiline_plain_scalars() {
+        let bom = "\u{feff}---\nname: greet\ndescription: Says hi\n---\n";
+        assert_eq!(parse_frontmatter(bom).name.as_deref(), Some("greet"));
+        let multi = "---\ndescription: Runs checks\n  across files\nname: x\n---\n";
+        assert_eq!(
+            parse_frontmatter(multi).description.as_deref(),
+            Some("Runs checks across files")
+        );
+        let colon = "---\ndescription: Runs checks: formatters and linters.\n---\n";
+        assert_eq!(
+            parse_frontmatter(colon).description.as_deref(),
+            Some("Runs checks: formatters and linters.")
+        );
+    }
+
+    #[test]
+    fn command_files_with_invalid_names_are_skipped() {
+        let root = std::env::temp_dir().join(format!("agentlab-cmd-{}", uuid::Uuid::new_v4()));
+        let dir = root.join("commands");
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["ok-name.md", "has space.md", ".hidden.md", "-dash.md"] {
+            std::fs::write(dir.join(name), "body").unwrap();
+        }
+        let got = scan_commands(&dir);
+        std::fs::remove_dir_all(&root).ok();
+        let names: Vec<&str> = got.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, vec!["ok-name"]);
     }
 }
