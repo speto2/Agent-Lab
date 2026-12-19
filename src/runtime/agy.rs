@@ -180,6 +180,7 @@ pub async fn run_agy_turn(
     let mut final_text_override: Option<String> = None;
     let mut bound_session: Option<String> = req.agent.session_id.clone();
     let mut usage = TurnUsage::default();
+    let mut last_context_tokens = 0u64;
     let mut tool_calls_count = 0u64;
     let mut reported_duration = 0.0f64;
     let mut permission_blocked: Option<String> = None;
@@ -287,6 +288,9 @@ pub async fn run_agy_turn(
                                 ParsedStreamItem::RateLimit(rl) => {
                                     let _ = event_tx.send(RuntimeEvent::ClaudeRateLimitUpdated(rl));
                                 }
+                                ParsedStreamItem::ContextTokens(ctx) => {
+                                    last_context_tokens = ctx;
+                                }
                                 ParsedStreamItem::SlashCommands(commands) => {
                                     let _ = event_tx.send(RuntimeEvent::SlashCommandsDiscovered {
                                         agent_id,
@@ -378,6 +382,9 @@ pub async fn run_agy_turn(
     }
 
     usage.tool_calls = tool_calls_count;
+    if last_context_tokens > 0 {
+        usage.context_tokens = last_context_tokens;
+    }
     let elapsed = if reported_duration > 0.0 {
         reported_duration
     } else {

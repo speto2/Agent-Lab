@@ -324,7 +324,7 @@ use agent_lab::overseer::executor::{
     execute_action, process_reply, ActionOutcome, Effect, OverseerWorld,
 };
 use agent_lab::overseer::guard::{
-    DispatchGuard, TaskOrigin, MAX_CHAIN_DEPTH, MAX_TASKS_PER_MINUTE,
+    DispatchGuard, TaskOrigin, DEFAULT_MAX_CHAIN_DEPTH, MAX_TASKS_PER_MINUTE,
 };
 use agent_lab::ui::theme::ThemeConfig;
 use std::collections::HashSet;
@@ -681,12 +681,14 @@ fn chain_depth_and_rate_limit_stop_dispatch_loops() {
     let mut fx = Fx::new();
     let eo = fx.eo();
     let lo = fx.lo("Backend");
+    assert_eq!(DEFAULT_MAX_CHAIN_DEPTH, 10);
+    assert_eq!(fx.guard.max_depth(), 10);
     // An LO already at the maximum depth cannot dispatch further.
     fx.guard.set_origin(
         lo,
         TaskOrigin {
             sender: Some(eo),
-            depth: MAX_CHAIN_DEPTH,
+            depth: DEFAULT_MAX_CHAIN_DEPTH,
         },
     );
     let (o, _) = fx.run(
@@ -694,6 +696,33 @@ fn chain_depth_and_rate_limit_stop_dispatch_loops() {
         r#"{"action":"SendTask","target":"Builder","prompt":"x"}"#,
     );
     assert!(rejected(&o), "{o:?}");
+
+    // Lowering the limit rejects shallower chains and reports the active limit.
+    fx.guard.set_max_depth(2);
+    fx.guard.set_origin(
+        lo,
+        TaskOrigin {
+            sender: Some(eo),
+            depth: 2,
+        },
+    );
+    let (o, _) = fx.run(
+        lo,
+        r#"{"action":"SendTask","target":"Builder","prompt":"x"}"#,
+    );
+    assert!(
+        matches!(&o, ActionOutcome::Rejected(msg) if msg.contains("max 2")),
+        "{o:?}"
+    );
+    fx.guard.set_max_depth(0);
+    assert_eq!(fx.guard.max_depth(), 1);
+    fx.guard.set_max_depth(1);
+    assert_eq!(fx.guard.max_depth(), 1);
+    fx.guard.set_max_depth(20);
+    assert_eq!(fx.guard.max_depth(), 20);
+    fx.guard.set_max_depth(255);
+    assert_eq!(fx.guard.max_depth(), 20);
+    fx.guard.set_max_depth(DEFAULT_MAX_CHAIN_DEPTH);
 
     // Never back to the sender.
     fx.guard.set_origin(

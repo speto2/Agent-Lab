@@ -10,6 +10,12 @@ pub struct TurnUsage {
     pub output_tokens: u64,
     pub thinking_tokens: u64,
     pub cache_read_tokens: u64,
+    #[serde(default)]
+    pub cache_creation_tokens: u64,
+    /// Single-call live context size (input + cache_read + cache_creation)
+    /// from the last assistant/step event in the turn, when reported.
+    #[serde(default)]
+    pub context_tokens: u64,
     pub total_tokens: u64,
     pub tool_calls: u64,
 }
@@ -37,6 +43,8 @@ pub struct AgentUsageStats {
     pub total_tool_calls: u64,
     pub total_duration_secs: f64,
     pub last_active: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub last_context_tokens: u64,
 }
 
 impl AgentUsageStats {
@@ -51,6 +59,7 @@ impl AgentUsageStats {
             total_tool_calls: 0,
             total_duration_secs: 0.0,
             last_active: None,
+            last_context_tokens: 0,
         }
     }
 
@@ -65,6 +74,9 @@ impl AgentUsageStats {
         self.total_tool_calls = self.total_tool_calls.saturating_add(usage.tool_calls);
         self.total_duration_secs += duration_secs.max(0.0);
         self.last_active = Some(Utc::now());
+        if usage.context_tokens > 0 {
+            self.last_context_tokens = usage.context_tokens;
+        }
     }
 
     pub fn total_tokens(&self) -> u64 {

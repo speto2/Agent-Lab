@@ -4,9 +4,9 @@ use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
-/// Deepest allowed dispatch chain. A user turn is depth 0; each dispatch is
-/// its sender's depth + 1; an auto-watch Lab Overseer turn is depth 1.
-pub const MAX_CHAIN_DEPTH: u8 = 3;
+/// Default deepest allowed dispatch chain. A user turn is depth 0; each
+/// dispatch is its sender's depth + 1; an auto-watch Lab Overseer turn is depth 1.
+pub const DEFAULT_MAX_CHAIN_DEPTH: u8 = 10;
 /// Most `SendTask`s one overseer may issue per rolling minute.
 pub const MAX_TASKS_PER_MINUTE: usize = 10;
 const RATE_WINDOW: Duration = Duration::from_secs(60);
@@ -21,13 +21,32 @@ pub struct TaskOrigin {
 
 /// App-side bookkeeping of dispatched turns. Lives in `AgentLabApp`; no
 /// runtime change is needed because events are handled on the UI thread.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct DispatchGuard {
     origins: HashMap<Uuid, TaskOrigin>,
     sends: HashMap<Uuid, VecDeque<Instant>>,
+    max_depth: u8,
+}
+
+impl Default for DispatchGuard {
+    fn default() -> Self {
+        Self {
+            origins: HashMap::new(),
+            sends: HashMap::new(),
+            max_depth: DEFAULT_MAX_CHAIN_DEPTH,
+        }
+    }
 }
 
 impl DispatchGuard {
+    pub fn max_depth(&self) -> u8 {
+        self.max_depth
+    }
+
+    pub fn set_max_depth(&mut self, max_depth: u8) {
+        self.max_depth = max_depth.clamp(1, 20);
+    }
+
     pub fn set_origin(&mut self, agent: Uuid, origin: TaskOrigin) {
         self.origins.insert(agent, origin);
     }

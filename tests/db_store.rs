@@ -54,6 +54,8 @@ fn sqlite_store_round_trip_crud() {
             output_tokens: 200,
             thinking_tokens: 100,
             cache_read_tokens: 1000,
+            cache_creation_tokens: 250,
+            context_tokens: 1750,
             total_tokens: 800,
             tool_calls: 3,
         },
@@ -64,6 +66,7 @@ fn sqlite_store_round_trip_crud() {
     assert_eq!(loaded_stats.len(), 1);
     assert_eq!(loaded_stats[0].total_turns, 1);
     assert_eq!(loaded_stats[0].total_tool_calls, 3);
+    assert_eq!(loaded_stats[0].last_context_tokens, 1750);
 
     let mut wf = Workflow::new("Nightly Audit");
     wf.trigger = WorkflowTrigger::Cron {
@@ -908,7 +911,10 @@ fn agent_memories_crud_cascades_prune_and_v8_migration() {
         conn.execute_batch("PRAGMA user_version = 7;").unwrap();
     }
     let store = Store::open(&path).unwrap();
-    assert_eq!(store.schema_version().unwrap(), 8);
+    assert_eq!(
+        store.schema_version().unwrap(),
+        agent_lab::db::MIGRATIONS.len() as u32
+    );
     assert!(store.load_all_agents().unwrap()[0].memory_auto_prune);
 
     // 2. CRUD + persistence of memory_auto_prune.
@@ -1090,5 +1096,64 @@ fn legacy_memory_import_is_idempotent_and_renames_files() {
     assert_eq!(store.import_legacy_memory(&dir).unwrap(), 0);
     assert_eq!(store.list_memories(boot.env_overseer_id).unwrap().len(), 3);
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn app_settings_old_json_loads_with_session_defaults() {
+    use agent_lab::ui::theme::AppSettings;
+    let old = r#"{"show_minimap":false,"low_power_idle":true}"#;
+    let cfg: AppSettings = serde_json::from_str(old).unwrap();
+    assert!(!cfg.show_minimap);
+    assert!(cfg.low_power_idle);
+    assert!(cfg.session_idle_reset_enabled);
+    assert_eq!(cfg.session_idle_reset_secs, 300);
+    assert_eq!(cfg.idle_reset_min_context_tokens, 30_000);
+    assert!(cfg.auto_compact_enabled);
+    assert_eq!(cfg.auto_compact_tokens, 400_000);
+    assert_eq!(cfg.max_chain_depth, 10);
+
+    let mut disabled = cfg.clone();
+    disabled.session_idle_reset_enabled = false;
+    disabled.auto_compact_enabled = false;
+    let policy = disabled.session_policy();
+    assert_eq!(policy.idle_reset_secs, 0);
+    assert_eq!(policy.min_context_tokens, 30_000);
+    assert_eq!(policy.auto_compact_tokens, 0);
+}
+
+#[test]
+fn v8_database_migrates_usage_stats_last_context_tokens() {
+    use rusqlite::Connection;
+    let dir = std::env::temp_dir().join(format!("agent-lab-v8-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("agent_lab.db");
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE usage_stats (
+                agent_id TEXT PRIMARY KEY,
+                input_tokens INTEGER NOT NULL,
+                output_tokens INTEGER NOT NULL,
+                thinking_tokens INTEGER NOT NULL,
+                cache_read_tokens INTEGER NOT NULL,
+                total_turns INTEGER NOT NULL,
+                total_tool_calls INTEGER NOT NULL,
+                total_duration_secs REAL NOT NULL,
+                last_active TEXT
+            );
+            INSERT INTO usage_stats VALUES ('a1', 10, 5, 0, 0, 1, 0, 1.0, NULL);
+            PRAGMA user_version = 8;",
+        )
+        .unwrap();
+    }
+    let store = Store::open(&db_path).unwrap();
+    assert_eq!(
+        store.schema_version().unwrap() as usize,
+        agent_lab::db::MIGRATIONS.len()
+    );
+    let loaded = store.load_all_usage_stats().unwrap();
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0].last_context_tokens, 0);
     let _ = std::fs::remove_dir_all(&dir);
 }

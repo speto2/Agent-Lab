@@ -29,6 +29,8 @@ impl StepExecutor for MockExecutor {
                     output_tokens: 25,
                     thinking_tokens: 0,
                     cache_read_tokens: 0,
+                    cache_creation_tokens: 0,
+                    context_tokens: 0,
                     total_tokens: 75,
                     tool_calls: 1,
                 },

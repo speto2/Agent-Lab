@@ -693,7 +693,8 @@ impl Store {
         let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
         let mut stmt = conn.prepare(
             "SELECT agent_id, input_tokens, output_tokens, thinking_tokens, cache_read_tokens,
-                    total_turns, total_tool_calls, total_duration_secs, last_active
+                    total_turns, total_tool_calls, total_duration_secs, last_active,
+                    last_context_tokens
              FROM usage_stats",
         )?;
         let rows = stmt.query_map([], |row| {
@@ -713,6 +714,7 @@ impl Store {
                         .ok()
                         .map(|dt| dt.with_timezone(&Utc))
                 }),
+                last_context_tokens: row.get::<_, i64>(9)?.max(0) as u64,
             })
         })?;
 
@@ -728,8 +730,9 @@ impl Store {
         conn.execute(
             "INSERT INTO usage_stats (
                 agent_id, input_tokens, output_tokens, thinking_tokens, cache_read_tokens,
-                total_turns, total_tool_calls, total_duration_secs, last_active
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                total_turns, total_tool_calls, total_duration_secs, last_active,
+                last_context_tokens
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
              ON CONFLICT(agent_id) DO UPDATE SET
                 input_tokens=excluded.input_tokens,
                 output_tokens=excluded.output_tokens,
@@ -738,7 +741,8 @@ impl Store {
                 total_turns=excluded.total_turns,
                 total_tool_calls=excluded.total_tool_calls,
                 total_duration_secs=excluded.total_duration_secs,
-                last_active=excluded.last_active",
+                last_active=excluded.last_active,
+                last_context_tokens=excluded.last_context_tokens",
             params![
                 stats.agent_id.to_string(),
                 stats.input_tokens as i64,
@@ -749,6 +753,7 @@ impl Store {
                 stats.total_tool_calls as i64,
                 stats.total_duration_secs,
                 stats.last_active.map(|dt| dt.to_rfc3339()),
+                stats.last_context_tokens as i64,
             ],
         )?;
         Ok(())
@@ -1620,6 +1625,15 @@ pub const MIGRATIONS: &[Migration] = &[
             "INTEGER NOT NULL DEFAULT 1",
         )?;
         Ok(())
+    },
+    // v9: last reported per-call context size for idle auto-reset guard.
+    |c| {
+        add_column_if_missing(
+            c,
+            "usage_stats",
+            "last_context_tokens",
+            "INTEGER NOT NULL DEFAULT 0",
+        )
     },
 ];
 

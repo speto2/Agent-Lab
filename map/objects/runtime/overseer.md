@@ -47,9 +47,9 @@ The CLIs (`claude -p`, `agy`) have no IPC back into the app. Their final text is
   - **Destructive actions** become `ActionOutcome::Pending` and only apply with `approved = true`. They are `DeleteLab`, `DeleteAgent`, `UnlinkLabs`, and any create or edit that switches to `bypass`.
   - **Store first, then memory.** `EditAgent` uses `merge_saved_agent(existing, updated, Some(existing), ..)`. `CreateWorkflow` reuses `workflow_panel::prepare_for_save`. `CreateLab` also creates the Lab's LO.
   - `Effect` lists the work only the app can do: `Dispatch`, `Packet`, `Report`, `TriggerWorkflow`, `SchedulerChanged`, `ThemeChanged`, `LabCreated` / `LabRemoved`, `AgentCreated` / `AgentEdited` / `AgentRemoved`, and `MemoryChanged(agent_id)`.
-- **Loop guard** (`src/overseer/guard.rs`): `DispatchGuard` holds `TaskOrigin { sender, depth }` per agent and a rolling 60 s send window per overseer.
+- **Loop guard** (`src/overseer/guard.rs`): `DispatchGuard` holds `TaskOrigin { sender, depth }` per agent, a rolling 60 s send window per overseer, and configurable `max_depth` (default `DEFAULT_MAX_CHAIN_DEPTH` = 10, hand-written `Default`, clamped `1..=20` via `set_max_depth`).
   - A user turn is depth 0. Each dispatch is the sender's depth + 1.
-  - A dispatch is rejected when the depth would exceed `MAX_CHAIN_DEPTH` (3), or after `MAX_TASKS_PER_MINUTE` (10) tasks per overseer.
+  - A dispatch is rejected when the depth would exceed `guard.max_depth()` (default 10), or after `MAX_TASKS_PER_MINUTE` (10) tasks per overseer.
   - A task is never sent back to its sender, or to a busy, approval-waiting or terminal-open target.
   - The origin is taken on `TurnCompleted` / `TurnFailed` (`src/app.rs:716`, `760`).
 - **App side** (`src/app.rs`):
@@ -72,7 +72,7 @@ The CLIs (`claude -p`, `agy`) have no IPC back into the app. Their final text is
   - **When the batch is due:**
     - If the LO is busy, waits for approval or has a live terminal, the batch waits (`Readiness::Wait`).
     - If auto-watch was switched off or the LO is gone, the batch is dropped.
-    - Otherwise one LO turn starts with `[Auto-watch] ...` (`compose_watch_prompt`). Its origin depth is `max(1, deepest event depth)`, so watch-driven dispatch chains still stop at `MAX_CHAIN_DEPTH`.
+    - Otherwise one LO turn starts with `[Auto-watch] ...` (`compose_watch_prompt`). Its origin depth is `max(1, deepest event depth)`, so watch-driven dispatch chains still stop at `guard.max_depth()`.
   - **Cleanup.** Deleting a Lab or an agent clears its queued events.
 
 ## Connected
