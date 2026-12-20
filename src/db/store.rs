@@ -21,18 +21,13 @@ pub enum DbError {
     Json(#[from] serde_json::Error),
     #[error("Lock poisoned")]
     LockPoisoned,
-    /// The row is protected (Command Lab, Environment Overseer) and was not changed.
     #[error("Protected: {0}")]
     Protected(String),
 }
 
-/// `app_settings` key: global default for Lab Overseer auto-watch (`true` / `false`).
 pub const AUTO_WATCH_DEFAULT_KEY: &str = "overseer.auto_watch_default";
-/// `app_settings` key set by migration v5. While present, `ensure_overseers`
-/// gives every Standard Lab without a Lab Overseer one, then removes the key.
 pub const LO_BACKFILL_PENDING_KEY: &str = "overseer.lo_backfill_pending";
 
-/// Result of [`Store::ensure_overseers`].
 #[derive(Debug, Clone)]
 pub struct OverseerBootstrap {
     pub command_lab_id: Uuid,
@@ -192,7 +187,6 @@ impl Store {
         Ok(())
     }
 
-    /// Current `PRAGMA user_version` of the database (number of applied migrations).
     pub fn schema_version(&self) -> Result<u32, DbError> {
         let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
         Ok(read_user_version(&conn)?)
@@ -223,8 +217,6 @@ impl Store {
 
         Ok(true)
     }
-
-    // --- Labs ---
 
     pub fn load_all_labs(&self) -> Result<Vec<Lab>, DbError> {
         let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
@@ -318,11 +310,6 @@ impl Store {
         Ok(())
     }
 
-    /// Deletes a Lab together with its links, its agents, and every agent's
-    /// messages and usage stats, in one transaction. Workflows attached to the
-    /// Lab are kept but detached (their `lab_id` becomes NULL).
-    ///
-    /// Refuses the Command Lab with [`DbError::Protected`].
     pub fn delete_lab(&self, lab_id: Uuid) -> Result<(), DbError> {
         let mut conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
         let id = lab_id.to_string();
@@ -363,8 +350,6 @@ impl Store {
         Ok(())
     }
 
-    // --- Lab Links ---
-
     pub fn load_all_links(&self) -> Result<Vec<LabLink>, DbError> {
         let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
         let mut stmt = conn.prepare(
@@ -391,7 +376,6 @@ impl Store {
         let mut links = Vec::new();
         for row in rows {
             let link = row?;
-            // Overseer conduits are derived on the canvas and never stored.
             if link.kind != LinkKind::Overseer {
                 links.push(link);
             }
@@ -435,8 +419,6 @@ impl Store {
         )?;
         Ok(())
     }
-
-    // --- Agents ---
 
     pub fn load_all_agents(&self) -> Result<Vec<AgentConfig>, DbError> {
         let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
@@ -569,8 +551,6 @@ impl Store {
         Ok(())
     }
 
-    /// Deletes an agent with its messages and usage stats.
-    /// Refuses the Environment Overseer with [`DbError::Protected`].
     pub fn delete_agent(&self, agent_id: Uuid) -> Result<(), DbError> {
         let mut conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
         let id = agent_id.to_string();
@@ -600,7 +580,6 @@ impl Store {
         Ok(())
     }
 
-    /// Number of message rows stored for an agent (used by cleanup checks).
     pub fn count_messages(&self, agent_id: Uuid) -> Result<u64, DbError> {
         let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
         let n: i64 = conn.query_row(
@@ -610,8 +589,6 @@ impl Store {
         )?;
         Ok(n as u64)
     }
-
-    // --- Messages ---
 
     pub fn load_messages(&self, agent_id: Uuid, limit: usize) -> Result<Vec<ChatMessage>, DbError> {
         let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
@@ -687,8 +664,6 @@ impl Store {
         Ok(())
     }
 
-    // --- Usage Stats ---
-
     pub fn load_all_usage_stats(&self) -> Result<Vec<AgentUsageStats>, DbError> {
         let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
         let mut stmt = conn.prepare(
@@ -758,8 +733,6 @@ impl Store {
         )?;
         Ok(())
     }
-
-    // --- Workflows ---
 
     pub fn load_all_workflows(&self) -> Result<Vec<Workflow>, DbError> {
         let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
@@ -856,8 +829,6 @@ impl Store {
         Ok(())
     }
 
-    // --- Workflow Runs ---
-
     pub fn load_recent_workflow_runs(&self, limit: usize) -> Result<Vec<WorkflowRun>, DbError> {
         let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
         let mut stmt = conn.prepare(
@@ -931,8 +902,6 @@ impl Store {
         Ok(())
     }
 
-    // --- Settings ---
-
     pub fn get_setting(&self, key: &str) -> Result<Option<String>, DbError> {
         let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
         let val = conn
@@ -955,9 +924,6 @@ impl Store {
         Ok(())
     }
 
-    /// Whether an `agy` agent still owes its persona header: its session
-    /// started with a raw slash command, so the first normal turn must carry
-    /// `[System Persona & Instructions]`. Kept across restarts.
     pub fn agy_persona_pending(&self, agent_id: Uuid) -> bool {
         self.get_setting(&agy_persona_pending_key(agent_id))
             .ok()
@@ -980,7 +946,6 @@ impl Store {
         Ok(())
     }
 
-    /// Global Lab Overseer auto-watch default. ON unless set to `false`.
     pub fn auto_watch_default(&self) -> bool {
         self.get_setting(AUTO_WATCH_DEFAULT_KEY)
             .ok()
@@ -993,17 +958,6 @@ impl Store {
         self.set_setting(AUTO_WATCH_DEFAULT_KEY, if on { "true" } else { "false" })
     }
 
-    /// Makes the overseer layout hold. Idempotent; run at startup after
-    /// [`Store::bootstrap_if_empty`].
-    ///
-    /// - Exactly one Command Lab, named "Command Lab" and rooted at
-    ///   `overseer_root` (the folder is created). Extra Command Labs (oldest
-    ///   kept) become Standard Labs.
-    /// - Exactly one Environment Overseer, in the Command Lab. Extra EOs become
-    ///   Workers. A missing EO is created (`claude`, `Plan`).
-    /// - Lab Overseer backfill runs only while [`LO_BACKFILL_PENDING_KEY`] is
-    ///   set (by migration v5), so an LO the user deletes later stays deleted.
-    ///   At most one LO per Lab is kept; extras become Workers.
     pub fn ensure_overseers(&self, overseer_root: &Path) -> Result<OverseerBootstrap, DbError> {
         if let Err(e) = std::fs::create_dir_all(overseer_root) {
             tracing::warn!(
@@ -1013,7 +967,6 @@ impl Store {
         }
         let labs = self.load_all_labs()?;
 
-        // 1. Command Lab singleton (load order is oldest first).
         let mut command: Option<Lab> = None;
         for lab in labs.iter().filter(|l| l.is_command()) {
             if command.is_none() {
@@ -1055,7 +1008,6 @@ impl Store {
             }
         };
 
-        // 2. Environment Overseer singleton, living in the Command Lab.
         let agents = self.load_all_agents()?;
         let mut eo: Option<AgentConfig> = None;
         for a in agents.iter().filter(|a| a.kind == AgentKind::EnvOverseer) {
@@ -1083,7 +1035,6 @@ impl Store {
             }
         };
 
-        // 3. At most one LO per Lab; one-time backfill.
         let agents = self.load_all_agents()?;
         let mut lo_labs = std::collections::HashSet::new();
         for a in agents.iter().filter(|a| a.kind == AgentKind::LabOverseer) {
@@ -1111,8 +1062,6 @@ impl Store {
             created_lab_overseers: created,
         })
     }
-
-    // --- Custom Role & Personality Presets ---
 
     pub fn load_custom_presets(&self) -> Result<Vec<BehaviorPreset>, DbError> {
         let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
@@ -1173,8 +1122,6 @@ impl Store {
         Ok(())
     }
 
-    /// Deletes a user-created preset and clears references to it on any agents
-    /// in a single transaction so no dangling IDs remain.
     pub fn delete_custom_preset(&self, preset_id: &str) -> Result<(), DbError> {
         let mut conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
         let tx = conn.transaction()?;
@@ -1193,8 +1140,6 @@ impl Store {
         tx.commit()?;
         Ok(())
     }
-
-    // --- Agent Memories ---
 
     pub fn list_memories(&self, agent_id: Uuid) -> Result<Vec<MemoryEntry>, DbError> {
         let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
@@ -1339,9 +1284,6 @@ impl Store {
         Ok(deleted)
     }
 
-    /// Deletes unlocked memories whose `updated_at` is older than `cutoff`,
-    /// only for overseer agents (`env_overseer`, `lab_overseer`) with
-    /// `memory_auto_prune = 1`. Worker notes never auto-expire.
     pub fn prune_memories(&self, cutoff: DateTime<Utc>) -> Result<usize, DbError> {
         let mut conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
         let tx = conn.transaction()?;
@@ -1377,10 +1319,6 @@ impl Store {
         Ok(to_delete.len())
     }
 
-    /// Imports legacy `memory.md` (EO) and `lab_memory/<lab_id>.md` (LOs) into
-    /// `agent_memories`, renaming each imported file to `*.migrated`. Idempotent:
-    /// skips any agent that already has memory rows. Leaves files whose Lab has
-    /// no Lab Overseer yet untouched.
     pub fn import_legacy_memory(&self, root: &Path) -> Result<usize, DbError> {
         use crate::overseer::knowledge::{LAB_MEMORY_DIR, MEMORY_FILE};
 
@@ -1550,34 +1488,17 @@ fn parse_legacy_memory_lines(
     out
 }
 
-// --- Schema migrations ---
-
 fn agy_persona_pending_key(agent_id: Uuid) -> String {
     format!("agy_persona_pending:{agent_id}")
 }
 
-/// One schema change, applied after the baseline `CREATE TABLE IF NOT EXISTS` block.
 pub type Migration = fn(&Connection) -> rusqlite::Result<()>;
 
-/// Ordered schema migrations, tracked with SQLite `PRAGMA user_version`.
-///
-/// Entry `i` upgrades the database from version `i` to version `i + 1`.
-/// Append new entries only: never edit, remove, or reorder one that has shipped,
-/// because existing user databases have already recorded it as applied.
-///
-/// To add a column to an existing table, append e.g.
-/// `|c| add_column_if_missing(c, "agents", "notes", "TEXT NOT NULL DEFAULT ''")`.
 pub const MIGRATIONS: &[Migration] = &[
-    // v1: baseline schema, created by `init_schema`. Nothing to change.
     |_conn| Ok(()),
-    // v2: optional Lab attachment for workflows (NULL = unassigned).
     |c| add_column_if_missing(c, "workflows", "lab_id", "TEXT"),
-    // v3: collapsible Lab card state on canvas.
     |c| add_column_if_missing(c, "labs", "collapsed", "INTEGER NOT NULL DEFAULT 0"),
-    // v4: Lab kind (`standard` / `command`).
     |c| add_column_if_missing(c, "labs", "kind", "TEXT NOT NULL DEFAULT 'standard'"),
-    // v5: agent kind (`worker` / `lab_overseer` / `env_overseer`), and mark the
-    // one-time Lab Overseer backfill as pending (see `Store::ensure_overseers`).
     |c| {
         add_column_if_missing(c, "agents", "kind", "TEXT NOT NULL DEFAULT 'worker'")?;
         c.execute(
@@ -1586,9 +1507,7 @@ pub const MIGRATIONS: &[Migration] = &[
         )?;
         Ok(())
     },
-    // v6: per-Lab auto-watch override (NULL = follow the global default).
     |c| add_column_if_missing(c, "labs", "auto_watch", "INTEGER"),
-    // v7: reusable Role & Personality presets (`agent_presets`) and per-agent links.
     |c| {
         c.execute_batch(
             "CREATE TABLE IF NOT EXISTS agent_presets (
@@ -1604,7 +1523,6 @@ pub const MIGRATIONS: &[Migration] = &[
         add_column_if_missing(c, "agents", "personality_id", "TEXT")?;
         Ok(())
     },
-    // v8: per-agent SQLite memory (`agent_memories`) and per-agent auto-prune flag.
     |c| {
         c.execute_batch(
             "CREATE TABLE IF NOT EXISTS agent_memories (
@@ -1626,7 +1544,6 @@ pub const MIGRATIONS: &[Migration] = &[
         )?;
         Ok(())
     },
-    // v9: last reported per-call context size for idle auto-reset guard.
     |c| {
         add_column_if_missing(
             c,
@@ -1641,9 +1558,6 @@ fn read_user_version(conn: &Connection) -> rusqlite::Result<u32> {
     conn.query_row("PRAGMA user_version", [], |row| row.get(0))
 }
 
-/// Applies every migration in `migrations` that the database has not seen yet.
-/// Each migration and its version bump run in one transaction, so a failure
-/// leaves the database at the last good version.
 pub fn run_migrations(conn: &Connection, migrations: &[Migration]) -> Result<(), DbError> {
     let current = read_user_version(conn)? as usize;
     if current > migrations.len() {
@@ -1663,9 +1577,6 @@ pub fn run_migrations(conn: &Connection, migrations: &[Migration]) -> Result<(),
     Ok(())
 }
 
-/// Adds `column` to `table` unless it already exists. `decl` is the SQL type and
-/// constraints, e.g. `"TEXT NOT NULL DEFAULT ''"`. A `NOT NULL` column needs a
-/// `DEFAULT` so existing rows stay valid.
 pub fn add_column_if_missing(
     conn: &Connection,
     table: &str,

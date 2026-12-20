@@ -2,8 +2,6 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-/// Whether a behavioral preset defines what an agent does (`Role`) or how it
-/// thinks and communicates (`Personality`).
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub enum PresetKind {
     Role,
@@ -40,8 +38,6 @@ impl PresetKind {
     }
 }
 
-/// A reusable Role or Personality preset that shapes an agent's behavior across
-/// chats, resumed sessions, workflows, and overseer turns.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BehaviorPreset {
     pub id: String,
@@ -95,12 +91,9 @@ impl BehaviorPreset {
     }
 }
 
-/// Default Role ID for Lab Overseers and the Environment Overseer.
 pub const DEFAULT_OVERSEER_ROLE_ID: &str = "role:coordinator";
-/// Default Personality ID for Lab Overseers and the Environment Overseer.
 pub const DEFAULT_OVERSEER_PERSONALITY_ID: &str = "personality:analytical";
 
-/// Curated built-in Role presets.
 pub fn builtin_roles() -> Vec<BehaviorPreset> {
     vec![
         BehaviorPreset::builtin(
@@ -162,7 +155,6 @@ pub fn builtin_roles() -> Vec<BehaviorPreset> {
     ]
 }
 
-/// Curated built-in Personality presets.
 pub fn builtin_personalities() -> Vec<BehaviorPreset> {
     vec![
         BehaviorPreset::builtin(
@@ -224,15 +216,12 @@ pub fn builtin_personalities() -> Vec<BehaviorPreset> {
     ]
 }
 
-/// All built-in presets (Roles followed by Personalities).
 pub fn builtin_presets() -> Vec<BehaviorPreset> {
     let mut out = builtin_roles();
     out.extend(builtin_personalities());
     out
 }
 
-/// Returns built-in presets of `kind` followed by user-created custom presets
-/// of `kind` (sorted case-insensitively by name).
 pub fn presets_for_kind(kind: PresetKind, custom: &[BehaviorPreset]) -> Vec<BehaviorPreset> {
     let mut out = match kind {
         PresetKind::Role => builtin_roles(),
@@ -248,7 +237,6 @@ pub fn presets_for_kind(kind: PresetKind, custom: &[BehaviorPreset]) -> Vec<Beha
     out
 }
 
-/// Resolves a preset of `kind` by exact ID first, then by exact/case-insensitive name.
 pub fn find_preset(
     kind: PresetKind,
     id_or_name: &str,
@@ -270,7 +258,6 @@ pub fn find_preset(
         .find(|p| p.name.to_ascii_lowercase() == lower)
 }
 
-/// Resolves a preset by exact ID across built-ins and custom presets.
 pub fn find_preset_by_id(id: &str, custom: &[BehaviorPreset]) -> Option<BehaviorPreset> {
     let query = id.trim();
     if query.is_empty() {
@@ -282,8 +269,6 @@ pub fn find_preset_by_id(id: &str, custom: &[BehaviorPreset]) -> Option<Behavior
         .or_else(|| custom.iter().find(|p| p.id == query).cloned())
 }
 
-/// Formats the active Role and Personality into a consistent behavioral block
-/// injected into system prompts and resumed-turn reminders.
 pub fn format_role_and_personality(
     role: Option<&BehaviorPreset>,
     personality: Option<&BehaviorPreset>,

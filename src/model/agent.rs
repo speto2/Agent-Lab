@@ -181,15 +181,11 @@ impl AvatarShape {
     }
 }
 
-/// An agent's role in the overseer hierarchy. Stored as plain text
-/// (`worker` / `lab_overseer` / `env_overseer`).
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, Default)]
 pub enum AgentKind {
     #[default]
     Worker,
-    /// Default per-Lab agent that watches and steers only its own Lab.
     LabOverseer,
-    /// The single agent in the Command Lab that controls the whole environment.
     EnvOverseer,
 }
 
@@ -245,7 +241,6 @@ pub struct AgentConfig {
     pub created_at: DateTime<Utc>,
     #[serde(default)]
     pub kind: AgentKind,
-    /// When `true` (default), unlocked memories older than the TTL auto-expire.
     #[serde(default = "default_true")]
     pub memory_auto_prune: bool,
 }
@@ -287,7 +282,6 @@ impl AgentConfig {
         }
     }
 
-    /// The default Lab Overseer for a Lab. Overseer turns default to `Plan`.
     pub fn new_lab_overseer(lab_id: Uuid, provider: Provider) -> Self {
         let mut a = Self::new(lab_id, "Overseer", "Coordinator", provider);
         a.kind = AgentKind::LabOverseer;
@@ -297,7 +291,6 @@ impl AgentConfig {
         a
     }
 
-    /// The Environment Overseer that lives in the Command Lab.
     pub fn new_env_overseer(lab_id: Uuid, provider: Provider) -> Self {
         let mut a = Self::new(lab_id, "Environment Overseer", "Coordinator", provider);
         a.kind = AgentKind::EnvOverseer;
@@ -307,7 +300,6 @@ impl AgentConfig {
         a
     }
 
-    /// Assigns (or clears) a Role preset and keeps the display `role` field in sync.
     pub fn apply_role_preset(&mut self, preset: Option<&BehaviorPreset>) {
         match preset {
             Some(p) => {
@@ -321,7 +313,6 @@ impl AgentConfig {
         }
     }
 
-    /// Assigns (or clears) a Personality preset.
     pub fn apply_personality_preset(&mut self, preset: Option<&BehaviorPreset>) {
         self.personality_id = preset.map(|p| p.id.clone());
     }
@@ -386,7 +377,6 @@ impl AgentStatus {
 
 #[derive(Debug, Clone)]
 pub struct AgentSimState {
-    /// Fixed slot inside the Lab: center for the overseer, a ring slot for workers.
     pub local_pos: [f32; 2],
     pub bob_phase: f32,
     pub pulse_phase: f32,

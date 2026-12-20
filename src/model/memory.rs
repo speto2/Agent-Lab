@@ -2,7 +2,6 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-/// Origin of a memory note.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub enum MemorySource {
     Overseer,
@@ -27,7 +26,6 @@ impl MemorySource {
         }
     }
 
-    /// Label shown in the Memory tab UI.
     pub fn ui_label(&self) -> &'static str {
         match self {
             MemorySource::Overseer => "overseer",
@@ -37,7 +35,6 @@ impl MemorySource {
     }
 }
 
-/// One persisted memory note belonging to an agent.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MemoryEntry {
     pub id: i64,

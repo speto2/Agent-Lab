@@ -19,7 +19,6 @@ fn main() -> eframe::Result<()> {
         .as_ref()
         .map(|d| d.join("agent_lab.db"))
         .unwrap_or_else(|| PathBuf::from(".agent_lab.db"));
-    // Command Lab folder: generated knowledge pack and the overseer's memory.
     let overseer_root = data_dir
         .map(|d| d.join("overseer"))
         .unwrap_or_else(|| PathBuf::from(".agent_lab_overseer"));
@@ -32,7 +31,6 @@ fn main() -> eframe::Result<()> {
             .unwrap_or_else(|| PathBuf::from("/"))
     });
     let _ = store.bootstrap_if_empty(default_root);
-    // After the first-run seed, so a fresh install still gets "Main Lab".
     if let Err(e) = store.ensure_overseers(&overseer_root) {
         tracing::error!("Failed to set up the Command Lab and overseers: {e}");
     }

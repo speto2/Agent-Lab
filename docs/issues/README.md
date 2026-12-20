@@ -1,0 +1,7 @@
+# Tracked Code-Quality Issues (from Comment Audits)
+
+Issues filed when deleting **Excuse** comments that justified hacky or duplicated implementations.
+
+| ID | Title | Source |
+|---|---|---|
+| [0001](0001-extract-shared-lab-layout-constants.md) | Extract shared Lab column and header geometry constants | `src/sim/world.rs` |
