@@ -322,6 +322,23 @@ impl AgentConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentAttention {
+    NeedsApproval,
+    Error,
+    PendingActions(usize),
+}
+
+impl AgentAttention {
+    pub fn pill_label(&self) -> String {
+        match self {
+            AgentAttention::NeedsApproval => "Needs Approval".to_string(),
+            AgentAttention::Error => "Error".to_string(),
+            AgentAttention::PendingActions(n) => format!("{n} to approve"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum AgentStatus {
     Idle,
@@ -344,6 +361,17 @@ impl AgentStatus {
             self,
             AgentStatus::Thinking | AgentStatus::RunningTool { .. }
         )
+    }
+
+    pub fn attention(&self, pending_actions: usize) -> Option<AgentAttention> {
+        match self {
+            AgentStatus::NeedsApproval { .. } => Some(AgentAttention::NeedsApproval),
+            AgentStatus::Error(_) => Some(AgentAttention::Error),
+            AgentStatus::Idle if pending_actions > 0 => {
+                Some(AgentAttention::PendingActions(pending_actions))
+            }
+            AgentStatus::Idle | AgentStatus::Thinking | AgentStatus::RunningTool { .. } => None,
+        }
     }
 
     pub fn short_text(&self) -> String {
@@ -393,5 +421,61 @@ impl Default for AgentSimState {
             active_station: StationKind::IdleLounge,
             activity_label: "Idle".to_string(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn attention_covers_all_statuses_and_pending_counts() {
+        let needs_approval = AgentStatus::NeedsApproval {
+            reason: "needs shell".to_string(),
+            pending_prompt: "run it".to_string(),
+        };
+        assert_eq!(
+            needs_approval.attention(0),
+            Some(AgentAttention::NeedsApproval)
+        );
+        assert_eq!(
+            needs_approval.attention(3),
+            Some(AgentAttention::NeedsApproval)
+        );
+        assert_eq!(AgentAttention::NeedsApproval.pill_label(), "Needs Approval");
+
+        let err = AgentStatus::Error("cli failed".to_string());
+        assert_eq!(err.attention(0), Some(AgentAttention::Error));
+        assert_eq!(err.attention(2), Some(AgentAttention::Error));
+        assert_eq!(AgentAttention::Error.pill_label(), "Error");
+
+        assert_eq!(AgentStatus::Idle.attention(0), None);
+        assert_eq!(
+            AgentStatus::Idle.attention(1),
+            Some(AgentAttention::PendingActions(1))
+        );
+        assert_eq!(
+            AgentAttention::PendingActions(1).pill_label(),
+            "1 to approve"
+        );
+        assert_eq!(
+            AgentStatus::Idle.attention(4),
+            Some(AgentAttention::PendingActions(4))
+        );
+        assert_eq!(
+            AgentAttention::PendingActions(4).pill_label(),
+            "4 to approve"
+        );
+
+        assert_eq!(AgentStatus::Thinking.attention(0), None);
+        assert_eq!(AgentStatus::Thinking.attention(2), None);
+
+        let running = AgentStatus::RunningTool {
+            tool_name: "bash".to_string(),
+            summary: "cargo test".to_string(),
+            target_station: StationKind::ThinkingDesk,
+        };
+        assert_eq!(running.attention(0), None);
+        assert_eq!(running.attention(5), None);
     }
 }

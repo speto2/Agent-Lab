@@ -1979,6 +1979,7 @@ impl eframe::App for AgentLabApp {
                         ),
                         auto_watch_default: self.auto_watch_default,
                         custom_presets: &self.custom_presets,
+                        action_log: &self.action_log,
                     },
                 );
 
