@@ -51,8 +51,6 @@ pub struct Workflow {
     pub id: Uuid,
     pub name: String,
     pub description: String,
-    /// Lab this workflow belongs to. `None` means unassigned (shown in the
-    /// global Workflows list instead of under a Lab in the sidebar).
     #[serde(default)]
     pub lab_id: Option<Uuid>,
     pub enabled: bool,

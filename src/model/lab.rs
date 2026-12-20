@@ -5,13 +5,10 @@ use uuid::Uuid;
 
 use crate::model::Provider;
 
-/// What a Lab is for. Stored as plain text (`standard` / `command`).
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, Default)]
 pub enum LabKind {
-    /// A user project workspace.
     #[default]
     Standard,
-    /// The single, undeletable Lab that holds the Environment Overseer.
     Command,
 }
 
@@ -31,9 +28,7 @@ impl LabKind {
     }
 }
 
-/// Display name of the Command Lab.
 pub const COMMAND_LAB_NAME: &str = "Command Lab";
-/// Accent color of the Command Lab (amber), distinct from the Lab palette default.
 pub const COMMAND_LAB_ACCENT: [u8; 3] = [251, 191, 36];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -45,7 +40,6 @@ pub struct Lab {
     pub canvas_pos: [f32; 2],
     pub canvas_size: [f32; 2],
     pub accent_color: [u8; 3],
-    /// Empty means show all enabled/discovered MCPs relevant to agents in this lab.
     pub pinned_mcps: Vec<String>,
     pub notes: String,
     pub created_at: DateTime<Utc>,
@@ -53,8 +47,6 @@ pub struct Lab {
     pub collapsed: bool,
     #[serde(default)]
     pub kind: LabKind,
-    /// Per-Lab override of the Lab Overseer auto-watch setting.
-    /// `None` follows the global default.
     #[serde(default)]
     pub auto_watch: Option<bool>,
 }
@@ -78,7 +70,6 @@ impl Lab {
         }
     }
 
-    /// A new Command Lab rooted at the overseer data folder.
     pub fn new_command_lab(root_path: PathBuf, canvas_pos: [f32; 2]) -> Self {
         let mut lab = Self::new(COMMAND_LAB_NAME, root_path, canvas_pos);
         lab.kind = LabKind::Command;
@@ -91,8 +82,6 @@ impl Lab {
         self.kind == LabKind::Command
     }
 
-    /// Whether this Lab's overseer watches its workers on its own: the Lab's
-    /// override, else the global default. Never for the Command Lab.
     pub fn effective_auto_watch(&self, global_default: bool) -> bool {
         !self.is_command() && self.auto_watch.unwrap_or(global_default)
     }
@@ -113,7 +102,6 @@ pub enum LinkKind {
     Manual,
     SharedFolder,
     WorkflowHandoff,
-    /// Command Lab to a Standard Lab. Derived on the canvas only, never stored.
     Overseer,
 }
 
@@ -135,7 +123,6 @@ pub struct LabLink {
     pub to_lab_id: Uuid,
     pub kind: LinkKind,
     pub label: String,
-    /// When true, agents in `from_lab_id` automatically get `to_lab_id`'s root folder via `--add-dir`.
     pub share_workspace_dir: bool,
 }
 
@@ -204,8 +191,6 @@ pub enum StationKind {
     ToolTerminal,
     ToolWeb,
     ToolGit,
-    /// Overseer station: the console in the Command Lab, the overseer desk in
-    /// a Standard Lab. Overseers idle here.
     Command,
 }
 

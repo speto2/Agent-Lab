@@ -1,0 +1,11 @@
+# Architecture Decision Records
+
+Non-obvious architectural and behavioral decisions extracted from code comments and design choices in Agent Lab.
+
+| ADR | Title | Area |
+|---|---|---|
+| [0001](0001-sqlite-schema-migrations.md) | Append-only SQLite schema migrations via `PRAGMA user_version` | `src/db/store.rs` |
+| [0002](0002-overseer-hierarchy-and-startup-invariants.md) | Overseer hierarchy, startup ordering, and derived conduits | `src/main.rs`, `src/db/store.rs`, `src/model/lab.rs`, `src/sim/world.rs` |
+| [0003](0003-agent-memory-retention-and-legacy-import.md) | Agent memory auto-pruning scope and legacy file migration | `src/db/store.rs`, `src/model/agent.rs` |
+| [0004](0004-agy-deferred-persona-header.md) | Deferred `[System Persona & Instructions]` header for `agy` | `src/db/store.rs` |
+| [0005](0005-fixed-ring-agent-layout-and-station-resolution.md) | Fixed concentric ring layout and station resolution | `src/sim/world.rs`, `src/model/chat.rs` |

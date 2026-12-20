@@ -12,8 +12,6 @@ pub struct TurnUsage {
     pub cache_read_tokens: u64,
     #[serde(default)]
     pub cache_creation_tokens: u64,
-    /// Single-call live context size (input + cache_read + cache_creation)
-    /// from the last assistant/step event in the turn, when reported.
     #[serde(default)]
     pub context_tokens: u64,
     pub total_tokens: u64,
