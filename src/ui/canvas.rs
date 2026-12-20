@@ -1021,6 +1021,17 @@ pub fn show_world_canvas(
                 }
             }
 
+            let sat_tooltip = crate::ui::sub_agents::draw_sub_agent_orbits(
+                &painter,
+                camera,
+                rect,
+                lab,
+                &lab_agents,
+                sim,
+                &pal,
+                lab_pointer,
+            );
+
             // Draw Agent Avatars inside this Lab
             for agent in &lab_agents {
                 let sim_state = sim.agents.get(&agent.id);
@@ -1112,6 +1123,9 @@ pub fn show_world_canvas(
                         consumed_click = true;
                     }
                 }
+            }
+            if hover_tooltip.is_none() {
+                hover_tooltip = sat_tooltip;
             }
         }
 
@@ -2230,7 +2244,7 @@ fn draw_live_edge(
     }
 }
 
-fn draw_dashed_line(
+pub(crate) fn draw_dashed_line(
     painter: &egui::Painter,
     from: Pos2,
     to: Pos2,

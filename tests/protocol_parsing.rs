@@ -1,9 +1,9 @@
 use agent_lab::model::{McpStatus, Provider, StationKind};
 use agent_lab::runtime::protocol::{
-    classify_tool_station, extract_skill_name, parse_agy_mcp_list, parse_agy_models_output,
-    parse_agy_usage_json, parse_claude_history_jsonl_as_of, parse_claude_mcp_list,
-    parse_claude_stats_json_as_of, parse_git_status_porcelain, parse_stream_json_line,
-    summarize_tool_call, ParsedStreamItem,
+    classify_tool_station, extract_skill_name, extract_subagent_spawns, parse_agy_mcp_list,
+    parse_agy_models_output, parse_agy_usage_json, parse_claude_history_jsonl_as_of,
+    parse_claude_mcp_list, parse_claude_stats_json_as_of, parse_git_status_porcelain,
+    parse_stream_json_line, summarize_tool_call, ParsedStreamItem, SubAgentSpawn,
 };
 use chrono::NaiveDate;
 use serde_json::json;
@@ -501,4 +501,203 @@ fn parses_cache_creation_and_per_call_context_tokens() {
     assert!(!parse_stream_json_line(agy_active)
         .iter()
         .any(|i| matches!(i, ParsedStreamItem::ContextTokens(_))));
+}
+
+#[test]
+fn extract_subagent_spawns_matches_agent_and_task_case_insensitively() {
+    for name in ["Agent", "agent", "AGENT", "Task", "task", "TASK"] {
+        let args = json!({
+            "description": "Audit parser",
+            "subagent_type": "Explore"
+        });
+        let spawns = extract_subagent_spawns("call-1", name, Some(&args));
+        assert_eq!(
+            spawns,
+            vec![SubAgentSpawn {
+                key: "call-1".to_string(),
+                label: "Audit parser".to_string(),
+                kind: "Explore".to_string(),
+                background: false,
+            }]
+        );
+    }
+}
+
+#[test]
+fn extract_subagent_spawns_ignores_other_tools() {
+    let args = json!({ "description": "ignored" });
+    for name in ["Read", "Bash", "Skill", "mcp__github__list_prs"] {
+        assert!(extract_subagent_spawns("call-x", name, Some(&args)).is_empty());
+    }
+}
+
+#[test]
+fn extract_subagent_spawns_label_falls_back_description_then_type_then_default() {
+    let with_desc = json!({ "description": "  Find files  ", "subagent_type": "Explore" });
+    assert_eq!(
+        extract_subagent_spawns("c1", "Agent", Some(&with_desc))[0].label,
+        "Find files"
+    );
+
+    let blank_desc = json!({ "description": "   ", "subagent_type": "  Explore  " });
+    let s = &extract_subagent_spawns("c2", "Agent", Some(&blank_desc))[0];
+    assert_eq!(s.label, "Explore");
+    assert_eq!(s.kind, "Explore");
+
+    let empty = json!({});
+    let s = &extract_subagent_spawns("c3", "Agent", Some(&empty))[0];
+    assert_eq!(s.label, "sub-agent");
+    assert_eq!(s.kind, "");
+
+    let none_s = &extract_subagent_spawns("c4", "Agent", None)[0];
+    assert_eq!(none_s.label, "sub-agent");
+    assert_eq!(none_s.kind, "");
+}
+
+#[test]
+fn extract_subagent_spawns_reads_run_in_background() {
+    let bg = json!({ "description": "Bg job", "run_in_background": true });
+    assert!(extract_subagent_spawns("c1", "Agent", Some(&bg))[0].background);
+
+    let fg = json!({ "description": "Fg job", "run_in_background": false });
+    assert!(!extract_subagent_spawns("c2", "Agent", Some(&fg))[0].background);
+}
+
+#[test]
+fn parses_claude_subagent_fixtures() {
+    let single = include_str!("fixtures/sub_agents/claude_single_agent.ndjson");
+    let items: Vec<ParsedStreamItem> = single.lines().flat_map(parse_stream_json_line).collect();
+    let agent_calls: Vec<SubAgentSpawn> = items
+        .iter()
+        .filter_map(|i| match i {
+            ParsedStreamItem::ToolUse { id, name, args } => {
+                Some(extract_subagent_spawns(id, name, args.as_ref()))
+            }
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert_eq!(agent_calls.len(), 2);
+    assert_eq!(agent_calls[0].key, "toolu_agent_single_1");
+    assert_eq!(agent_calls[0].label, "sub-agent");
+    assert_eq!(agent_calls[1].key, "toolu_agent_single_1");
+    assert_eq!(agent_calls[1].label, "List Cargo.toml files");
+    assert_eq!(agent_calls[1].kind, "Explore");
+    assert!(!agent_calls[1].background);
+
+    let parallel = include_str!("fixtures/sub_agents/claude_parallel_agents.ndjson");
+    let par_keys: Vec<String> = parallel
+        .lines()
+        .flat_map(parse_stream_json_line)
+        .filter_map(|i| match i {
+            ParsedStreamItem::ToolUse { id, name, args } => {
+                let s = extract_subagent_spawns(&id, &name, args.as_ref());
+                s.into_iter().next().map(|x| x.key)
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(par_keys.contains(&"toolu_agent_par_1".to_string()));
+    assert!(par_keys.contains(&"toolu_agent_par_2".to_string()));
+
+    let background = include_str!("fixtures/sub_agents/claude_background_agent.ndjson");
+    let bg_items: Vec<ParsedStreamItem> = background
+        .lines()
+        .flat_map(parse_stream_json_line)
+        .collect();
+    assert!(bg_items.iter().any(
+        |i| matches!(i, ParsedStreamItem::SubAgentBackgrounded(id) if id == "toolu_agent_bg_1")
+    ));
+
+    let auto_bg = include_str!("fixtures/sub_agents/claude_auto_background_agent.ndjson");
+    let auto_bg_items: Vec<ParsedStreamItem> =
+        auto_bg.lines().flat_map(parse_stream_json_line).collect();
+    let auto_spawns: Vec<SubAgentSpawn> = auto_bg_items
+        .iter()
+        .filter_map(|i| match i {
+            ParsedStreamItem::ToolUse { id, name, args } => {
+                Some(extract_subagent_spawns(id, name, args.as_ref()))
+            }
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert_eq!(auto_spawns.len(), 2);
+    assert!(!auto_spawns[1].background);
+    let bg_idx = auto_bg_items.iter().position(
+        |i| matches!(i, ParsedStreamItem::SubAgentBackgrounded(id) if id == "toolu_agent_autobg_1"),
+    );
+    let res_idx = auto_bg_items.iter().position(
+        |i| matches!(i, ParsedStreamItem::ToolResult { id, .. } if id == "toolu_agent_autobg_1"),
+    );
+    assert!(bg_idx.is_some() && res_idx.is_some() && bg_idx.unwrap() < res_idx.unwrap());
+}
+
+#[test]
+fn parses_agy_subagent_fixtures_with_stable_index_keys() {
+    let single = include_str!("fixtures/sub_agents/agy_single_subagent.ndjson");
+    let active_and_done: Vec<Vec<SubAgentSpawn>> = single
+        .lines()
+        .flat_map(parse_stream_json_line)
+        .filter_map(|i| match i {
+            ParsedStreamItem::SubAgents { id, spawns } => {
+                assert_eq!(id, "step-3");
+                Some(spawns)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(active_and_done.len(), 2);
+    assert_eq!(active_and_done[0], active_and_done[1]);
+    assert_eq!(
+        active_and_done[0],
+        vec![SubAgentSpawn {
+            key: "step-3:0".to_string(),
+            label: "Workspace Researcher".to_string(),
+            kind: "research".to_string(),
+            background: true,
+        }]
+    );
+
+    let parallel = include_str!("fixtures/sub_agents/agy_parallel_subagents.ndjson");
+    let par_spawns: Vec<SubAgentSpawn> = parallel
+        .lines()
+        .flat_map(parse_stream_json_line)
+        .filter_map(|i| match i {
+            ParsedStreamItem::SubAgents { spawns, .. } => Some(spawns),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert_eq!(par_spawns.len(), 4);
+    assert_eq!(par_spawns[0].key, "step-3:0");
+    assert_eq!(par_spawns[1].key, "step-3:0");
+    assert_eq!(par_spawns[2].key, "step-4:0");
+    assert_eq!(par_spawns[3].key, "step-4:0");
+
+    let multi = r#"{"event":"step_update","step_update":{"conversation_id":"c1","step_index":7,"step_type":"subagent","state":"DONE","subagent_info":{"subagents":[{"type_name":"research","role":"A","conversation_id":"u1"},{"type_name":"coder","role":""}]}}}"#;
+    let items = parse_stream_json_line(multi);
+    let spawns = items
+        .iter()
+        .find_map(|i| match i {
+            ParsedStreamItem::SubAgents { id, spawns } if id == "step-7" => Some(spawns.clone()),
+            _ => None,
+        })
+        .expect("multi subagent_info yields SubAgents");
+    assert_eq!(spawns.len(), 2);
+    assert_eq!(spawns[0].key, "step-7:0");
+    assert_eq!(spawns[0].label, "A");
+    assert_eq!(spawns[0].kind, "research");
+    assert_eq!(spawns[1].key, "step-7:1");
+    assert_eq!(spawns[1].label, "coder");
+    assert_eq!(spawns[1].kind, "coder");
+}
+
+#[test]
+fn agy_step_without_subagent_info_yields_no_subagents_item() {
+    let line = r#"{"event":"step_update","step_update":{"conversation_id":"c1","step_index":2,"step_type":"tool","state":"ACTIVE","tool_name":"read_file","tool_info":{"name":"read_file","parameters":{"Path":"Cargo.toml"}}}}"#;
+    let items = parse_stream_json_line(line);
+    assert!(!items
+        .iter()
+        .any(|i| matches!(i, ParsedStreamItem::SubAgents { .. })));
 }

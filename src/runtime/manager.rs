@@ -111,6 +111,20 @@ pub struct RuntimeHandle {
 }
 
 impl RuntimeHandle {
+    #[cfg(test)]
+    pub fn for_test() -> (Self, mpsc::UnboundedSender<RuntimeEvent>) {
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let (event_tx, event_rx) = mpsc::unbounded_channel();
+        (
+            Self {
+                cmd_tx,
+                event_rx,
+                repaint_ctx: Arc::new(Mutex::new(None)),
+            },
+            event_tx,
+        )
+    }
+
     pub fn set_repaint_ctx(&self, ctx: eframe::egui::Context) {
         if let Ok(mut guard) = self.repaint_ctx.lock() {
             *guard = Some(ctx);
