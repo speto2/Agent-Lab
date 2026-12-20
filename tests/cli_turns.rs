@@ -314,6 +314,22 @@ EOF2
 {"type":"result","subtype":"success","is_error":false,"result":"done"}
 EOF3
     exit 0 ;;
+  SUBAGENT_DUP)
+    cat <<'EOF4'
+{"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"tool_use","id":"toolu_sub_1","name":"Agent","input":{}}}}
+{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_sub_1","name":"Agent","input":{"description":"List Cargo.toml","subagent_type":"Explore","run_in_background":false}}]}}
+{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_sub_1","name":"Agent","input":{"description":"List Cargo.toml","subagent_type":"Explore","run_in_background":false}}]}}
+{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_sub_1","is_error":false,"content":"ok"}]}}
+{"type":"result","subtype":"success","is_error":false,"result":"done"}
+EOF4
+    exit 0 ;;
+  SUBAGENT_AUTOBG)
+    cat <<'EOF5'
+{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_sub_bg","name":"Agent","input":{"description":"Auto bg task","subagent_type":"Explore"}}]}}
+{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_sub_bg","is_error":false,"content":"Async launched"}]},"tool_use_result":{"isAsync":true,"status":"async_launched","agentId":"a1"}}
+{"type":"result","subtype":"success","is_error":false,"result":"done"}
+EOF5
+    exit 0 ;;
   ENVCHECK:*)
     tag="${last#ENVCHECK:}"
     printf '%s' "${CLAUDE_CODE_AUTO_COMPACT_WINDOW:-UNSET}" > "$(dirname "$0")/claude.${tag}.env"
@@ -362,6 +378,12 @@ case "$last" in
     echo '{"event":"step_update","step_update":{"conversation_id":"conv-big-1","step_index":2,"state":"ACTIVE","step_type":"agent_response","text_delta":"Big reply."}}'
     echo '{"event":"step_update","step_update":{"conversation_id":"conv-big-1","step_index":2,"state":"DONE","step_type":"agent_response","usage":{"input_tokens":20000,"cache_read_tokens":400000,"total_tokens":20000}}}'
     echo '{"event":"result","result":{"conversation_id":"conv-big-1","status":"SUCCESS","response":"Big reply.","duration_seconds":0.2,"usage":{"input_tokens":20000,"output_tokens":10,"total_tokens":20010}}}'
+    exit 0 ;;
+  *SUBAGENT_AGY*)
+    echo '{"event":"init","conversation_id":"conv-sub-1","init":{"cwd":".","tools":[]}}'
+    echo '{"event":"step_update","step_update":{"conversation_id":"conv-sub-1","step_index":3,"state":"ACTIVE","step_type":"subagent","tool_name":"invoke_subagent","subagent_info":{"subagents":[{"type_name":"research","role":"Workspace Researcher"}]}}}'
+    echo '{"event":"step_update","step_update":{"conversation_id":"conv-sub-1","step_index":3,"state":"DONE","step_type":"subagent","tool_name":"invoke_subagent","subagent_info":{"subagents":[{"type_name":"research","role":"Workspace Researcher","conversation_id":"conv-child-1"}]}}}'
+    echo '{"event":"result","result":{"conversation_id":"conv-sub-1","status":"SUCCESS","response":"done","duration_seconds":0.2}}'
     exit 0 ;;
 esac
 printf '%s\0' "$@" > "$(dirname "$0")/agy.args"
@@ -1236,5 +1258,97 @@ fn runtime_backs_off_after_failed_agy_compaction() {
     assert_eq!(
         attempts, 1,
         "second turn during cooldown must skip retrying /compact"
+    );
+}
+
+#[tokio::test]
+async fn claude_subagent_spawns_refine_and_deduplicate_and_upgrade_auto_background() {
+    fake_bin_dir();
+    let mut req = request(Provider::Claude, scratch_dir("claude-subagent-dup"));
+    req.prompt = "SUBAGENT_DUP".into();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (_cancel_tx, cancel_rx) = oneshot::channel();
+    run_claude_turn(req, tx, cancel_rx).await.expect("turn ok");
+
+    let spawns: Vec<(String, String, String, bool)> = drain(&mut rx)
+        .into_iter()
+        .filter_map(|e| match e {
+            RuntimeEvent::SubAgentSpawned {
+                key,
+                label,
+                kind,
+                background,
+                ..
+            } => Some((key, label, kind, background)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(spawns.len(), 2, "{spawns:?}");
+    assert_eq!(spawns[0].0, "toolu_sub_1");
+    assert_eq!(spawns[0].1, "sub-agent");
+    assert_eq!(spawns[1].0, "toolu_sub_1");
+    assert_eq!(spawns[1].1, "List Cargo.toml");
+    assert_eq!(spawns[1].2, "Explore");
+    assert!(!spawns[1].3);
+
+    let mut req = request(Provider::Claude, scratch_dir("claude-subagent-autobg"));
+    req.prompt = "SUBAGENT_AUTOBG".into();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (_cancel_tx, cancel_rx) = oneshot::channel();
+    run_claude_turn(req, tx, cancel_rx).await.expect("turn ok");
+
+    let events = drain(&mut rx);
+    let bg_pos = events.iter().position(|e| {
+        matches!(
+            e,
+            RuntimeEvent::SubAgentSpawned {
+                key,
+                background: true,
+                ..
+            } if key == "toolu_sub_bg"
+        )
+    });
+    let fin_pos = events.iter().position(|e| {
+        matches!(
+            e,
+            RuntimeEvent::ToolFinished { call_id, .. } if call_id == "toolu_sub_bg"
+        )
+    });
+    assert!(
+        bg_pos.is_some() && fin_pos.is_some() && bg_pos.unwrap() < fin_pos.unwrap(),
+        "auto-background upgrade must precede ToolFinished: {events:?}"
+    );
+}
+
+#[tokio::test]
+async fn agy_active_and_done_subagent_step_emits_one_spawn() {
+    fake_bin_dir();
+    let mut req = request(Provider::Agy, scratch_dir("agy-subagent-dedup"));
+    req.prompt = "SUBAGENT_AGY".into();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (_cancel_tx, cancel_rx) = oneshot::channel();
+    run_agy_turn(req, tx, cancel_rx).await.expect("turn ok");
+
+    let spawns: Vec<(String, String, String, bool)> = drain(&mut rx)
+        .into_iter()
+        .filter_map(|e| match e {
+            RuntimeEvent::SubAgentSpawned {
+                key,
+                label,
+                kind,
+                background,
+                ..
+            } => Some((key, label, kind, background)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        spawns,
+        vec![(
+            "step-3:0".to_string(),
+            "Workspace Researcher".to_string(),
+            "research".to_string(),
+            true,
+        )]
     );
 }

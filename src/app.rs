@@ -97,6 +97,7 @@ pub fn runtime_event_agent(ev: &RuntimeEvent) -> Option<Uuid> {
         | RuntimeEvent::TextDelta { agent_id, .. }
         | RuntimeEvent::ToolStarted { agent_id, .. }
         | RuntimeEvent::ToolFinished { agent_id, .. }
+        | RuntimeEvent::SubAgentSpawned { agent_id, .. }
         | RuntimeEvent::PermissionBlocked { agent_id, .. }
         | RuntimeEvent::TurnCompleted { agent_id, .. }
         | RuntimeEvent::TurnFailed { agent_id, .. }
@@ -872,6 +873,33 @@ impl AgentLabApp {
                         None,
                     );
                 }
+                RuntimeEvent::SubAgentSpawned {
+                    agent_id,
+                    key,
+                    label,
+                    kind,
+                    background,
+                } => match self.sim.record_subagent_spawned(
+                    agent_id,
+                    key,
+                    label.clone(),
+                    kind,
+                    background,
+                ) {
+                    None => self.push_activity(agent_id, "SUBAGENT", label, None),
+                    Some(old_label) => {
+                        if old_label != label {
+                            let log = self.activities.entry(agent_id).or_default();
+                            if let Some(entry) = log
+                                .iter_mut()
+                                .rev()
+                                .find(|e| e.kind == "SUBAGENT" && e.detail == old_label)
+                            {
+                                entry.detail = label;
+                            }
+                        }
+                    }
+                },
                 RuntimeEvent::PermissionBlocked {
                     agent_id,
                     reason,
@@ -1157,6 +1185,7 @@ impl AgentLabApp {
         self.usage_stats.remove(&agent_id);
         self.sim.agents.remove(&agent_id);
         self.sim.agent_chips.remove(&agent_id);
+        self.sim.sub_agents.remove(&agent_id);
         self.sim.turn_started_at.remove(&agent_id);
         self.dispatch_guard.forget(agent_id);
         self.pending_feedback.remove(&agent_id);
@@ -2567,5 +2596,59 @@ impl eframe::App for AgentLabApp {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn subagent_stream_start_then_populated_upsert_updates_single_activity_entry() {
+        let store = Store::open_in_memory().unwrap();
+        let lab = Lab::new("Test Lab", PathBuf::from("/tmp/test-lab"), [0.0, 0.0]);
+        let agent = AgentConfig::new(lab.id, "Worker", "Eng", crate::model::Provider::Claude);
+        let agent_id = agent.id;
+        store.upsert_lab(&lab).unwrap();
+        store.upsert_agent(&agent).unwrap();
+
+        let (runtime, event_tx) = RuntimeHandle::for_test();
+        let mut app = AgentLabApp::new(store, runtime, false, PathBuf::from("/tmp/overseer-test"));
+
+        event_tx
+            .send(RuntimeEvent::SubAgentSpawned {
+                agent_id,
+                key: "toolu_1".to_string(),
+                label: "sub-agent".to_string(),
+                kind: String::new(),
+                background: false,
+            })
+            .unwrap();
+        event_tx
+            .send(RuntimeEvent::SubAgentSpawned {
+                agent_id,
+                key: "toolu_1".to_string(),
+                label: "List Cargo.toml files".to_string(),
+                kind: "Explore".to_string(),
+                background: false,
+            })
+            .unwrap();
+
+        app.drain_runtime_events();
+
+        let sats = app.sim.sub_agents.get(&agent_id).unwrap();
+        assert_eq!(sats.len(), 1);
+        assert_eq!(sats[0].label, "List Cargo.toml files");
+        assert_eq!(sats[0].kind, "Explore");
+
+        let sub_entries: Vec<&ActivityEntry> = app
+            .activities
+            .get(&agent_id)
+            .unwrap()
+            .iter()
+            .filter(|e| e.kind == "SUBAGENT")
+            .collect();
+        assert_eq!(sub_entries.len(), 1);
+        assert_eq!(sub_entries[0].detail, "List Cargo.toml files");
     }
 }

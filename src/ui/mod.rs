@@ -6,6 +6,7 @@ pub mod persona_dialog;
 pub mod settings_panel;
 pub mod sidebar;
 pub mod slash_popup;
+pub mod sub_agents;
 pub mod terminal_view;
 pub mod theme;
 pub mod top_bar;

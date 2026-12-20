@@ -589,6 +589,14 @@ fn runtime_events_are_attributed_to_their_agent() {
         error: "cancelled".to_string(),
     };
     assert_eq!(runtime_event_agent(&ev), Some(id));
+    let sub = RuntimeEvent::SubAgentSpawned {
+        agent_id: id,
+        key: "toolu_1".to_string(),
+        label: "Audit".to_string(),
+        kind: "Explore".to_string(),
+        background: false,
+    };
+    assert_eq!(runtime_event_agent(&sub), Some(id));
     let global = RuntimeEvent::ClaudeRateLimitUpdated(ClaudeRateLimitWindow {
         window: "five_hour".to_string(),
         utilization: 0.1,
@@ -2472,4 +2480,222 @@ fn settings_workspace_tab_renders_sessions_and_tokens_section() {
     assert!(joined.contains("Idle session reset"), "got: {joined}");
     assert!(joined.contains("Auto-compact"), "got: {joined}");
     assert!(joined.contains("Max handoff chain depth"), "got: {joined}");
+}
+
+#[test]
+fn canvas_renders_sub_agent_satellites_across_zoom_levels() {
+    let _theme = theme_guard();
+    let ctx = egui::Context::default();
+    theme::apply_theme(&ctx, &ThemeConfig::default());
+
+    let cmd = Lab::new_command_lab(PathBuf::from("/tmp/cmd"), [40.0, 40.0]);
+    let eo = AgentConfig::new_env_overseer(cmd.id, Provider::Claude);
+    let std_lab = Lab::new("Std Lab", PathBuf::from("/tmp/std"), [640.0, 40.0]);
+    let worker = AgentConfig::new(std_lab.id, "Worker", "Eng", Provider::Agy);
+    let agents = vec![eo.clone(), worker.clone()];
+    let statuses = HashMap::from([
+        (eo.id, AgentStatus::Thinking),
+        (worker.id, AgentStatus::Thinking),
+    ]);
+
+    let mut base_sim = WorldSim::default();
+    base_sim.step(0.05, &[cmd.clone(), std_lab.clone()], &agents, &statuses);
+    let base_eo_pos = base_sim.agents[&eo.id].local_pos;
+    let base_worker_pos = base_sim.agents[&worker.id].local_pos;
+
+    for count in [0usize, 1, 6, 9] {
+        let mut sim = WorldSim::default();
+        for i in 0..count {
+            sim.record_subagent_spawned(
+                worker.id,
+                format!("w-{i}"),
+                format!("Task {i}"),
+                "Explore".into(),
+                false,
+            );
+        }
+        if count > 0 {
+            sim.record_subagent_spawned(
+                eo.id,
+                "eo-0".into(),
+                "git-preflight".into(),
+                "Explore".into(),
+                false,
+            );
+        }
+        sim.step(0.05, &[cmd.clone(), std_lab.clone()], &agents, &statuses);
+        assert_eq!(sim.agents[&eo.id].local_pos, base_eo_pos);
+        assert_eq!(sim.agents[&worker.id].local_pos, base_worker_pos);
+
+        for collapsed in [false, true] {
+            let mut labs = vec![cmd.clone(), std_lab.clone()];
+            labs[1].collapsed = collapsed;
+            let mut camera = CanvasCamera::default();
+            let mut interaction = CanvasInteraction::default();
+
+            for zoom in [0.35_f32, 0.55, 1.0, 1.5, 2.0] {
+                camera.zoom = zoom;
+                let raw_input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1400.0, 860.0),
+                    )),
+                    ..Default::default()
+                };
+                let full_output = ctx.run(raw_input, |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE.fill(theme::palette().bg_canvas))
+                        .show(ctx, |ui| {
+                            let _ = show_world_canvas(
+                                ui,
+                                &mut camera,
+                                &mut interaction,
+                                &mut labs,
+                                &agents,
+                                &statuses,
+                                &[],
+                                &[],
+                                &[],
+                                &sim,
+                                &[],
+                                CanvasTelemetry::default(),
+                            );
+                        });
+                });
+
+                if count == 9 && !collapsed && (zoom - 1.0).abs() < 0.01 {
+                    let texts = rendered_texts(&full_output.shapes);
+                    assert!(
+                        texts.iter().any(|t| t == "+3"),
+                        "expected +3 overflow badge in {texts:?}"
+                    );
+                }
+
+                let clipped = ctx.tessellate(full_output.shapes, full_output.pixels_per_point);
+                assert!(!clipped.is_empty());
+                for prim in clipped {
+                    assert!(prim.clip_rect.is_finite());
+                    if let egui::epaint::Primitive::Mesh(mesh) = prim.primitive {
+                        for v in &mesh.vertices {
+                            assert!(v.pos.x.is_finite() && v.pos.y.is_finite());
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn agy_active_and_done_fixture_yields_one_satellite_and_one_activity() {
+    use agent_lab::runtime::protocol::{parse_stream_json_line, ParsedStreamItem};
+
+    let fixture = include_str!("fixtures/sub_agents/agy_single_subagent.ndjson");
+    let mut sim = WorldSim::default();
+    let agent_id = uuid::Uuid::new_v4();
+    let mut activities = 0usize;
+
+    for line in fixture.lines() {
+        for item in parse_stream_json_line(line) {
+            if let ParsedStreamItem::SubAgents { spawns, .. } = item {
+                for spawn in spawns {
+                    if sim
+                        .record_subagent_spawned(
+                            agent_id,
+                            spawn.key,
+                            spawn.label,
+                            spawn.kind,
+                            spawn.background,
+                        )
+                        .is_none()
+                    {
+                        activities += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    assert_eq!(sim.sub_agents[&agent_id].len(), 1);
+    assert_eq!(activities, 1);
+}
+
+#[test]
+fn canvas_renders_fading_finished_sub_agent_satellites() {
+    let _theme = theme_guard();
+    let ctx = egui::Context::default();
+    theme::apply_theme(&ctx, &ThemeConfig::default());
+
+    let lab = Lab::new("Fade Lab", PathBuf::from("/tmp/fade"), [40.0, 40.0]);
+    let worker = AgentConfig::new(lab.id, "Worker", "Eng", Provider::Claude);
+    let agents = vec![worker.clone()];
+    let statuses = HashMap::from([(worker.id, AgentStatus::Thinking)]);
+
+    let mut sim = WorldSim {
+        elapsed: 1.0,
+        ..Default::default()
+    };
+    sim.record_subagent_spawned(
+        worker.id,
+        "f1".into(),
+        "Finished task".into(),
+        "Explore".into(),
+        false,
+    );
+    sim.record_subagent_spawned(
+        worker.id,
+        "r1".into(),
+        "Running task".into(),
+        "Explore".into(),
+        false,
+    );
+    sim.elapsed = 2.0;
+    sim.record_tool_finished(worker.id, "f1");
+    sim.elapsed = 3.25;
+    sim.step(0.05, std::slice::from_ref(&lab), &agents, &statuses);
+
+    let mut labs = vec![lab];
+    let mut camera = CanvasCamera {
+        zoom: 1.0,
+        ..Default::default()
+    };
+    let mut interaction = CanvasInteraction::default();
+    let raw_input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1400.0, 860.0),
+        )),
+        ..Default::default()
+    };
+    let full_output = ctx.run(raw_input, |ctx| {
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(theme::palette().bg_canvas))
+            .show(ctx, |ui| {
+                let _ = show_world_canvas(
+                    ui,
+                    &mut camera,
+                    &mut interaction,
+                    &mut labs,
+                    &agents,
+                    &statuses,
+                    &[],
+                    &[],
+                    &[],
+                    &sim,
+                    &[],
+                    CanvasTelemetry::default(),
+                );
+            });
+    });
+
+    let clipped = ctx.tessellate(full_output.shapes, full_output.pixels_per_point);
+    assert!(!clipped.is_empty());
+    for prim in clipped {
+        assert!(prim.clip_rect.is_finite());
+        if let egui::epaint::Primitive::Mesh(mesh) = prim.primitive {
+            for v in &mesh.vertices {
+                assert!(v.pos.x.is_finite() && v.pos.y.is_finite());
+            }
+        }
+    }
 }

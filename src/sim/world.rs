@@ -84,6 +84,44 @@ fn clean_tool_chip_label(tool_name: &str) -> String {
     }
 }
 
+pub const SUB_AGENT_FADE_SECS: f32 = 2.5;
+pub const SUB_AGENT_MAX_VISIBLE: usize = 6;
+pub const SUB_AGENT_ORBIT_RADIUS: f32 = 28.0;
+pub const SUB_AGENT_OMEGA: f32 = 0.9;
+
+#[derive(Debug, Clone)]
+pub struct SubAgentSim {
+    pub key: String,
+    pub label: String,
+    pub kind: String,
+    pub spawned_at: f32,
+    pub finished_at: Option<f32>,
+    pub defer_finish_to_turn_end: bool,
+}
+
+pub fn sub_agent_orbit_angle(slot: usize, visible: usize, elapsed: f32) -> f32 {
+    let n = visible.max(1) as f32;
+    std::f32::consts::TAU * (slot as f32) / n + elapsed * SUB_AGENT_OMEGA
+}
+
+pub fn sub_agent_orbit_offset(slot: usize, visible: usize, elapsed: f32) -> [f32; 2] {
+    let a = sub_agent_orbit_angle(slot, visible, elapsed);
+    [
+        a.cos() * SUB_AGENT_ORBIT_RADIUS,
+        a.sin() * SUB_AGENT_ORBIT_RADIUS,
+    ]
+}
+
+pub fn sorted_sub_agents(sats: &[SubAgentSim]) -> Vec<&SubAgentSim> {
+    let mut ordered: Vec<&SubAgentSim> = sats.iter().collect();
+    ordered.sort_by(|a, b| {
+        a.spawned_at
+            .total_cmp(&b.spawned_at)
+            .then_with(|| a.key.cmp(&b.key))
+    });
+    ordered
+}
+
 pub struct WorldSim {
     pub agents: HashMap<Uuid, AgentSimState>,
     pub packets: Vec<HandoffPacket>,
@@ -91,6 +129,7 @@ pub struct WorldSim {
     pub agent_chips: HashMap<Uuid, Vec<ActivityChip>>,
     pub station_heat: HashMap<(Uuid, String), StationHeat>,
     pub turn_started_at: HashMap<Uuid, f32>,
+    pub sub_agents: HashMap<Uuid, Vec<SubAgentSim>>,
 }
 
 impl Default for WorldSim {
@@ -102,6 +141,7 @@ impl Default for WorldSim {
             agent_chips: HashMap::new(),
             station_heat: HashMap::new(),
             turn_started_at: HashMap::new(),
+            sub_agents: HashMap::new(),
         }
     }
 }
@@ -120,6 +160,48 @@ impl WorldSim {
                     }
                 }
             }
+            if let Some(sats) = self.sub_agents.get_mut(&agent_id) {
+                for sat in sats {
+                    if sat.finished_at.is_none() {
+                        sat.finished_at = Some(self.elapsed);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn record_subagent_spawned(
+        &mut self,
+        agent_id: Uuid,
+        key: String,
+        label: String,
+        kind: String,
+        background: bool,
+    ) -> Option<String> {
+        let sats = self.sub_agents.entry(agent_id).or_default();
+        if let Some(existing) = sats.iter_mut().find(|s| s.key == key) {
+            if existing.finished_at.is_some() {
+                existing.label = label;
+                existing.kind = kind;
+                existing.spawned_at = self.elapsed;
+                existing.finished_at = None;
+                existing.defer_finish_to_turn_end = background;
+                return None;
+            }
+            let old_label = std::mem::replace(&mut existing.label, label);
+            existing.kind = kind;
+            existing.defer_finish_to_turn_end |= background;
+            Some(old_label)
+        } else {
+            sats.push(SubAgentSim {
+                key,
+                label,
+                kind,
+                spawned_at: self.elapsed,
+                finished_at: None,
+                defer_finish_to_turn_end: background,
+            });
+            None
         }
     }
 
@@ -198,6 +280,14 @@ impl WorldSim {
                 if chip.call_id == call_id {
                     chip.active = false;
                     chip.last_touched = self.elapsed;
+                }
+            }
+        }
+        if let Some(sats) = self.sub_agents.get_mut(&agent_id) {
+            for sat in sats {
+                if sat.key == call_id && !sat.defer_finish_to_turn_end && sat.finished_at.is_none()
+                {
+                    sat.finished_at = Some(self.elapsed);
                 }
             }
         }
@@ -303,6 +393,14 @@ impl WorldSim {
         }
         self.agent_chips.retain(|_, chips| !chips.is_empty());
 
+        for sats in self.sub_agents.values_mut() {
+            sats.retain(|s| {
+                s.finished_at
+                    .is_none_or(|t| (self.elapsed - t) <= SUB_AGENT_FADE_SECS)
+            });
+        }
+        self.sub_agents.retain(|_, sats| !sats.is_empty());
+
         let busy_labs: HashSet<Uuid> = agents
             .iter()
             .filter(|a| statuses.get(&a.id).is_some_and(|s| s.is_busy()))
@@ -343,6 +441,7 @@ impl WorldSim {
         self.agents.retain(|id, _| valid_ids.contains(id));
         self.agent_chips.retain(|id, _| valid_ids.contains(id));
         self.turn_started_at.retain(|id, _| valid_ids.contains(id));
+        self.sub_agents.retain(|id, _| valid_ids.contains(id));
     }
 }
 
@@ -1002,5 +1101,255 @@ mod tests {
 
         let pos = lab_agent_positions(&lab, &[&w]);
         assert_ne!(pos[0].1, center);
+    }
+
+    #[test]
+    fn spawn_creates_a_satellite_and_a_repeated_key_upserts() {
+        let mut sim = WorldSim {
+            elapsed: 1.0,
+            ..Default::default()
+        };
+        let agent_id = Uuid::new_v4();
+        assert!(sim
+            .record_subagent_spawned(
+                agent_id,
+                "k1".into(),
+                "sub-agent".into(),
+                String::new(),
+                false,
+            )
+            .is_none());
+        sim.elapsed = 2.5;
+        assert_eq!(
+            sim.record_subagent_spawned(
+                agent_id,
+                "k1".into(),
+                "Audit parser".into(),
+                "Explore".into(),
+                true,
+            ),
+            Some("sub-agent".to_string())
+        );
+        let sats = sim.sub_agents.get(&agent_id).unwrap();
+        assert_eq!(sats.len(), 1);
+        assert_eq!(sats[0].label, "Audit parser");
+        assert_eq!(sats[0].kind, "Explore");
+        assert_eq!(sats[0].spawned_at, 1.0);
+        assert!(sats[0].defer_finish_to_turn_end);
+        assert!(sats[0].finished_at.is_none());
+    }
+
+    #[test]
+    fn finish_marks_the_satellite_and_step_prunes_it_after_the_fade() {
+        let lab = Lab::new("A", PathBuf::from("/tmp/a"), [0.0, 0.0]);
+        let agent = AgentConfig::new(lab.id, "w", "", crate::model::Provider::Claude);
+        let statuses = HashMap::from([(agent.id, AgentStatus::Thinking)]);
+        let mut sim = WorldSim {
+            elapsed: 1.0,
+            ..Default::default()
+        };
+        sim.record_subagent_spawned(
+            agent.id,
+            "c1".into(),
+            "Task".into(),
+            "Explore".into(),
+            false,
+        );
+        sim.elapsed = 2.0;
+        sim.record_tool_finished(agent.id, "c1");
+        assert_eq!(sim.sub_agents[&agent.id][0].finished_at, Some(2.0));
+
+        for _ in 0..20 {
+            sim.step(
+                0.1,
+                std::slice::from_ref(&lab),
+                std::slice::from_ref(&agent),
+                &statuses,
+            );
+        }
+        assert!(sim.sub_agents.contains_key(&agent.id));
+
+        for _ in 0..10 {
+            sim.step(
+                0.1,
+                std::slice::from_ref(&lab),
+                std::slice::from_ref(&agent),
+                &statuses,
+            );
+        }
+        assert!(!sim.sub_agents.contains_key(&agent.id));
+    }
+
+    #[test]
+    fn background_satellite_ignores_an_early_tool_result_and_clears_when_the_agent_stops_being_busy(
+    ) {
+        let mut sim = WorldSim {
+            elapsed: 1.0,
+            ..Default::default()
+        };
+        let agent_id = Uuid::new_v4();
+        sim.record_subagent_spawned(agent_id, "bg1".into(), "Bg".into(), "Explore".into(), true);
+        sim.elapsed = 1.5;
+        sim.record_tool_finished(agent_id, "bg1");
+        assert!(sim.sub_agents[&agent_id][0].finished_at.is_none());
+
+        sim.elapsed = 4.0;
+        sim.record_status_changed(agent_id, &AgentStatus::Idle);
+        assert_eq!(sim.sub_agents[&agent_id][0].finished_at, Some(4.0));
+    }
+
+    #[test]
+    fn agent_going_idle_finishes_every_unfinished_satellite() {
+        let mut sim = WorldSim {
+            elapsed: 1.0,
+            ..Default::default()
+        };
+        let agent_id = Uuid::new_v4();
+        sim.record_subagent_spawned(agent_id, "a".into(), "A".into(), String::new(), false);
+        sim.record_subagent_spawned(agent_id, "b".into(), "B".into(), String::new(), true);
+        sim.elapsed = 2.0;
+        sim.record_tool_finished(agent_id, "a");
+        sim.elapsed = 5.0;
+        sim.record_status_changed(agent_id, &AgentStatus::Idle);
+        let sats = &sim.sub_agents[&agent_id];
+        assert_eq!(sats[0].finished_at, Some(2.0));
+        assert_eq!(sats[1].finished_at, Some(5.0));
+    }
+
+    #[test]
+    fn deleting_an_agent_drops_its_satellites() {
+        let lab = Lab::new("A", PathBuf::from("/tmp/a"), [0.0, 0.0]);
+        let agent = AgentConfig::new(lab.id, "w", "", crate::model::Provider::Claude);
+        let mut sim = WorldSim::default();
+        sim.record_subagent_spawned(agent.id, "k".into(), "K".into(), String::new(), false);
+        sim.step(0.05, &[lab], &[], &HashMap::new());
+        assert!(!sim.sub_agents.contains_key(&agent.id));
+    }
+
+    #[test]
+    fn satellites_do_not_change_agent_ring_positions() {
+        let lab = Lab::new("A", PathBuf::from("/tmp/a"), [0.0, 0.0]);
+        let a1 = AgentConfig::new(lab.id, "w1", "", crate::model::Provider::Claude);
+        let a2 = AgentConfig::new(lab.id, "w2", "", crate::model::Provider::Agy);
+        let agents = vec![a1.clone(), a2.clone()];
+        let statuses = HashMap::new();
+
+        let mut sim_without = WorldSim::default();
+        sim_without.step(0.05, std::slice::from_ref(&lab), &agents, &statuses);
+
+        let mut sim_with = WorldSim::default();
+        for i in 0..8 {
+            sim_with.record_subagent_spawned(
+                a1.id,
+                format!("k{i}"),
+                format!("S{i}"),
+                "Explore".into(),
+                false,
+            );
+        }
+        sim_with.step(0.05, &[lab], &agents, &statuses);
+
+        assert_eq!(sim_with.agents.len(), 2);
+        assert_eq!(
+            sim_with.agents[&a1.id].local_pos,
+            sim_without.agents[&a1.id].local_pos
+        );
+        assert_eq!(
+            sim_with.agents[&a2.id].local_pos,
+            sim_without.agents[&a2.id].local_pos
+        );
+    }
+
+    #[test]
+    fn orbit_angle_is_deterministic_and_evenly_spaced() {
+        let a0 = sub_agent_orbit_angle(0, 4, 2.0);
+        let a1 = sub_agent_orbit_angle(1, 4, 2.0);
+        let a2 = sub_agent_orbit_angle(2, 4, 2.0);
+        let a3 = sub_agent_orbit_angle(3, 4, 2.0);
+        assert_eq!(a0, sub_agent_orbit_angle(0, 4, 2.0));
+        let step = std::f32::consts::FRAC_PI_2;
+        assert!((a1 - a0 - step).abs() < 1e-5);
+        assert!((a2 - a1 - step).abs() < 1e-5);
+        assert!((a3 - a2 - step).abs() < 1e-5);
+
+        let o0 = sub_agent_orbit_offset(0, 4, 0.0);
+        assert!((o0[0] - SUB_AGENT_ORBIT_RADIUS).abs() < 1e-5);
+        assert!(o0[1].abs() < 1e-5);
+    }
+
+    #[test]
+    fn fading_satellites_keep_their_orbit_slot_until_pruned() {
+        let lab = Lab::new("A", PathBuf::from("/tmp/a"), [0.0, 0.0]);
+        let agent = AgentConfig::new(lab.id, "w", "", crate::model::Provider::Claude);
+        let statuses = HashMap::from([(agent.id, AgentStatus::Thinking)]);
+        let mut sim = WorldSim {
+            elapsed: 1.0,
+            ..Default::default()
+        };
+
+        sim.record_subagent_spawned(agent.id, "k1".into(), "First".into(), String::new(), false);
+        sim.elapsed = 2.0;
+        sim.record_subagent_spawned(agent.id, "k2".into(), "Second".into(), String::new(), false);
+        sim.elapsed = 3.0;
+        sim.record_tool_finished(agent.id, "k1");
+
+        sim.step(
+            0.1,
+            std::slice::from_ref(&lab),
+            std::slice::from_ref(&agent),
+            &statuses,
+        );
+        let ordered = sorted_sub_agents(&sim.sub_agents[&agent.id]);
+        assert_eq!(ordered.len(), 2);
+        assert_eq!(ordered[0].key, "k1");
+        assert_eq!(ordered[1].key, "k2");
+
+        for _ in 0..30 {
+            sim.step(
+                0.1,
+                std::slice::from_ref(&lab),
+                std::slice::from_ref(&agent),
+                &statuses,
+            );
+        }
+        let ordered = sorted_sub_agents(&sim.sub_agents[&agent.id]);
+        assert_eq!(ordered.len(), 1);
+        assert_eq!(ordered[0].key, "k2");
+    }
+
+    #[test]
+    fn reusing_a_fading_key_restarts_the_satellite() {
+        let mut sim = WorldSim {
+            elapsed: 1.0,
+            ..Default::default()
+        };
+        let agent_id = Uuid::new_v4();
+        sim.record_subagent_spawned(
+            agent_id,
+            "step-3:0".into(),
+            "Old task".into(),
+            "research".into(),
+            true,
+        );
+        sim.elapsed = 2.0;
+        sim.record_status_changed(agent_id, &AgentStatus::Idle);
+        assert_eq!(sim.sub_agents[&agent_id][0].finished_at, Some(2.0));
+
+        sim.elapsed = 3.0;
+        assert!(sim
+            .record_subagent_spawned(
+                agent_id,
+                "step-3:0".into(),
+                "New task".into(),
+                "coder".into(),
+                true,
+            )
+            .is_none());
+        let sats = &sim.sub_agents[&agent_id];
+        assert_eq!(sats.len(), 1);
+        assert_eq!(sats[0].label, "New task");
+        assert_eq!(sats[0].kind, "coder");
+        assert_eq!(sats[0].spawned_at, 3.0);
+        assert!(sats[0].finished_at.is_none());
     }
 }

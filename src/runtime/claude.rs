@@ -11,10 +11,11 @@ use crate::model::{
     AgentStatus, ClaudeUsageSnapshot, DiscoveredMcp, PermissionMode, StationKind, TurnUsage,
 };
 use crate::runtime::protocol::{
-    classify_tool_station, looks_like_permission_block, parse_claude_history_jsonl_as_of,
-    parse_claude_mcp_list, parse_claude_stats_json_as_of, parse_stream_json_line, read_line_lossy,
-    run_discovery_command, strip_host_hook_env, summarize_tool_call, ParsedStreamItem,
-    RuntimeEvent, TurnOutcome, TurnRequest, DISCOVERY_TIMEOUT,
+    classify_tool_station, extract_subagent_spawns, looks_like_permission_block,
+    parse_claude_history_jsonl_as_of, parse_claude_mcp_list, parse_claude_stats_json_as_of,
+    parse_stream_json_line, read_line_lossy, run_discovery_command, strip_host_hook_env,
+    summarize_tool_call, ParsedStreamItem, RuntimeEvent, SubAgentSpawn, TurnOutcome, TurnRequest,
+    DISCOVERY_TIMEOUT,
 };
 
 /// Inline `--settings` JSON that turns on Claude Code's OS-level Bash sandbox
@@ -175,6 +176,7 @@ pub async fn run_claude_turn(
     let mut reader = BufReader::new(stdout);
     let mut line_buf: Vec<u8> = Vec::new();
     let mut seen_tools: HashMap<String, (String, StationKind)> = HashMap::new();
+    let mut seen_subagents: HashMap<String, SubAgentSpawn> = HashMap::new();
     let mut accumulated_text = String::new();
     let mut final_text_override: Option<String> = None;
     let mut bound_session: Option<String> = req.agent.session_id.clone();
@@ -250,6 +252,26 @@ pub async fn run_claude_turn(
                                             target_station: station.clone(),
                                         },
                                     });
+                                    let spawns = extract_subagent_spawns(&id, &name, args.as_ref());
+                                    for mut spawn in spawns {
+                                        if seen_subagents
+                                            .get(&spawn.key)
+                                            .is_some_and(|prev| prev.background)
+                                        {
+                                            spawn.background = true;
+                                        }
+                                        if seen_subagents.get(&spawn.key) != Some(&spawn) {
+                                            seen_subagents
+                                                .insert(spawn.key.clone(), spawn.clone());
+                                            let _ = event_tx.send(RuntimeEvent::SubAgentSpawned {
+                                                agent_id,
+                                                key: spawn.key,
+                                                label: spawn.label,
+                                                kind: spawn.kind,
+                                                background: spawn.background,
+                                            });
+                                        }
+                                    }
                                     if is_new || refined {
                                         let _ = event_tx.send(RuntimeEvent::ToolStarted {
                                             agent_id,
@@ -258,6 +280,35 @@ pub async fn run_claude_turn(
                                             summary,
                                             station,
                                         });
+                                    }
+                                }
+                                ParsedStreamItem::SubAgents { spawns, .. } => {
+                                    for spawn in spawns {
+                                        if seen_subagents.get(&spawn.key) != Some(&spawn) {
+                                            seen_subagents
+                                                .insert(spawn.key.clone(), spawn.clone());
+                                            let _ = event_tx.send(RuntimeEvent::SubAgentSpawned {
+                                                agent_id,
+                                                key: spawn.key,
+                                                label: spawn.label,
+                                                kind: spawn.kind,
+                                                background: spawn.background,
+                                            });
+                                        }
+                                    }
+                                }
+                                ParsedStreamItem::SubAgentBackgrounded(id) => {
+                                    if let Some(spawn) = seen_subagents.get_mut(&id) {
+                                        if !spawn.background {
+                                            spawn.background = true;
+                                            let _ = event_tx.send(RuntimeEvent::SubAgentSpawned {
+                                                agent_id,
+                                                key: spawn.key.clone(),
+                                                label: spawn.label.clone(),
+                                                kind: spawn.kind.clone(),
+                                                background: true,
+                                            });
+                                        }
                                     }
                                 }
                                 ParsedStreamItem::ToolResult { id, ok, summary } => {

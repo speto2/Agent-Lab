@@ -138,6 +138,13 @@ pub enum RuntimeEvent {
         ok: bool,
         summary: String,
     },
+    SubAgentSpawned {
+        agent_id: Uuid,
+        key: String,
+        label: String,
+        kind: String,
+        background: bool,
+    },
     PermissionBlocked {
         agent_id: Uuid,
         reason: String,
@@ -203,6 +210,11 @@ pub enum ParsedStreamItem {
         ok: bool,
         summary: String,
     },
+    SubAgents {
+        id: String,
+        spawns: Vec<SubAgentSpawn>,
+    },
+    SubAgentBackgrounded(String),
     PermissionBlocked(String),
     RateLimit(ClaudeRateLimitWindow),
     /// Per-call live context size (`input + cache_read + cache_creation`)
@@ -263,6 +275,49 @@ pub fn extract_skill_name(tool_name: &str, args: Option<&Value>) -> Option<Strin
     }
 
     None
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SubAgentSpawn {
+    pub key: String,
+    pub label: String,
+    pub kind: String,
+    pub background: bool,
+}
+
+pub fn extract_subagent_spawns(
+    call_id: &str,
+    tool_name: &str,
+    args: Option<&Value>,
+) -> Vec<SubAgentSpawn> {
+    if !tool_name.eq_ignore_ascii_case("agent") && !tool_name.eq_ignore_ascii_case("task") {
+        return Vec::new();
+    }
+    let kind = args
+        .and_then(|a| a.get("subagent_type"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("")
+        .to_string();
+    let label = args
+        .and_then(|a| a.get("description"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| (!kind.is_empty()).then_some(kind.as_str()))
+        .unwrap_or("sub-agent")
+        .to_string();
+    let background = args
+        .and_then(|a| a.get("run_in_background"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    vec![SubAgentSpawn {
+        key: call_id.to_string(),
+        label,
+        kind,
+        background,
+    }]
 }
 
 /// Parses `git status --porcelain=v1 --branch` stdout into a `LabGitStatus`.
@@ -743,6 +798,12 @@ pub fn parse_stream_json_line(line: &str) -> Vec<ParsedStreamItem> {
             }
         }
         "user" => {
+            let is_async_launch = v.get("tool_use_result").is_some_and(|tur| {
+                tur.get("isAsync")
+                    .and_then(|x| x.as_bool())
+                    .unwrap_or(false)
+                    || tur.get("status").and_then(|x| x.as_str()) == Some("async_launched")
+            });
             // Tool results arrive inside user content arrays in Claude stream-json
             if let Some(blocks) = v
                 .get("message")
@@ -764,6 +825,9 @@ pub fn parse_stream_json_line(line: &str) -> Vec<ParsedStreamItem> {
                         let summary = extract_tool_result_text(block.get("content"));
                         if is_err && looks_like_permission_block(&summary) {
                             items.push(ParsedStreamItem::PermissionBlocked(summary.clone()));
+                        }
+                        if is_async_launch && !is_err && id != "call" {
+                            items.push(ParsedStreamItem::SubAgentBackgrounded(id.clone()));
                         }
                         items.push(ParsedStreamItem::ToolResult {
                             id,
@@ -885,6 +949,48 @@ fn parse_agy_step_update(su: &Value, has_top_sid: bool, items: &mut Vec<ParsedSt
         let ctx = call_context_tokens(su.get("usage"));
         if ctx > 0 {
             items.push(ParsedStreamItem::ContextTokens(ctx));
+        }
+    }
+
+    if let Some(entries) = su
+        .get("subagent_info")
+        .and_then(|si| si.get("subagents"))
+        .and_then(|a| a.as_array())
+    {
+        if !entries.is_empty() {
+            let id = su
+                .get("step_index")
+                .and_then(|x| x.as_u64())
+                .map(|idx| format!("step-{idx}"))
+                .unwrap_or_else(|| "call".to_string());
+            let spawns = entries
+                .iter()
+                .enumerate()
+                .map(|(index, entry)| {
+                    let kind = entry
+                        .get("type_name")
+                        .and_then(|x| x.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("")
+                        .to_string();
+                    let label = entry
+                        .get("role")
+                        .and_then(|x| x.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| (!kind.is_empty()).then_some(kind.as_str()))
+                        .unwrap_or("sub-agent")
+                        .to_string();
+                    SubAgentSpawn {
+                        key: format!("{id}:{index}"),
+                        label,
+                        kind,
+                        background: true,
+                    }
+                })
+                .collect();
+            items.push(ParsedStreamItem::SubAgents { id, spawns });
         }
     }
 
