@@ -10,16 +10,17 @@ use crate::model::{
     ActivityEntry, AgentConfig, AgentStatus, AgentUsageStats, AgyQuotaSnapshot, BehaviorPreset,
     BrowserAccess, ChatMessage, ClaudeRateLimitWindow, ClaudeUsageSnapshot, DiscoveredMcp, Lab,
     LabGitStatus, LabLink, MemoryEntry, MemorySource, MessageRole, ModelOption, PermissionMode,
-    PresetKind, ToolCallRecord, ToolCallStatus, Workflow, WorkflowRun,
+    PresetKind, StationKind, ToolCallRecord, ToolCallStatus, Workflow, WorkflowRun,
 };
 use crate::runtime::agy::build_agy_interactive_args;
+use crate::runtime::cdp::{self, BrowserConnectionStatus, BrowserTarget};
 use crate::runtime::claude::build_claude_interactive_args;
 use crate::runtime::scheduler::{compute_next_run, resolve_linked_dirs};
 use crate::runtime::slash::{builtin_slash_commands, slash_invocation, SlashCatalog};
 use crate::runtime::terminal::{GridSize, TerminalSession};
 use crate::runtime::{RuntimeCommand, RuntimeEvent, RuntimeHandle, TurnRequest};
 use crate::sim::WorldSim;
-use crate::ui::agent_window::{show_agent_window, AgentWindowAction, AgentWindowState};
+use crate::ui::agent_window::{show_agent_window, AgentTab, AgentWindowAction, AgentWindowState};
 use crate::ui::canvas::{
     show_world_canvas, CanvasAction, CanvasCamera, CanvasInteraction, CanvasTelemetry,
 };
@@ -108,7 +109,11 @@ pub fn runtime_event_agent(ev: &RuntimeEvent) -> Option<Uuid> {
         | RuntimeEvent::WorkflowRunUpdated(_)
         | RuntimeEvent::HandoffPacketFired { .. }
         | RuntimeEvent::LabGitStatusesUpdated(_)
-        | RuntimeEvent::AgyBrowserRegistered(_) => None,
+        | RuntimeEvent::AgyBrowserRegistered(_)
+        | RuntimeEvent::BrowserTargets(_)
+        | RuntimeEvent::BrowserFrame { .. }
+        | RuntimeEvent::BrowserStatus(_)
+        | RuntimeEvent::BrowserTargetClosed { .. } => None,
     }
 }
 
@@ -323,6 +328,13 @@ pub struct AgentLabApp {
     last_memory_prune: Instant,
     /// The theme was changed outside the theme dialog; apply it next frame.
     theme_reapply: bool,
+    browser_status: BrowserConnectionStatus,
+    browser_targets: Vec<BrowserTarget>,
+    browser_watcher_active: bool,
+    browser_subscribed_target: Option<String>,
+    browser_watcher_paused: bool,
+    in_flight_browser_tools: HashMap<Uuid, HashSet<String>>,
+    browser_target_owners: HashMap<String, Uuid>,
 }
 
 impl AgentLabApp {
@@ -397,6 +409,10 @@ impl AgentLabApp {
         runtime.send(RuntimeCommand::SetSessionPolicy(
             app_settings.session_policy(),
         ));
+        runtime.send(RuntimeCommand::SetBrowserEndpoint {
+            host: app_settings.browser_cdp_host.clone(),
+            port: app_settings.browser_cdp_port,
+        });
         let mut dispatch_guard = crate::overseer::guard::DispatchGuard::default();
         dispatch_guard.set_max_depth(app_settings.max_chain_depth);
 
@@ -457,6 +473,15 @@ impl AgentLabApp {
             agent_memories,
             last_memory_prune,
             theme_reapply: false,
+            browser_status: BrowserConnectionStatus::Disconnected {
+                reason: "Not watching".to_string(),
+            },
+            browser_targets: Vec::new(),
+            browser_watcher_active: false,
+            browser_subscribed_target: None,
+            browser_watcher_paused: false,
+            in_flight_browser_tools: HashMap::new(),
+            browser_target_owners: HashMap::new(),
         }
     }
 
@@ -810,6 +835,12 @@ impl AgentLabApp {
                             lab_id, agent_id, &call_id, &tool_name, &summary, &station,
                         );
                     }
+                    if station == StationKind::ToolBrowser {
+                        self.in_flight_browser_tools
+                            .entry(agent_id)
+                            .or_default()
+                            .insert(call_id.clone());
+                    }
                     let detail = format!("{} -> {}", summary, station.short_label());
                     let reply_len = self
                         .ensure_streaming_assistant_message(agent_id)
@@ -857,6 +888,12 @@ impl AgentLabApp {
                     summary,
                 } => {
                     self.sim.record_tool_finished(agent_id, &call_id);
+                    if let Some(calls) = self.in_flight_browser_tools.get_mut(&agent_id) {
+                        calls.remove(&call_id);
+                        if calls.is_empty() {
+                            self.in_flight_browser_tools.remove(&agent_id);
+                        }
+                    }
                     if let Some(msgs) = self.messages.get_mut(&agent_id) {
                         if let Some(last) = msgs.iter_mut().rev().find(|m| m.streaming) {
                             if let Some(tc) =
@@ -933,6 +970,7 @@ impl AgentLabApp {
                     duration_secs,
                     is_workflow,
                 } => {
+                    self.in_flight_browser_tools.remove(&agent_id);
                     self.sim.record_status_changed(agent_id, &AgentStatus::Idle);
                     let msg = self.ensure_streaming_assistant_message(agent_id);
                     if msg.content.trim().is_empty() {
@@ -1000,6 +1038,7 @@ impl AgentLabApp {
                     );
                 }
                 RuntimeEvent::TurnFailed { agent_id, error } => {
+                    self.in_flight_browser_tools.remove(&agent_id);
                     self.reply_offsets.remove(&agent_id);
                     let origin = self.dispatch_guard.take_origin(agent_id);
                     if let Some(kind) = crate::overseer::watch::WatchKind::from_turn_error(&error) {
@@ -1134,6 +1173,86 @@ impl AgentLabApp {
                         self.runtime.send(RuntimeCommand::RefreshDiscovery);
                     }
                 }
+                RuntimeEvent::BrowserStatus(status) => {
+                    self.browser_status = status;
+                }
+                RuntimeEvent::BrowserTargets(next_targets) => {
+                    let newly_attributed = cdp::attribute_browser_targets(
+                        &self.browser_targets,
+                        &next_targets,
+                        &self.in_flight_browser_tools,
+                        &mut self.browser_target_owners,
+                    );
+                    self.browser_targets = next_targets;
+                    for &agent_id in &self.open_agent_windows {
+                        if let Some(win_state) = self.agent_window_states.get_mut(&agent_id) {
+                            if !win_state.browser.follow_agent {
+                                continue;
+                            }
+                            if let Some((owner_id, ref changed_tid)) = newly_attributed {
+                                if owner_id == agent_id {
+                                    win_state.browser.selected_target_id =
+                                        Some(changed_tid.clone());
+                                    win_state.browser.last_error = None;
+                                    continue;
+                                }
+                            }
+                            if win_state.browser.selected_target_id.is_none() {
+                                if let Some(owned) = self.browser_targets.iter().rev().find(|t| {
+                                    self.browser_target_owners.get(&t.target_id) == Some(&agent_id)
+                                }) {
+                                    win_state.browser.selected_target_id =
+                                        Some(owned.target_id.clone());
+                                    win_state.browser.last_error = None;
+                                }
+                            }
+                        }
+                    }
+                    self.reconcile_browser_watcher();
+                }
+                RuntimeEvent::BrowserFrame {
+                    target_id,
+                    image,
+                    url,
+                    title,
+                } => {
+                    for &agent_id in &self.open_agent_windows {
+                        if let Some(win_state) = self.agent_window_states.get_mut(&agent_id) {
+                            if win_state.active_tab != AgentTab::Browser {
+                                continue;
+                            }
+                            let matches_target = win_state.browser.selected_target_id.is_none()
+                                || win_state.browser.selected_target_id.as_deref()
+                                    == Some(target_id.as_str());
+                            if matches_target {
+                                win_state.browser.pending_image = Some(image.clone());
+                                win_state.browser.last_url = url.clone();
+                                win_state.browser.last_title = title.clone();
+                                win_state.browser.last_error = None;
+                            }
+                        }
+                    }
+                }
+                RuntimeEvent::BrowserTargetClosed { target_id } => {
+                    self.browser_target_owners.remove(&target_id);
+                    for win_state in self.agent_window_states.values_mut() {
+                        let matched_selected = win_state.browser.selected_target_id.as_deref()
+                            == Some(target_id.as_str());
+                        let matched_auto = win_state.active_tab == AgentTab::Browser
+                            && win_state.browser.selected_target_id.is_none();
+                        if matched_selected || matched_auto {
+                            if matched_selected {
+                                win_state.browser.selected_target_id = None;
+                            }
+                            win_state.browser.drop_texture();
+                            win_state.browser.last_error = Some(
+                                "Watched tab was closed. Pick another tab or wait for the agent to open one."
+                                    .to_string(),
+                            );
+                        }
+                    }
+                    self.reconcile_browser_watcher();
+                }
             }
         }
     }
@@ -1209,6 +1328,69 @@ impl AgentLabApp {
         self.action_log.retain(|e| e.actor != agent_id);
         self.agent_memories.remove(&agent_id);
         self.auto_watch.forget_agent(agent_id);
+        self.in_flight_browser_tools.remove(&agent_id);
+        self.browser_target_owners
+            .retain(|_, owner| *owner != agent_id);
+        self.reconcile_browser_watcher();
+    }
+
+    fn reconcile_browser_watcher(&mut self) {
+        let mut active_browser_agent: Option<Uuid> = None;
+        let mut active_set: HashSet<Uuid> = HashSet::new();
+        for &agent_id in &self.open_agent_windows {
+            let has_browser = self
+                .agents
+                .iter()
+                .any(|a| a.id == agent_id && a.browser_access == BrowserAccess::Attach);
+            let on_browser_tab = self
+                .agent_window_states
+                .get(&agent_id)
+                .is_some_and(|w| w.active_tab == AgentTab::Browser);
+            if has_browser && on_browser_tab {
+                active_set.insert(agent_id);
+                active_browser_agent = Some(agent_id);
+            }
+        }
+
+        for (agent_id, win_state) in &mut self.agent_window_states {
+            if !active_set.contains(agent_id)
+                && (win_state.browser.texture.is_some()
+                    || win_state.browser.pending_image.is_some())
+            {
+                win_state.browser.drop_texture();
+            }
+        }
+
+        match active_browser_agent {
+            None => {
+                if self.browser_watcher_active {
+                    self.browser_watcher_active = false;
+                    self.browser_subscribed_target = None;
+                    self.browser_watcher_paused = false;
+                    self.runtime.send(RuntimeCommand::BrowserUnsubscribe);
+                }
+            }
+            Some(agent_id) => {
+                let (desired_target, desired_paused) = self
+                    .agent_window_states
+                    .get(&agent_id)
+                    .map(|w| (w.browser.selected_target_id.clone(), w.browser.paused))
+                    .unwrap_or((None, false));
+                if !self.browser_watcher_active || self.browser_subscribed_target != desired_target
+                {
+                    self.browser_watcher_active = true;
+                    self.browser_subscribed_target = desired_target.clone();
+                    self.runtime.send(RuntimeCommand::BrowserSubscribe {
+                        target_id: desired_target,
+                    });
+                }
+                if self.browser_watcher_paused != desired_paused {
+                    self.browser_watcher_paused = desired_paused;
+                    self.runtime
+                        .send(RuntimeCommand::BrowserPause(desired_paused));
+                }
+            }
+        }
     }
 
     /// Queues an auto-watch event when a worker starts waiting for approval
@@ -1951,9 +2133,18 @@ impl eframe::App for AgentLabApp {
                         self.theme_dirty = true;
                     }
                     SettingsPanelAction::UpdateAppSettings(cfg) => {
+                        let endpoint_changed = cfg.browser_cdp_host
+                            != self.app_settings.browser_cdp_host
+                            || cfg.browser_cdp_port != self.app_settings.browser_cdp_port;
                         self.dispatch_guard.set_max_depth(cfg.max_chain_depth);
                         self.runtime
                             .send(RuntimeCommand::SetSessionPolicy(cfg.session_policy()));
+                        if endpoint_changed {
+                            self.runtime.send(RuntimeCommand::SetBrowserEndpoint {
+                                host: cfg.browser_cdp_host.clone(),
+                                port: cfg.browser_cdp_port,
+                            });
+                        }
                         self.app_settings = cfg;
                         theme::apply_all(ctx, &self.theme_config, &self.app_settings);
                         self.settings_dirty = true;
@@ -2068,6 +2259,13 @@ impl eframe::App for AgentLabApp {
             });
 
         // 6. Floating Agent Inspector & Chat Windows
+        let browser_endpoint_display = cdp::format_endpoint(
+            &self.app_settings.browser_cdp_host,
+            self.app_settings.browser_cdp_port,
+        );
+        let browser_launch_command = self.app_settings.try_browser_mcp().and_then(|mcp| {
+            crate::runtime::browser::chrome_launch_command(&mcp.host, mcp.port, &mcp.profile_dir)
+        });
         let open_ids = self.open_agent_windows.clone();
         let mut collected_agent_actions = Vec::new();
         for agent_id in open_ids {
@@ -2095,6 +2293,14 @@ impl eframe::App for AgentLabApp {
                 .cloned()
                 .unwrap_or_else(|| AgentUsageStats::empty(agent_id));
             let win_state = self.agent_window_states.entry(agent_id).or_default();
+            if agent.browser_access == BrowserAccess::Attach {
+                win_state.browser.status = self.browser_status.clone();
+                if win_state.active_tab == AgentTab::Browser {
+                    win_state.browser.targets = self.browser_targets.clone();
+                    win_state.browser.endpoint_display = browser_endpoint_display.clone();
+                    win_state.browser.launch_command = browser_launch_command.clone();
+                }
+            }
 
             let memories = self
                 .agent_memories
@@ -2205,6 +2411,9 @@ impl eframe::App for AgentLabApp {
                 AgentWindowAction::CloseWindow(agent_id) => {
                     // A running terminal keeps going; reopening the window reattaches.
                     self.open_agent_windows.retain(|id| *id != agent_id);
+                    if let Some(win_state) = self.agent_window_states.get_mut(&agent_id) {
+                        win_state.browser.drop_texture();
+                    }
                 }
                 AgentWindowAction::StartTerminal(agent_id) => {
                     self.start_terminal(agent_id, ctx);
@@ -2300,8 +2509,29 @@ impl eframe::App for AgentLabApp {
                         self.reload_agent_memories(agent_id);
                     }
                 }
+                AgentWindowAction::BrowserSelectTarget {
+                    agent_id,
+                    target_id,
+                } => {
+                    if let Some(win_state) = self.agent_window_states.get_mut(&agent_id) {
+                        win_state.browser.selected_target_id = target_id;
+                        win_state.browser.last_error = None;
+                        win_state.browser.drop_texture();
+                    }
+                }
+                AgentWindowAction::BrowserSetPaused { agent_id, paused } => {
+                    if let Some(win_state) = self.agent_window_states.get_mut(&agent_id) {
+                        win_state.browser.paused = paused;
+                    }
+                }
+                AgentWindowAction::BrowserSetFollow { agent_id, follow } => {
+                    if let Some(win_state) = self.agent_window_states.get_mut(&agent_id) {
+                        win_state.browser.follow_agent = follow;
+                    }
+                }
             }
         }
+        self.reconcile_browser_watcher();
 
         // 7. Create/Edit Lab Dialog
         if let Some(mut dialog) = self.lab_dialog.take() {

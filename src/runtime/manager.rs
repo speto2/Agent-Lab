@@ -76,6 +76,15 @@ pub enum RuntimeCommand {
         host: String,
         port: u16,
     },
+    SetBrowserEndpoint {
+        host: String,
+        port: u16,
+    },
+    BrowserSubscribe {
+        target_id: Option<String>,
+    },
+    BrowserUnsubscribe,
+    BrowserPause(bool),
 }
 
 /// Workflows with a run in flight. A second run of the same workflow would
@@ -500,6 +509,13 @@ pub fn spawn_runtime(store: Store, initial_scheduler_enabled: bool) -> RuntimeHa
 
                 let scheduler_enabled = Arc::new(AtomicBool::new(initial_scheduler_enabled));
                 let running_workflows: RunningWorkflows = Arc::new(Mutex::new(HashSet::new()));
+                let (cdp_tx, cdp_rx) =
+                    mpsc::unbounded_channel::<crate::runtime::cdp::CdpWatcherCmd>();
+                tokio::spawn(crate::runtime::cdp::run_cdp_watcher(
+                    cdp_rx,
+                    event_tx.clone(),
+                    repaint_for_thread.clone(),
+                ));
 
                 // Initial discovery & git status fetch
                 spawn_discovery(event_tx.clone(), repaint_for_thread.clone());
@@ -677,6 +693,25 @@ pub fn spawn_runtime(store: Store, initial_scheduler_enabled: bool) -> RuntimeHa
                                     }
                                 }
                             });
+                        }
+                        RuntimeCommand::SetBrowserEndpoint { host, port } => {
+                            let _ = cdp_tx.send(
+                                crate::runtime::cdp::CdpWatcherCmd::ConfigureEndpoint {
+                                    host,
+                                    port,
+                                },
+                            );
+                        }
+                        RuntimeCommand::BrowserSubscribe { target_id } => {
+                            let _ = cdp_tx
+                                .send(crate::runtime::cdp::CdpWatcherCmd::Subscribe { target_id });
+                        }
+                        RuntimeCommand::BrowserUnsubscribe => {
+                            let _ = cdp_tx.send(crate::runtime::cdp::CdpWatcherCmd::Unsubscribe);
+                        }
+                        RuntimeCommand::BrowserPause(paused) => {
+                            let _ =
+                                cdp_tx.send(crate::runtime::cdp::CdpWatcherCmd::SetPaused(paused));
                         }
                     }
                 }

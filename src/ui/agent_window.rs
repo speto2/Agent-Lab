@@ -16,14 +16,16 @@ use crate::overseer::memory::{
 };
 use crate::runtime::slash::SlashCommandInfo;
 use crate::runtime::terminal::TerminalSession;
+use crate::ui::browser_view::BrowserViewState;
 use crate::ui::slash_popup::{self, SlashPopupState};
-use crate::ui::{markdown, persona_dialog, terminal_view, theme};
+use crate::ui::{browser_view, markdown, persona_dialog, terminal_view, theme};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AgentTab {
     #[default]
     Chat,
     Terminal,
+    Browser,
     Status,
     Usage,
     Config,
@@ -50,6 +52,7 @@ pub struct AgentWindowState {
     pub memory_new: String,
     /// Memory note id armed for second-click delete confirmation.
     pub memory_delete_armed: Option<i64>,
+    pub browser: BrowserViewState,
 }
 
 impl Default for AgentWindowState {
@@ -65,6 +68,7 @@ impl Default for AgentWindowState {
             memory_edit: None,
             memory_new: String::new(),
             memory_delete_armed: None,
+            browser: BrowserViewState::default(),
         }
     }
 }
@@ -118,6 +122,18 @@ pub enum AgentWindowAction {
     MemorySetLocked {
         id: i64,
         locked: bool,
+    },
+    BrowserSelectTarget {
+        agent_id: Uuid,
+        target_id: Option<String>,
+    },
+    BrowserSetPaused {
+        agent_id: Uuid,
+        paused: bool,
+    },
+    BrowserSetFollow {
+        agent_id: Uuid,
+        follow: bool,
     },
 }
 
@@ -216,6 +232,19 @@ pub fn show_agent_window(
                 }
                 AgentTab::Terminal => {
                     show_terminal_tab(ui, agent, labs, status, terminal, &mut actions);
+                }
+                AgentTab::Browser => {
+                    if agent.browser_access == BrowserAccess::Attach {
+                        browser_view::show_browser_tab(
+                            ui,
+                            agent.id,
+                            &mut win_state.browser,
+                            activities,
+                            &mut actions,
+                        );
+                    } else {
+                        win_state.active_tab = AgentTab::Chat;
+                    }
                 }
                 AgentTab::Status => {
                     show_status_tab(ui, agent, status, activities, custom_presets, &mut actions);
@@ -450,6 +479,26 @@ fn show_tab_bar(
         .clicked()
         {
             win_state.active_tab = AgentTab::Terminal;
+        }
+
+        if agent.browser_access == BrowserAccess::Attach {
+            let browser_dot = win_state
+                .browser
+                .is_connected()
+                .then_some(pal.color_running);
+            if draw_dossier_tab(
+                ui,
+                "Browser",
+                win_state.active_tab == AgentTab::Browser,
+                tab_font,
+                None,
+                browser_dot,
+            )
+            .on_hover_text("Live view-only watch of Chrome via CDP")
+            .clicked()
+            {
+                win_state.active_tab = AgentTab::Browser;
+            }
         }
 
         if draw_dossier_tab(

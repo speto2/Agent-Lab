@@ -2991,3 +2991,193 @@ fn agent_config_tab_renders_browser_access_and_attach_warning_and_tool_bay_has_b
         "{attach_text}"
     );
 }
+
+#[test]
+fn browser_watch_tab_renders_disconnected_connected_paused_closed_and_action_log() {
+    use agent_lab::model::{ActivityEntry, BrowserAccess, StationKind};
+    use agent_lab::runtime::cdp::{BrowserConnectionStatus, BrowserTarget};
+    use chrono::Utc;
+    use std::sync::Arc;
+
+    let _theme = theme_guard();
+    let lab = Lab::new("Watch Lab", PathBuf::from("/tmp/wlab"), [40.0, 40.0]);
+    let mut agent = AgentConfig::new(lab.id, "Watcher", "Researcher", Provider::Claude);
+    let labs = vec![lab];
+    let stats = AgentUsageStats::empty(agent.id);
+
+    let ctx_off = egui::Context::default();
+    theme::apply_all(&ctx_off, &ThemeConfig::default(), &AppSettings::default());
+    let mut off_state = AgentWindowState {
+        active_tab: AgentTab::Browser,
+        ..Default::default()
+    };
+    let off_text = frame_texts(&ctx_off, |ctx| {
+        let _ = show_agent_window(
+            ctx,
+            &agent,
+            &labs,
+            &AgentStatus::Idle,
+            &[],
+            &[],
+            &stats,
+            None,
+            &[],
+            None,
+            &mut off_state,
+            None,
+            &[],
+            &[],
+            &[],
+            &[],
+        );
+    })
+    .join("\n");
+    assert_eq!(off_state.active_tab, AgentTab::Chat);
+    assert!(!off_text.contains("VIEW-ONLY"), "{off_text}");
+
+    agent.browser_access = BrowserAccess::Attach;
+    let activities = vec![
+        ActivityEntry {
+            timestamp: Utc::now(),
+            kind: "TOOL".into(),
+            detail: "read_file -> CODE".into(),
+            station: Some(StationKind::ToolCode),
+        },
+        ActivityEntry {
+            timestamp: Utc::now(),
+            kind: "TOOL".into(),
+            detail: "navigate_page -> BROWSER".into(),
+            station: Some(StationKind::ToolBrowser),
+        },
+    ];
+
+    let ctx = egui::Context::default();
+    theme::apply_all(&ctx, &ThemeConfig::default(), &AppSettings::default());
+    let mut win_state = AgentWindowState {
+        active_tab: AgentTab::Browser,
+        ..Default::default()
+    };
+    win_state.browser.status = BrowserConnectionStatus::Disconnected {
+        reason: "Chrome not reachable at 127.0.0.1:9222".into(),
+    };
+    win_state.browser.launch_command = Ok(
+        "google-chrome --remote-debugging-address=127.0.0.1 --remote-debugging-port=9222 --user-data-dir='/tmp/profile'".into(),
+    );
+
+    let disc_text = frame_texts(&ctx, |ctx| {
+        let _ = show_agent_window(
+            ctx,
+            &agent,
+            &labs,
+            &AgentStatus::Idle,
+            &[],
+            &activities,
+            &stats,
+            None,
+            &[],
+            None,
+            &mut win_state,
+            None,
+            &[],
+            &[],
+            &[],
+            &[],
+        );
+    })
+    .join("\n");
+    assert!(disc_text.contains("VIEW-ONLY"), "{disc_text}");
+    assert!(
+        disc_text.contains("Chrome CDP not connected"),
+        "{disc_text}"
+    );
+    assert!(disc_text.contains("--user-data-dir="), "{disc_text}");
+    assert!(
+        disc_text.contains("navigate_page -> BROWSER"),
+        "{disc_text}"
+    );
+    assert!(!disc_text.contains("read_file -> CODE"), "{disc_text}");
+
+    win_state.browser.status = BrowserConnectionStatus::Connected {
+        endpoint: "127.0.0.1:9222".into(),
+    };
+    win_state.browser.targets = vec![BrowserTarget {
+        target_id: "t1".into(),
+        title: "Docs Home".into(),
+        url: "https://docs.example.test".into(),
+    }];
+    win_state.browser.selected_target_id = Some("t1".into());
+    win_state.browser.pending_image = Some(Arc::new(egui::ColorImage::from_rgba_unmultiplied(
+        [2, 2],
+        &[255; 16],
+    )));
+
+    let conn_out = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1400.0, 900.0),
+            )),
+            ..Default::default()
+        },
+        |ctx| {
+            let _ = show_agent_window(
+                ctx,
+                &agent,
+                &labs,
+                &AgentStatus::Idle,
+                &[],
+                &activities,
+                &stats,
+                None,
+                &[],
+                None,
+                &mut win_state,
+                None,
+                &[],
+                &[],
+                &[],
+                &[],
+            );
+        },
+    );
+    let conn_text = rendered_texts(&conn_out.shapes).join("\n");
+    assert!(win_state.browser.texture.is_some());
+    assert!(win_state.browser.pending_image.is_none());
+    assert!(conn_text.contains("Docs Home"), "{conn_text}");
+    assert!(
+        conn_text.contains("https://docs.example.test"),
+        "{conn_text}"
+    );
+    assert!(conn_text.contains("Pause"), "{conn_text}");
+    assert!(conn_text.contains("Follow agent"), "{conn_text}");
+
+    win_state.browser.paused = true;
+    win_state.browser.last_error = Some("Watched tab was closed.".into());
+    let paused_text = frame_texts(&ctx, |ctx| {
+        let _ = show_agent_window(
+            ctx,
+            &agent,
+            &labs,
+            &AgentStatus::Idle,
+            &[],
+            &activities,
+            &stats,
+            None,
+            &[],
+            None,
+            &mut win_state,
+            None,
+            &[],
+            &[],
+            &[],
+            &[],
+        );
+    })
+    .join("\n");
+    assert!(paused_text.contains("PAUSED"), "{paused_text}");
+    assert!(paused_text.contains("Resume"), "{paused_text}");
+    assert!(
+        paused_text.contains("Watched tab was closed."),
+        "{paused_text}"
+    );
+}

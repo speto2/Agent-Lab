@@ -2,6 +2,7 @@ use chrono::{DateTime, Duration, Local, NaiveDate, TimeZone, Utc};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt};
 use uuid::Uuid;
 
@@ -11,6 +12,7 @@ use crate::model::{
     Provider, QuotaBucket, QuotaGroup, StationKind, TurnUsage, WorkflowRun,
 };
 use crate::runtime::browser::{is_browser_mcp_server, BrowserMcp};
+use crate::runtime::cdp::{BrowserConnectionStatus, BrowserTarget};
 
 /// Runtime-owned session lifecycle and auto-compaction policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -196,6 +198,17 @@ pub enum RuntimeEvent {
         scan_id: Option<u64>,
     },
     AgyBrowserRegistered(Result<String, String>),
+    BrowserTargets(Vec<BrowserTarget>),
+    BrowserFrame {
+        target_id: String,
+        image: Arc<eframe::egui::ColorImage>,
+        url: String,
+        title: String,
+    },
+    BrowserStatus(BrowserConnectionStatus),
+    BrowserTargetClosed {
+        target_id: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
