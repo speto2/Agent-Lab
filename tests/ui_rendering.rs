@@ -3180,4 +3180,39 @@ fn browser_watch_tab_renders_disconnected_connected_paused_closed_and_action_log
         paused_text.contains("Watched tab was closed."),
         "{paused_text}"
     );
+
+    win_state.browser.active_watcher_owner = Some("Scout".into());
+    let inactive_text = frame_texts(&ctx, |ctx| {
+        let _ = show_agent_window(
+            ctx,
+            &agent,
+            &labs,
+            &AgentStatus::Idle,
+            &[],
+            &activities,
+            &stats,
+            None,
+            &[],
+            None,
+            &mut win_state,
+            None,
+            &[],
+            &[],
+            &[],
+            &[],
+        );
+    })
+    .join("\n");
+    assert!(
+        inactive_text.contains("Live watch is active in Scout's Browser tab"),
+        "{inactive_text}"
+    );
+    assert!(
+        inactive_text.contains("Switch live watch here"),
+        "{inactive_text}"
+    );
+    assert!(
+        inactive_text.contains("navigate_page -> BROWSER"),
+        "{inactive_text}"
+    );
 }

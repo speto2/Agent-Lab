@@ -121,6 +121,7 @@ pub struct RuntimeHandle {
     pub cmd_tx: mpsc::UnboundedSender<RuntimeCommand>,
     pub event_rx: mpsc::UnboundedReceiver<RuntimeEvent>,
     repaint_ctx: Arc<Mutex<Option<eframe::egui::Context>>>,
+    browser_frame_slot: crate::runtime::cdp::LatestBrowserFrameSlot,
 }
 
 impl RuntimeHandle {
@@ -133,6 +134,7 @@ impl RuntimeHandle {
                 cmd_tx,
                 event_rx,
                 repaint_ctx: Arc::new(Mutex::new(None)),
+                browser_frame_slot: crate::runtime::cdp::LatestBrowserFrameSlot::new(),
             },
             event_tx,
         )
@@ -150,6 +152,10 @@ impl RuntimeHandle {
 
     pub fn try_recv_event(&mut self) -> Option<RuntimeEvent> {
         self.event_rx.try_recv().ok()
+    }
+
+    pub fn take_latest_browser_frame(&self) -> Option<crate::runtime::cdp::BrowserFramePacket> {
+        self.browser_frame_slot.take()
     }
 }
 
@@ -487,6 +493,8 @@ pub fn spawn_runtime(store: Store, initial_scheduler_enabled: bool) -> RuntimeHa
     let (event_tx, event_rx) = mpsc::unbounded_channel::<RuntimeEvent>();
     let repaint_ctx: Arc<Mutex<Option<eframe::egui::Context>>> = Arc::new(Mutex::new(None));
     let repaint_for_thread = repaint_ctx.clone();
+    let browser_frame_slot = crate::runtime::cdp::LatestBrowserFrameSlot::new();
+    let browser_frame_slot_for_thread = browser_frame_slot.clone();
 
     std::thread::Builder::new()
         .name("agent-lab-runtime".to_string())
@@ -514,6 +522,7 @@ pub fn spawn_runtime(store: Store, initial_scheduler_enabled: bool) -> RuntimeHa
                 tokio::spawn(crate::runtime::cdp::run_cdp_watcher(
                     cdp_rx,
                     event_tx.clone(),
+                    browser_frame_slot_for_thread.clone(),
                     repaint_for_thread.clone(),
                 ));
 
@@ -723,6 +732,7 @@ pub fn spawn_runtime(store: Store, initial_scheduler_enabled: bool) -> RuntimeHa
         cmd_tx,
         event_rx,
         repaint_ctx,
+        browser_frame_slot,
     }
 }
 

@@ -6,7 +6,8 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 use crate::model::{ActivityEntry, StationKind};
-use crate::runtime::cdp::{BrowserConnectionStatus, BrowserTarget};
+use crate::runtime::browser::{DEFAULT_CDP_HOST, DEFAULT_CDP_PORT};
+use crate::runtime::cdp::{format_endpoint, BrowserConnectionStatus, BrowserTarget};
 use crate::ui::agent_window::AgentWindowAction;
 use crate::ui::theme;
 
@@ -24,6 +25,7 @@ pub struct BrowserViewState {
     pub targets: Vec<BrowserTarget>,
     pub endpoint_display: String,
     pub launch_command: Result<String, String>,
+    pub active_watcher_owner: Option<String>,
 }
 
 impl Default for BrowserViewState {
@@ -41,8 +43,9 @@ impl Default for BrowserViewState {
                 reason: "Not connected to Chrome".to_string(),
             },
             targets: Vec::new(),
-            endpoint_display: "127.0.0.1:9222".to_string(),
+            endpoint_display: format_endpoint(DEFAULT_CDP_HOST, DEFAULT_CDP_PORT),
             launch_command: Ok(String::new()),
+            active_watcher_owner: None,
         }
     }
 }
@@ -61,6 +64,7 @@ impl std::fmt::Debug for BrowserViewState {
             .field("status", &self.status)
             .field("target_count", &self.targets.len())
             .field("endpoint_display", &self.endpoint_display)
+            .field("active_watcher_owner", &self.active_watcher_owner)
             .finish()
     }
 }
@@ -337,7 +341,37 @@ pub fn show_browser_tab(
             ui.set_min_width(ui.available_width());
             ui.set_min_height(viewport_height);
 
-            if let Some(ref tex) = view.texture {
+            if let Some(ref owner_name) = view.active_watcher_owner {
+                ui.vertical(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "Live watch is active in {owner_name}'s Browser tab"
+                        ))
+                        .size(typo.scaled_ui(12.5))
+                        .strong()
+                        .color(pal.color_warn),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(
+                            "Only one Browser tab streams live Chrome frames at a time to avoid competing CDP screencasts.",
+                        )
+                        .size(typo.scaled_ui(10.5))
+                        .color(pal.text_secondary),
+                    );
+                    ui.add_space(8.0);
+                    if ui
+                        .button(
+                            RichText::new("Switch live watch here")
+                                .monospace()
+                                .size(typo.scaled_mono(10.5)),
+                        )
+                        .clicked()
+                    {
+                        actions.push(AgentWindowAction::BrowserTakeWatch(agent_id));
+                    }
+                });
+            } else if let Some(ref tex) = view.texture {
                 if let BrowserConnectionStatus::Disconnected { ref reason } = view.status {
                     ui.label(
                         RichText::new(format!("Connection lost (showing last frame): {reason}"))

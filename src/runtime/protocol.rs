@@ -2,7 +2,6 @@ use chrono::{DateTime, Duration, Local, NaiveDate, TimeZone, Utc};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt};
 use uuid::Uuid;
 
@@ -199,12 +198,6 @@ pub enum RuntimeEvent {
     },
     AgyBrowserRegistered(Result<String, String>),
     BrowserTargets(Vec<BrowserTarget>),
-    BrowserFrame {
-        target_id: String,
-        image: Arc<eframe::egui::ColorImage>,
-        url: String,
-        title: String,
-    },
     BrowserStatus(BrowserConnectionStatus),
     BrowserTargetClosed {
         target_id: String,

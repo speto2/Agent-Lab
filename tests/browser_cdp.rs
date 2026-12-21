@@ -1,28 +1,67 @@
+use agent_lab::app::resolve_active_browser_watcher;
 use agent_lab::model::{ActivityEntry, StationKind};
+use agent_lab::runtime::browser::{DEFAULT_CDP_HOST, DEFAULT_CDP_PORT};
 use agent_lab::runtime::cdp::{
-    attribute_browser_targets, build_ws_request_no_origin, decode_screencast_jpeg,
-    fetch_cdp_ws_url, next_backoff, parse_http_content_length, parse_version_json_ws_url,
-    run_cdp_watcher, validate_cdp_ws_url, BrowserConnectionStatus, BrowserTarget, CdpWatcherCmd,
-    INITIAL_BACKOFF, MAX_BACKOFF, MAX_VERSION_BODY_BYTES,
+    attribute_browser_targets, build_ws_request_no_origin, cdp_ws_config, decode_screencast_jpeg,
+    fetch_cdp_ws_url, format_endpoint, next_backoff, parse_http_content_length,
+    parse_version_json_ws_url, run_cdp_watcher, run_cdp_watcher_with_backoff, validate_cdp_ws_url,
+    BrowserConnectionStatus, BrowserFramePacket, BrowserTarget, CdpWatcherCmd,
+    LatestBrowserFrameSlot, INITIAL_BACKOFF, MAX_BACKOFF, MAX_DECODE_HEIGHT, MAX_DECODE_PIXELS,
+    MAX_DECODE_WIDTH, MAX_VERSION_BODY_BYTES, MAX_WS_FRAME_BYTES, MAX_WS_MESSAGE_BYTES,
 };
 use agent_lab::runtime::RuntimeEvent;
-use agent_lab::ui::browser_view::filter_browser_action_log;
+use agent_lab::ui::browser_view::{filter_browser_action_log, BrowserViewState};
 use base64::Engine;
 use chrono::Utc;
+use eframe::egui;
 use futures_util::{SinkExt, StreamExt};
 use image::{ImageBuffer, Rgb};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpSocket};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
 use tokio_tungstenite::tungstenite::Message;
 use uuid::Uuid;
+
+fn make_oversized_header_jpeg_b64(width: u16, height: u16) -> String {
+    let img: ImageBuffer<Rgb<u8>, Vec<u8>> = ImageBuffer::from_pixel(1, 1, Rgb([10, 20, 30]));
+    let mut cursor = Cursor::new(Vec::new());
+    img.write_to(&mut cursor, image::ImageFormat::Jpeg)
+        .expect("encode base jpeg");
+    let mut bytes = cursor.into_inner();
+    let mut patched = false;
+    let mut i = 0;
+    while i + 9 < bytes.len() {
+        if bytes[i] == 0xFF && matches!(bytes[i + 1], 0xC0 | 0xC2) {
+            let h_bytes = height.to_be_bytes();
+            let w_bytes = width.to_be_bytes();
+            bytes[i + 5] = h_bytes[0];
+            bytes[i + 6] = h_bytes[1];
+            bytes[i + 7] = w_bytes[0];
+            bytes[i + 8] = w_bytes[1];
+            patched = true;
+            break;
+        }
+        i += 1;
+    }
+    assert!(patched, "base JPEG must contain SOF0/SOF2 marker");
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+fn reserve_closed_loopback_port() -> (TcpSocket, u16) {
+    let sock = TcpSocket::new_v4().expect("create v4 socket");
+    sock.bind("127.0.0.1:0".parse().unwrap())
+        .expect("bind without listen");
+    let port = sock.local_addr().unwrap().port();
+    (sock, port)
+}
 
 fn make_test_jpeg_b64(width: u32, height: u32) -> String {
     let img: ImageBuffer<Rgb<u8>, Vec<u8>> = ImageBuffer::from_fn(width, height, |x, y| {
@@ -241,6 +280,76 @@ fn decode_screencast_jpeg_decodes_valid_jpeg_and_rejects_invalid() {
     assert!(decode_screencast_jpeg(&non_jpeg).is_err());
 }
 
+#[test]
+fn decode_screencast_jpeg_rejects_oversized_dimensions_without_huge_allocation() {
+    let bomb_b64 = make_oversized_header_jpeg_b64(10_000, 10_000);
+    assert!(bomb_b64.len() < 2048);
+    let err = decode_screencast_jpeg(&bomb_b64)
+        .expect_err("10000x10000 JPEG header must be rejected before pixel allocation");
+    assert!(
+        err.contains("limit")
+            || err.contains("dimension")
+            || err.contains(&MAX_DECODE_WIDTH.to_string())
+            || err.contains(&MAX_DECODE_HEIGHT.to_string()),
+        "{err}"
+    );
+
+    let too_many_pixels = make_oversized_header_jpeg_b64(4096, 3000);
+    let pix_err =
+        decode_screencast_jpeg(&too_many_pixels).expect_err("4096x3000 exceeds MAX_DECODE_PIXELS");
+    assert!(
+        pix_err.contains(&MAX_DECODE_PIXELS.to_string()) || pix_err.contains("limit"),
+        "{pix_err}"
+    );
+}
+
+#[test]
+fn browser_view_state_default_uses_shared_default_cdp_port_4444() {
+    let view = BrowserViewState::default();
+    assert_eq!(
+        view.endpoint_display,
+        format_endpoint(DEFAULT_CDP_HOST, DEFAULT_CDP_PORT)
+    );
+    assert_eq!(view.endpoint_display, "127.0.0.1:4444");
+    assert_ne!(view.endpoint_display, "127.0.0.1:9222");
+}
+
+#[test]
+fn resolve_active_browser_watcher_keeps_owner_and_hands_off_on_close() {
+    let a = Uuid::new_v4();
+    let b = Uuid::new_v4();
+    let c = Uuid::new_v4();
+
+    assert_eq!(resolve_active_browser_watcher(None, &[]), None);
+    assert_eq!(resolve_active_browser_watcher(None, &[a, b]), Some(a));
+    assert_eq!(resolve_active_browser_watcher(Some(a), &[a, b]), Some(a));
+    assert_eq!(resolve_active_browser_watcher(Some(a), &[b, a]), Some(a));
+    assert_eq!(resolve_active_browser_watcher(Some(a), &[b, c]), Some(b));
+    assert_eq!(resolve_active_browser_watcher(Some(b), &[]), None);
+}
+
+#[test]
+fn latest_browser_frame_slot_coalesces_latest_frame_wins() {
+    let slot = LatestBrowserFrameSlot::new();
+    assert!(slot.take().is_none());
+
+    for i in 0..5u32 {
+        let replaced = slot.publish(BrowserFramePacket {
+            target_id: "t1".into(),
+            image: Arc::new(egui::ColorImage::from_rgba_unmultiplied([1, 1], &[255; 4])),
+            url: format!("https://example.test/{i}"),
+            title: format!("Frame {i}"),
+        });
+        assert_eq!(replaced, i > 0);
+    }
+
+    assert_eq!(slot.coalesced_count(), 4);
+    let latest = slot.take().expect("latest frame present");
+    assert_eq!(latest.title, "Frame 4");
+    assert_eq!(latest.url, "https://example.test/4");
+    assert!(slot.take().is_none());
+}
+
 #[tokio::test]
 async fn fetch_cdp_ws_url_reads_by_content_length_without_waiting_for_eof() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -444,8 +553,9 @@ async fn cdp_watcher_handles_frames_pause_resume_target_close_and_ws_drop() {
 
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+    let frame_slot = LatestBrowserFrameSlot::new();
     let repaint = Arc::new(Mutex::new(None));
-    let watcher = tokio::spawn(run_cdp_watcher(cmd_rx, ev_tx, repaint));
+    let watcher = tokio::spawn(run_cdp_watcher(cmd_rx, ev_tx, frame_slot.clone(), repaint));
 
     cmd_tx
         .send(CdpWatcherCmd::ConfigureEndpoint {
@@ -457,34 +567,17 @@ async fn cdp_watcher_handles_frames_pause_resume_target_close_and_ws_drop() {
         .send(CdpWatcherCmd::Subscribe { target_id: None })
         .unwrap();
 
-    let mut saw_targets = false;
-    let mut saw_frame = false;
     timeout(Duration::from_secs(5), async {
-        while !(saw_targets && saw_frame) {
-            match ev_rx.recv().await.unwrap() {
-                RuntimeEvent::BrowserTargets(ts) => {
-                    if ts.iter().any(|t| t.target_id == "t1") {
-                        saw_targets = true;
-                    }
+        loop {
+            if let RuntimeEvent::BrowserTargets(ts) = ev_rx.recv().await.unwrap() {
+                if ts.iter().any(|t| t.target_id == "t1") {
+                    break;
                 }
-                RuntimeEvent::BrowserFrame {
-                    target_id,
-                    image,
-                    url,
-                    title,
-                } => {
-                    assert_eq!(target_id, "t1");
-                    assert_eq!(image.size, [2, 2]);
-                    assert_eq!(url, "https://example.com");
-                    assert_eq!(title, "Example Page");
-                    saw_frame = true;
-                }
-                _ => {}
             }
         }
     })
     .await
-    .expect("timed out waiting for BrowserTargets and BrowserFrame");
+    .expect("timed out waiting for BrowserTargets");
 
     assert_eq!(
         timeout(Duration::from_secs(2), ack1_rx)
@@ -493,6 +586,14 @@ async fn cdp_watcher_handles_frames_pause_resume_target_close_and_ws_drop() {
             .unwrap(),
         1
     );
+
+    let frame = frame_slot
+        .take()
+        .expect("latest browser frame must be published before ack");
+    assert_eq!(frame.target_id, "t1");
+    assert_eq!(frame.image.size, [2, 2]);
+    assert_eq!(frame.url, "https://example.com");
+    assert_eq!(frame.title, "Example Page");
 
     cmd_tx.send(CdpWatcherCmd::SetPaused(true)).unwrap();
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -550,7 +651,13 @@ async fn cdp_watcher_handles_frames_pause_resume_target_close_and_ws_drop() {
 async fn cdp_watcher_rejects_non_loopback_host_and_reports_chrome_not_running() {
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
-    let watcher = tokio::spawn(run_cdp_watcher(cmd_rx, ev_tx, Arc::new(Mutex::new(None))));
+    let frame_slot = LatestBrowserFrameSlot::new();
+    let watcher = tokio::spawn(run_cdp_watcher(
+        cmd_rx,
+        ev_tx,
+        frame_slot,
+        Arc::new(Mutex::new(None)),
+    ));
 
     cmd_tx
         .send(CdpWatcherCmd::ConfigureEndpoint {
@@ -575,9 +682,7 @@ async fn cdp_watcher_rejects_non_loopback_host_and_reports_chrome_not_running() 
     .expect("expected loopback rejection status");
     assert!(reason.to_lowercase().contains("loopback"), "{reason}");
 
-    let unused_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let closed_port = unused_listener.local_addr().unwrap().port();
-    drop(unused_listener);
+    let (_reserved_sock, closed_port) = reserve_closed_loopback_port();
 
     cmd_tx
         .send(CdpWatcherCmd::ConfigureEndpoint {
@@ -606,4 +711,285 @@ async fn cdp_watcher_rejects_non_loopback_host_and_reports_chrome_not_running() 
 
     drop(cmd_tx);
     let _ = timeout(Duration::from_secs(2), watcher).await;
+}
+
+#[tokio::test]
+async fn cdp_watcher_rejects_oversized_ws_message_via_explicit_config() {
+    let cfg = cdp_ws_config();
+    assert_eq!(cfg.max_message_size, Some(MAX_WS_MESSAGE_BYTES));
+    assert_eq!(cfg.max_frame_size, Some(MAX_WS_FRAME_BYTES));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    let server = tokio::spawn(async move {
+        let (mut http_sock, _) = listener.accept().await.unwrap();
+        let mut req_buf = [0u8; 512];
+        let _ = http_sock.read(&mut req_buf).await.unwrap();
+        let body = format!(
+            r#"{{"webSocketDebuggerUrl":"ws://127.0.0.1:{port}/devtools/browser/oversized"}}"#
+        );
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        http_sock.write_all(resp.as_bytes()).await.unwrap();
+        http_sock.flush().await.unwrap();
+
+        let (ws_sock, _) = listener.accept().await.unwrap();
+        let ws = tokio_tungstenite::accept_async(ws_sock).await.unwrap();
+        let (mut ws_tx, mut ws_rx) = ws.split();
+        let _ = ws_rx.next().await;
+        let huge_payload = "x".repeat(MAX_WS_MESSAGE_BYTES + 1024);
+        let _ = ws_tx.send(Message::Text(huge_payload.into())).await;
+        let _ = ws_rx.next().await;
+    });
+
+    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+    let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+    let watcher = tokio::spawn(run_cdp_watcher(
+        cmd_rx,
+        ev_tx,
+        LatestBrowserFrameSlot::new(),
+        Arc::new(Mutex::new(None)),
+    ));
+
+    cmd_tx
+        .send(CdpWatcherCmd::ConfigureEndpoint {
+            host: "127.0.0.1".to_string(),
+            port,
+        })
+        .unwrap();
+    cmd_tx
+        .send(CdpWatcherCmd::Subscribe { target_id: None })
+        .unwrap();
+
+    let reason = timeout(Duration::from_secs(5), async {
+        loop {
+            if let RuntimeEvent::BrowserStatus(BrowserConnectionStatus::Disconnected { reason }) =
+                ev_rx.recv().await.unwrap()
+            {
+                break reason;
+            }
+        }
+    })
+    .await
+    .expect("oversized WS message must trigger Disconnected");
+    let lower = reason.to_lowercase();
+    assert!(
+        lower.contains("message too long")
+            || lower.contains("capacity")
+            || lower.contains("too big")
+            || lower.contains("dropped"),
+        "{reason}"
+    );
+
+    drop(cmd_tx);
+    let _ = timeout(Duration::from_secs(2), watcher).await;
+    let _ = timeout(Duration::from_secs(2), server).await;
+}
+
+#[tokio::test]
+async fn cdp_watcher_backs_off_on_immediate_ws_drop_without_tight_loop() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let ws_attempts = Arc::new(AtomicUsize::new(0));
+    let attempts_for_server = ws_attempts.clone();
+
+    let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(async move {
+        loop {
+            let accepted = tokio::select! {
+                _ = &mut stop_rx => break,
+                res = listener.accept() => res,
+            };
+            let Ok((mut sock, _)) = accepted else {
+                break;
+            };
+            let mut peek_buf = [0u8; 64];
+            let n = sock.peek(&mut peek_buf).await.unwrap_or(0);
+            let head = std::str::from_utf8(&peek_buf[..n]).unwrap_or_default();
+            if head.starts_with("GET /json/version") {
+                let mut req_buf = [0u8; 512];
+                let _ = sock.read(&mut req_buf).await;
+                let body = format!(
+                    r#"{{"webSocketDebuggerUrl":"ws://127.0.0.1:{port}/devtools/browser/drop"}}"#
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.flush().await;
+            } else {
+                attempts_for_server.fetch_add(1, Ordering::SeqCst);
+                if let Ok(ws) = tokio_tungstenite::accept_async(sock).await {
+                    drop(ws);
+                }
+            }
+        }
+    });
+
+    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+    let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
+    let watcher = tokio::spawn(run_cdp_watcher_with_backoff(
+        cmd_rx,
+        ev_tx,
+        LatestBrowserFrameSlot::new(),
+        Arc::new(Mutex::new(None)),
+        Duration::from_millis(120),
+        Duration::from_millis(480),
+    ));
+
+    cmd_tx
+        .send(CdpWatcherCmd::ConfigureEndpoint {
+            host: "127.0.0.1".to_string(),
+            port,
+        })
+        .unwrap();
+    cmd_tx
+        .send(CdpWatcherCmd::Subscribe { target_id: None })
+        .unwrap();
+
+    tokio::time::sleep(Duration::from_millis(320)).await;
+    let count = ws_attempts.load(Ordering::SeqCst);
+    assert!(
+        (1..=3).contains(&count),
+        "expected bounded backoff (1..=3 WS attempts in 320ms with 120ms/240ms backoff), got {count}"
+    );
+
+    drop(cmd_tx);
+    let _ = stop_tx.send(());
+    let _ = timeout(Duration::from_secs(2), watcher).await;
+    let _ = timeout(Duration::from_secs(2), server).await;
+}
+
+#[tokio::test]
+async fn cdp_watcher_coalesces_unread_frames_without_stalling_acks() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let jpeg_b64 = make_test_jpeg_b64(2, 2);
+    let (acks_done_tx, acks_done_rx) = tokio::sync::oneshot::channel::<Vec<i64>>();
+
+    let server = tokio::spawn(async move {
+        let (mut http_sock, _) = listener.accept().await.unwrap();
+        let mut req_buf = [0u8; 512];
+        let _ = http_sock.read(&mut req_buf).await.unwrap();
+        let body = format!(
+            r#"{{"webSocketDebuggerUrl":"ws://127.0.0.1:{port}/devtools/browser/coalesce"}}"#
+        );
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        http_sock.write_all(resp.as_bytes()).await.unwrap();
+        http_sock.flush().await.unwrap();
+
+        let (ws_sock, _) = listener.accept().await.unwrap();
+        let ws = tokio_tungstenite::accept_async(ws_sock).await.unwrap();
+        let (mut ws_tx, mut ws_rx) = ws.split();
+
+        let _ = ws_rx.next().await;
+        ws_tx
+            .send(Message::Text(
+                json!({
+                    "method": "Target.targetCreated",
+                    "params": {
+                        "targetInfo": {
+                            "targetId": "t1",
+                            "type": "page",
+                            "title": "Fast Page",
+                            "url": "https://fast.example.test"
+                        }
+                    }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+        let _ = ws_rx.next().await;
+        ws_tx
+            .send(Message::Text(
+                json!({
+                    "method": "Target.attachedToTarget",
+                    "params": {
+                        "sessionId": "sid-c",
+                        "targetInfo": {
+                            "targetId": "t1",
+                            "type": "page",
+                            "title": "Fast Page",
+                            "url": "https://fast.example.test"
+                        }
+                    }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+        let _ = ws_rx.next().await;
+        let _ = ws_rx.next().await;
+
+        let mut acks = Vec::new();
+        for fid in 1..=3i64 {
+            ws_tx
+                .send(Message::Text(
+                    json!({
+                        "method": "Page.screencastFrame",
+                        "sessionId": "sid-c",
+                        "params": {
+                            "data": jpeg_b64,
+                            "sessionId": fid
+                        }
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+            let ack_msg = ws_rx.next().await.unwrap().unwrap().into_text().unwrap();
+            let ack_val: Value = serde_json::from_str(&ack_msg).unwrap();
+            assert_eq!(ack_val["method"], "Page.screencastFrameAck");
+            acks.push(ack_val["params"]["sessionId"].as_i64().unwrap());
+        }
+        let _ = acks_done_tx.send(acks);
+    });
+
+    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+    let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
+    let frame_slot = LatestBrowserFrameSlot::new();
+    let watcher = tokio::spawn(run_cdp_watcher(
+        cmd_rx,
+        ev_tx,
+        frame_slot.clone(),
+        Arc::new(Mutex::new(None)),
+    ));
+
+    cmd_tx
+        .send(CdpWatcherCmd::ConfigureEndpoint {
+            host: "127.0.0.1".to_string(),
+            port,
+        })
+        .unwrap();
+    cmd_tx
+        .send(CdpWatcherCmd::Subscribe { target_id: None })
+        .unwrap();
+
+    let acks = timeout(Duration::from_secs(3), acks_done_rx)
+        .await
+        .expect("watcher must keep acking even while UI never drains frame_slot")
+        .unwrap();
+    assert_eq!(acks, vec![1, 2, 3]);
+    assert_eq!(frame_slot.coalesced_count(), 2);
+    let kept = frame_slot.take().expect("latest frame retained");
+    assert_eq!(kept.target_id, "t1");
+    assert!(frame_slot.take().is_none());
+
+    drop(cmd_tx);
+    let _ = timeout(Duration::from_secs(2), watcher).await;
+    let _ = timeout(Duration::from_secs(2), server).await;
 }

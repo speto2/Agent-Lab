@@ -135,6 +135,7 @@ pub enum AgentWindowAction {
         agent_id: Uuid,
         follow: bool,
     },
+    BrowserTakeWatch(Uuid),
 }
 
 /// Widget id of an agent's chat composer text field (stable across frames

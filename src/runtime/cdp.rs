@@ -1,8 +1,11 @@
 use base64::Engine;
 use eframe::egui;
 use futures_util::{SinkExt, StreamExt};
+use image::{ImageFormat, ImageReader, Limits};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
+use std::io::Cursor;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -10,6 +13,7 @@ use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
 use uuid::Uuid;
 
@@ -19,6 +23,12 @@ use crate::runtime::protocol::RuntimeEvent;
 pub const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 pub const MAX_VERSION_BODY_BYTES: usize = 1024 * 1024;
 pub const MAX_SCREENCAST_JPEG_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_DECODE_WIDTH: u32 = 4096;
+pub const MAX_DECODE_HEIGHT: u32 = 4096;
+pub const MAX_DECODE_PIXELS: u64 = 8 * 1024 * 1024;
+pub const MAX_DECODE_ALLOC_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_WS_MESSAGE_BYTES: usize = 12 * 1024 * 1024;
+pub const MAX_WS_FRAME_BYTES: usize = 12 * 1024 * 1024;
 pub const SCREENCAST_QUALITY: u8 = 60;
 pub const SCREENCAST_MAX_WIDTH: u32 = 1280;
 pub const SCREENCAST_MAX_HEIGHT: u32 = 800;
@@ -27,6 +37,58 @@ pub const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
 pub const MAX_BACKOFF: Duration = Duration::from_secs(15);
 const HTTP_IO_TIMEOUT: Duration = Duration::from_secs(2);
 const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone)]
+pub struct BrowserFramePacket {
+    pub target_id: String,
+    pub image: Arc<egui::ColorImage>,
+    pub url: String,
+    pub title: String,
+}
+
+#[derive(Clone, Default)]
+pub struct LatestBrowserFrameSlot {
+    slot: Arc<Mutex<Option<BrowserFramePacket>>>,
+    coalesced_frames: Arc<AtomicU64>,
+}
+
+impl LatestBrowserFrameSlot {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn publish(&self, frame: BrowserFramePacket) -> bool {
+        let replaced = if let Ok(mut guard) = self.slot.lock() {
+            guard.replace(frame).is_some()
+        } else {
+            false
+        };
+        if replaced {
+            self.coalesced_frames.fetch_add(1, Ordering::Relaxed);
+        }
+        replaced
+    }
+
+    pub fn take(&self) -> Option<BrowserFramePacket> {
+        self.slot.lock().ok().and_then(|mut guard| guard.take())
+    }
+
+    pub fn clear(&self) {
+        if let Ok(mut guard) = self.slot.lock() {
+            *guard = None;
+        }
+    }
+
+    pub fn coalesced_count(&self) -> u64 {
+        self.coalesced_frames.load(Ordering::Relaxed)
+    }
+}
+
+pub fn cdp_ws_config() -> WebSocketConfig {
+    WebSocketConfig::default()
+        .max_message_size(Some(MAX_WS_MESSAGE_BYTES))
+        .max_frame_size(Some(MAX_WS_FRAME_BYTES))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BrowserTarget {
@@ -84,8 +146,12 @@ pub enum CdpIncoming {
     },
 }
 
+pub fn next_backoff_capped(current: Duration, max_backoff: Duration) -> Duration {
+    current.saturating_mul(2).min(max_backoff)
+}
+
 pub fn next_backoff(current: Duration) -> Duration {
-    current.saturating_mul(2).min(MAX_BACKOFF)
+    next_backoff_capped(current, MAX_BACKOFF)
 }
 
 pub fn format_endpoint(host: &str, port: u16) -> String {
@@ -453,7 +519,32 @@ pub fn decode_screencast_jpeg(b64: &str) -> Result<egui::ColorImage, String> {
             bytes.len()
         ));
     }
-    let dyn_img = image::load_from_memory_with_format(&bytes, image::ImageFormat::Jpeg)
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_DECODE_WIDTH);
+    limits.max_image_height = Some(MAX_DECODE_HEIGHT);
+    limits.max_alloc = Some(MAX_DECODE_ALLOC_BYTES);
+
+    let mut dim_reader = ImageReader::with_format(Cursor::new(&bytes), ImageFormat::Jpeg);
+    dim_reader.limits(limits.clone());
+    let (width, height) = dim_reader
+        .into_dimensions()
+        .map_err(|e| format!("Failed to read JPEG screencast dimensions: {e}"))?;
+    if width == 0 || height == 0 || width > MAX_DECODE_WIDTH || height > MAX_DECODE_HEIGHT {
+        return Err(format!(
+            "Screencast JPEG dimensions {width}x{height} exceed limit {MAX_DECODE_WIDTH}x{MAX_DECODE_HEIGHT}"
+        ));
+    }
+    let pixels = (width as u64).saturating_mul(height as u64);
+    if pixels > MAX_DECODE_PIXELS {
+        return Err(format!(
+            "Screencast JPEG pixel count {pixels} ({width}x{height}) exceeds limit {MAX_DECODE_PIXELS}"
+        ));
+    }
+
+    let mut reader = ImageReader::with_format(Cursor::new(&bytes), ImageFormat::Jpeg);
+    reader.limits(limits);
+    let dyn_img = reader
+        .decode()
         .map_err(|e| format!("Failed to decode JPEG screencast frame: {e}"))?;
     let rgba = dyn_img.into_rgba8();
     let size = [rgba.width() as usize, rgba.height() as usize];
@@ -497,17 +588,21 @@ pub fn attribute_browser_targets(
     latest_changed.map(|tid| (agent_id, tid))
 }
 
+fn request_ui_repaint(repaint_ctx: &Arc<Mutex<Option<egui::Context>>>) {
+    if let Ok(guard) = repaint_ctx.lock() {
+        if let Some(ref ctx) = *guard {
+            ctx.request_repaint();
+        }
+    }
+}
+
 fn emit_event(
     event_tx: &mpsc::UnboundedSender<RuntimeEvent>,
     repaint_ctx: &Arc<Mutex<Option<egui::Context>>>,
     ev: RuntimeEvent,
 ) {
     let _ = event_tx.send(ev);
-    if let Ok(guard) = repaint_ctx.lock() {
-        if let Some(ref ctx) = *guard {
-            ctx.request_repaint();
-        }
-    }
+    request_ui_repaint(repaint_ctx);
 }
 
 fn upsert_target(targets: &mut Vec<BrowserTarget>, target: BrowserTarget) {
@@ -519,16 +614,36 @@ fn upsert_target(targets: &mut Vec<BrowserTarget>, target: BrowserTarget) {
 }
 
 pub async fn run_cdp_watcher(
+    cmd_rx: mpsc::UnboundedReceiver<CdpWatcherCmd>,
+    event_tx: mpsc::UnboundedSender<RuntimeEvent>,
+    frame_slot: LatestBrowserFrameSlot,
+    repaint_ctx: Arc<Mutex<Option<egui::Context>>>,
+) {
+    run_cdp_watcher_with_backoff(
+        cmd_rx,
+        event_tx,
+        frame_slot,
+        repaint_ctx,
+        INITIAL_BACKOFF,
+        MAX_BACKOFF,
+    )
+    .await;
+}
+
+pub async fn run_cdp_watcher_with_backoff(
     mut cmd_rx: mpsc::UnboundedReceiver<CdpWatcherCmd>,
     event_tx: mpsc::UnboundedSender<RuntimeEvent>,
+    frame_slot: LatestBrowserFrameSlot,
     repaint_ctx: Arc<Mutex<Option<egui::Context>>>,
+    initial_backoff: Duration,
+    max_backoff: Duration,
 ) {
     let mut host = DEFAULT_CDP_HOST.to_string();
     let mut port = DEFAULT_CDP_PORT;
     let mut subscribed = false;
     let mut desired_target_id: Option<String> = None;
     let mut paused = false;
-    let mut backoff = INITIAL_BACKOFF;
+    let mut backoff = initial_backoff;
 
     loop {
         while !subscribed {
@@ -540,9 +655,11 @@ pub async fn run_cdp_watcher(
                 Some(CdpWatcherCmd::Subscribe { target_id }) => {
                     subscribed = true;
                     desired_target_id = target_id;
-                    backoff = INITIAL_BACKOFF;
+                    backoff = initial_backoff;
                 }
-                Some(CdpWatcherCmd::Unsubscribe) => {}
+                Some(CdpWatcherCmd::Unsubscribe) => {
+                    frame_slot.clear();
+                }
                 Some(CdpWatcherCmd::SetPaused(p)) => {
                     paused = p;
                 }
@@ -553,6 +670,7 @@ pub async fn run_cdp_watcher(
         let valid_host = match validate_loopback_host(&host) {
             Ok(h) => h,
             Err(reason) => {
+                frame_slot.clear();
                 emit_event(
                     &event_tx,
                     &repaint_ctx,
@@ -563,15 +681,17 @@ pub async fn run_cdp_watcher(
                         Some(CdpWatcherCmd::ConfigureEndpoint { host: h, port: p }) => {
                             host = h;
                             port = if p == 0 { DEFAULT_CDP_PORT } else { p };
-                            backoff = INITIAL_BACKOFF;
+                            backoff = initial_backoff;
                             break;
                         }
                         Some(CdpWatcherCmd::Unsubscribe) => {
                             subscribed = false;
+                            frame_slot.clear();
                             break;
                         }
                         Some(CdpWatcherCmd::Subscribe { target_id }) => {
                             desired_target_id = target_id;
+                            backoff = initial_backoff;
                             break;
                         }
                         Some(CdpWatcherCmd::SetPaused(p)) => {
@@ -596,6 +716,7 @@ pub async fn run_cdp_watcher(
         let ws_url = match fetch_cdp_ws_url(&valid_host, port).await {
             Ok(url) => url,
             Err(reason) => {
+                frame_slot.clear();
                 emit_event(
                     &event_tx,
                     &repaint_ctx,
@@ -604,6 +725,8 @@ pub async fn run_cdp_watcher(
                 if !wait_backoff(
                     backoff,
                     &mut backoff,
+                    initial_backoff,
+                    max_backoff,
                     &mut cmd_rx,
                     &mut host,
                     &mut port,
@@ -622,6 +745,7 @@ pub async fn run_cdp_watcher(
         let request = match build_ws_request_no_origin(&ws_url) {
             Ok(req) => req,
             Err(reason) => {
+                frame_slot.clear();
                 emit_event(
                     &event_tx,
                     &repaint_ctx,
@@ -630,6 +754,8 @@ pub async fn run_cdp_watcher(
                 if !wait_backoff(
                     backoff,
                     &mut backoff,
+                    initial_backoff,
+                    max_backoff,
                     &mut cmd_rx,
                     &mut host,
                     &mut port,
@@ -647,12 +773,13 @@ pub async fn run_cdp_watcher(
 
         let ws_stream = match timeout(
             WS_CONNECT_TIMEOUT,
-            tokio_tungstenite::connect_async(request),
+            tokio_tungstenite::connect_async_with_config(request, Some(cdp_ws_config()), false),
         )
         .await
         {
             Ok(Ok((stream, _resp))) => stream,
             Ok(Err(e)) => {
+                frame_slot.clear();
                 emit_event(
                     &event_tx,
                     &repaint_ctx,
@@ -663,6 +790,8 @@ pub async fn run_cdp_watcher(
                 if !wait_backoff(
                     backoff,
                     &mut backoff,
+                    initial_backoff,
+                    max_backoff,
                     &mut cmd_rx,
                     &mut host,
                     &mut port,
@@ -677,6 +806,7 @@ pub async fn run_cdp_watcher(
                 continue;
             }
             Err(_) => {
+                frame_slot.clear();
                 emit_event(
                     &event_tx,
                     &repaint_ctx,
@@ -687,6 +817,8 @@ pub async fn run_cdp_watcher(
                 if !wait_backoff(
                     backoff,
                     &mut backoff,
+                    initial_backoff,
+                    max_backoff,
                     &mut cmd_rx,
                     &mut host,
                     &mut port,
@@ -702,20 +834,12 @@ pub async fn run_cdp_watcher(
             }
         };
 
-        backoff = INITIAL_BACKOFF;
-        emit_event(
-            &event_tx,
-            &repaint_ctx,
-            RuntimeEvent::BrowserStatus(BrowserConnectionStatus::Connected {
-                endpoint: endpoint.clone(),
-            }),
-        );
-
         let (mut writer, mut reader) = ws_stream.split();
         let mut next_id: u64 = 1;
         let discover_cmd = cdp_discover_targets_cmd(next_id);
         next_id += 1;
         if let Err(e) = writer.send(Message::Text(discover_cmd.into())).await {
+            frame_slot.clear();
             emit_event(
                 &event_tx,
                 &repaint_ctx,
@@ -723,8 +847,32 @@ pub async fn run_cdp_watcher(
                     reason: format!("WebSocket write failed: {e}"),
                 }),
             );
+            if !wait_backoff(
+                backoff,
+                &mut backoff,
+                initial_backoff,
+                max_backoff,
+                &mut cmd_rx,
+                &mut host,
+                &mut port,
+                &mut subscribed,
+                &mut desired_target_id,
+                &mut paused,
+            )
+            .await
+            {
+                return;
+            }
             continue;
         }
+
+        emit_event(
+            &event_tx,
+            &repaint_ctx,
+            RuntimeEvent::BrowserStatus(BrowserConnectionStatus::Connected {
+                endpoint: endpoint.clone(),
+            }),
+        );
 
         let mut targets: Vec<BrowserTarget> = Vec::new();
         let mut attached: Option<(String, String)> = None;
@@ -743,13 +891,15 @@ pub async fn run_cdp_watcher(
                             if h != host || new_port != port {
                                 host = h;
                                 port = new_port;
-                                backoff = INITIAL_BACKOFF;
+                                backoff = initial_backoff;
+                                frame_slot.clear();
                                 let _ = writer.close().await;
                                 break;
                             }
                         }
                         Some(CdpWatcherCmd::Unsubscribe) => {
                             subscribed = false;
+                            frame_slot.clear();
                             if let Some((_, sid)) = attached.take() {
                                 let stop = cdp_stop_screencast_cmd(next_id, &sid);
                                 next_id += 1;
@@ -772,6 +922,7 @@ pub async fn run_cdp_watcher(
                             let target_to_watch = pick_target(&targets, desired_target_id.as_deref());
                             let current_tid = attached.as_ref().map(|(t, _)| t.as_str());
                             if target_to_watch.as_deref() != current_tid {
+                                frame_slot.clear();
                                 if let Some((_, sid)) = attached.take() {
                                     pending_ack = None;
                                     let stop = cdp_stop_screencast_cmd(next_id, &sid);
@@ -828,6 +979,7 @@ pub async fn run_cdp_watcher(
                             let Some(parsed) = parse_cdp_message(text.as_str()) else {
                                 continue;
                             };
+                            backoff = initial_backoff;
                             match parsed {
                                 CdpIncoming::TargetCreated(target)
                                 | CdpIncoming::TargetInfoChanged(target) => {
@@ -865,6 +1017,7 @@ pub async fn run_cdp_watcher(
                                     if was_attached {
                                         attached = None;
                                         pending_ack = None;
+                                        frame_slot.clear();
                                     }
                                     if was_requested {
                                         attach_requested_for = None;
@@ -909,6 +1062,7 @@ pub async fn run_cdp_watcher(
                                             let closed_id = target_id.unwrap_or_else(|| attached_tid.clone());
                                             attached = None;
                                             pending_ack = None;
+                                            frame_slot.clear();
                                             emit_event(
                                                 &event_tx,
                                                 &repaint_ctx,
@@ -943,16 +1097,13 @@ pub async fn run_cdp_watcher(
                                                 .find(|t| &t.target_id == attached_tid)
                                                 .map(|t| (t.url.clone(), t.title.clone()))
                                                 .unwrap_or_default();
-                                            emit_event(
-                                                &event_tx,
-                                                &repaint_ctx,
-                                                RuntimeEvent::BrowserFrame {
-                                                    target_id: attached_tid.clone(),
-                                                    image: Arc::new(img),
-                                                    url,
-                                                    title,
-                                                },
-                                            );
+                                            frame_slot.publish(BrowserFramePacket {
+                                                target_id: attached_tid.clone(),
+                                                image: Arc::new(img),
+                                                url,
+                                                title,
+                                            });
+                                            request_ui_repaint(&repaint_ctx);
                                         }
                                         Ok(Err(err)) => {
                                             tracing::warn!("Failed to decode CDP screencast JPEG: {err}");
@@ -988,6 +1139,7 @@ pub async fn run_cdp_watcher(
         }
 
         if let Some(reason) = disconnect_reason {
+            frame_slot.clear();
             emit_event(
                 &event_tx,
                 &repaint_ctx,
@@ -999,6 +1151,8 @@ pub async fn run_cdp_watcher(
             if !wait_backoff(
                 backoff,
                 &mut backoff,
+                initial_backoff,
+                max_backoff,
                 &mut cmd_rx,
                 &mut host,
                 &mut port,
@@ -1027,6 +1181,8 @@ fn pick_target(targets: &[BrowserTarget], desired: Option<&str>) -> Option<Strin
 async fn wait_backoff(
     delay: Duration,
     backoff: &mut Duration,
+    initial_backoff: Duration,
+    max_backoff: Duration,
     cmd_rx: &mut mpsc::UnboundedReceiver<CdpWatcherCmd>,
     host: &mut String,
     port: &mut u16,
@@ -1039,7 +1195,7 @@ async fn wait_backoff(
     loop {
         tokio::select! {
             _ = &mut sleep => {
-                *backoff = next_backoff(*backoff);
+                *backoff = next_backoff_capped(*backoff, max_backoff);
                 return true;
             }
             cmd = cmd_rx.recv() => {
@@ -1048,18 +1204,18 @@ async fn wait_backoff(
                     Some(CdpWatcherCmd::ConfigureEndpoint { host: h, port: p }) => {
                         *host = h;
                         *port = if p == 0 { DEFAULT_CDP_PORT } else { p };
-                        *backoff = INITIAL_BACKOFF;
+                        *backoff = initial_backoff;
                         return true;
                     }
                     Some(CdpWatcherCmd::Unsubscribe) => {
                         *subscribed = false;
-                        *backoff = INITIAL_BACKOFF;
+                        *backoff = initial_backoff;
                         return true;
                     }
                     Some(CdpWatcherCmd::Subscribe { target_id }) => {
                         *subscribed = true;
                         *desired_target_id = target_id;
-                        *backoff = INITIAL_BACKOFF;
+                        *backoff = initial_backoff;
                         return true;
                     }
                     Some(CdpWatcherCmd::SetPaused(p)) => {

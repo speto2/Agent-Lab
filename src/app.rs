@@ -111,10 +111,21 @@ pub fn runtime_event_agent(ev: &RuntimeEvent) -> Option<Uuid> {
         | RuntimeEvent::LabGitStatusesUpdated(_)
         | RuntimeEvent::AgyBrowserRegistered(_)
         | RuntimeEvent::BrowserTargets(_)
-        | RuntimeEvent::BrowserFrame { .. }
         | RuntimeEvent::BrowserStatus(_)
         | RuntimeEvent::BrowserTargetClosed { .. } => None,
     }
+}
+
+pub fn resolve_active_browser_watcher(
+    current_active: Option<Uuid>,
+    open_browser_agents: &[Uuid],
+) -> Option<Uuid> {
+    if let Some(active) = current_active {
+        if open_browser_agents.contains(&active) {
+            return Some(active);
+        }
+    }
+    open_browser_agents.first().copied()
 }
 
 /// Adds a tool call to a message, or refreshes the existing record with the same
@@ -330,6 +341,7 @@ pub struct AgentLabApp {
     theme_reapply: bool,
     browser_status: BrowserConnectionStatus,
     browser_targets: Vec<BrowserTarget>,
+    active_browser_watcher_agent: Option<Uuid>,
     browser_watcher_active: bool,
     browser_subscribed_target: Option<String>,
     browser_watcher_paused: bool,
@@ -477,6 +489,7 @@ impl AgentLabApp {
                 reason: "Not watching".to_string(),
             },
             browser_targets: Vec::new(),
+            active_browser_watcher_agent: None,
             browser_watcher_active: false,
             browser_subscribed_target: None,
             browser_watcher_paused: false,
@@ -1210,29 +1223,6 @@ impl AgentLabApp {
                     }
                     self.reconcile_browser_watcher();
                 }
-                RuntimeEvent::BrowserFrame {
-                    target_id,
-                    image,
-                    url,
-                    title,
-                } => {
-                    for &agent_id in &self.open_agent_windows {
-                        if let Some(win_state) = self.agent_window_states.get_mut(&agent_id) {
-                            if win_state.active_tab != AgentTab::Browser {
-                                continue;
-                            }
-                            let matches_target = win_state.browser.selected_target_id.is_none()
-                                || win_state.browser.selected_target_id.as_deref()
-                                    == Some(target_id.as_str());
-                            if matches_target {
-                                win_state.browser.pending_image = Some(image.clone());
-                                win_state.browser.last_url = url.clone();
-                                win_state.browser.last_title = title.clone();
-                                win_state.browser.last_error = None;
-                            }
-                        }
-                    }
-                }
                 RuntimeEvent::BrowserTargetClosed { target_id } => {
                     self.browser_target_owners.remove(&target_id);
                     for win_state in self.agent_window_states.values_mut() {
@@ -1252,6 +1242,25 @@ impl AgentLabApp {
                         }
                     }
                     self.reconcile_browser_watcher();
+                }
+            }
+        }
+        if let Some(frame) = self.runtime.take_latest_browser_frame() {
+            if let Some(active_agent_id) = self.active_browser_watcher_agent {
+                if self.open_agent_windows.contains(&active_agent_id) {
+                    if let Some(win_state) = self.agent_window_states.get_mut(&active_agent_id) {
+                        if win_state.active_tab == AgentTab::Browser {
+                            let matches_target = win_state.browser.selected_target_id.is_none()
+                                || win_state.browser.selected_target_id.as_deref()
+                                    == Some(frame.target_id.as_str());
+                            if matches_target {
+                                win_state.browser.pending_image = Some(frame.image);
+                                win_state.browser.last_url = frame.url;
+                                win_state.browser.last_title = frame.title;
+                                win_state.browser.last_error = None;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1335,8 +1344,7 @@ impl AgentLabApp {
     }
 
     fn reconcile_browser_watcher(&mut self) {
-        let mut active_browser_agent: Option<Uuid> = None;
-        let mut active_set: HashSet<Uuid> = HashSet::new();
+        let mut open_browser_agents: Vec<Uuid> = Vec::new();
         for &agent_id in &self.open_agent_windows {
             let has_browser = self
                 .agents
@@ -1347,13 +1355,16 @@ impl AgentLabApp {
                 .get(&agent_id)
                 .is_some_and(|w| w.active_tab == AgentTab::Browser);
             if has_browser && on_browser_tab {
-                active_set.insert(agent_id);
-                active_browser_agent = Some(agent_id);
+                open_browser_agents.push(agent_id);
             }
         }
 
+        let active_browser_agent =
+            resolve_active_browser_watcher(self.active_browser_watcher_agent, &open_browser_agents);
+        self.active_browser_watcher_agent = active_browser_agent;
+
         for (agent_id, win_state) in &mut self.agent_window_states {
-            if !active_set.contains(agent_id)
+            if active_browser_agent != Some(*agent_id)
                 && (win_state.browser.texture.is_some()
                     || win_state.browser.pending_image.is_some())
             {
@@ -2292,9 +2303,14 @@ impl eframe::App for AgentLabApp {
                 .get(&agent_id)
                 .cloned()
                 .unwrap_or_else(|| AgentUsageStats::empty(agent_id));
+            let active_watcher_owner = match self.active_browser_watcher_agent {
+                Some(owner_id) if owner_id != agent_id => Some(self.agent_name(owner_id)),
+                _ => None,
+            };
             let win_state = self.agent_window_states.entry(agent_id).or_default();
             if agent.browser_access == BrowserAccess::Attach {
                 win_state.browser.status = self.browser_status.clone();
+                win_state.browser.active_watcher_owner = active_watcher_owner;
                 if win_state.active_tab == AgentTab::Browser {
                     win_state.browser.targets = self.browser_targets.clone();
                     win_state.browser.endpoint_display = browser_endpoint_display.clone();
@@ -2513,6 +2529,7 @@ impl eframe::App for AgentLabApp {
                     agent_id,
                     target_id,
                 } => {
+                    self.active_browser_watcher_agent = Some(agent_id);
                     if let Some(win_state) = self.agent_window_states.get_mut(&agent_id) {
                         win_state.browser.selected_target_id = target_id;
                         win_state.browser.last_error = None;
@@ -2520,6 +2537,7 @@ impl eframe::App for AgentLabApp {
                     }
                 }
                 AgentWindowAction::BrowserSetPaused { agent_id, paused } => {
+                    self.active_browser_watcher_agent = Some(agent_id);
                     if let Some(win_state) = self.agent_window_states.get_mut(&agent_id) {
                         win_state.browser.paused = paused;
                     }
@@ -2528,6 +2546,9 @@ impl eframe::App for AgentLabApp {
                     if let Some(win_state) = self.agent_window_states.get_mut(&agent_id) {
                         win_state.browser.follow_agent = follow;
                     }
+                }
+                AgentWindowAction::BrowserTakeWatch(agent_id) => {
+                    self.active_browser_watcher_agent = Some(agent_id);
                 }
             }
         }
