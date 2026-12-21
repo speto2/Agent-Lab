@@ -11,6 +11,7 @@ use crate::model::{
     Provider, QuotaBucket, QuotaGroup, StationKind, TurnUsage, WorkflowRun,
 };
 use crate::runtime::browser::{is_browser_mcp_server, BrowserMcp};
+use crate::runtime::cdp::{BrowserConnectionStatus, BrowserTarget};
 
 /// Runtime-owned session lifecycle and auto-compaction policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -196,6 +197,11 @@ pub enum RuntimeEvent {
         scan_id: Option<u64>,
     },
     AgyBrowserRegistered(Result<String, String>),
+    BrowserTargets(Vec<BrowserTarget>),
+    BrowserStatus(BrowserConnectionStatus),
+    BrowserTargetClosed {
+        target_id: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]

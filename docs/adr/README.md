@@ -9,3 +9,4 @@ Non-obvious architectural and behavioral decisions extracted from code comments 
 | [0003](0003-agent-memory-retention-and-legacy-import.md) | Agent memory auto-pruning scope and legacy file migration | `src/db/store.rs`, `src/model/agent.rs` |
 | [0004](0004-agy-deferred-persona-header.md) | Deferred `[System Persona & Instructions]` header for `agy` | `src/db/store.rs` |
 | [0005](0005-fixed-ring-agent-layout-and-station-resolution.md) | Fixed concentric ring layout and station resolution | `src/sim/world.rs`, `src/model/chat.rs` |
+| [0006](0006-browser-watcher-frame-coalescing-and-single-active-tab.md) | Browser watcher frame coalescing and single-active watch tab | `src/runtime/cdp.rs`, `src/runtime/manager.rs`, `src/ui/browser_view.rs`, `src/app.rs` |

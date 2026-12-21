@@ -76,6 +76,15 @@ pub enum RuntimeCommand {
         host: String,
         port: u16,
     },
+    SetBrowserEndpoint {
+        host: String,
+        port: u16,
+    },
+    BrowserSubscribe {
+        target_id: Option<String>,
+    },
+    BrowserUnsubscribe,
+    BrowserPause(bool),
 }
 
 /// Workflows with a run in flight. A second run of the same workflow would
@@ -112,6 +121,7 @@ pub struct RuntimeHandle {
     pub cmd_tx: mpsc::UnboundedSender<RuntimeCommand>,
     pub event_rx: mpsc::UnboundedReceiver<RuntimeEvent>,
     repaint_ctx: Arc<Mutex<Option<eframe::egui::Context>>>,
+    browser_frame_slot: crate::runtime::cdp::LatestBrowserFrameSlot,
 }
 
 impl RuntimeHandle {
@@ -124,6 +134,7 @@ impl RuntimeHandle {
                 cmd_tx,
                 event_rx,
                 repaint_ctx: Arc::new(Mutex::new(None)),
+                browser_frame_slot: crate::runtime::cdp::LatestBrowserFrameSlot::new(),
             },
             event_tx,
         )
@@ -141,6 +152,10 @@ impl RuntimeHandle {
 
     pub fn try_recv_event(&mut self) -> Option<RuntimeEvent> {
         self.event_rx.try_recv().ok()
+    }
+
+    pub fn take_latest_browser_frame(&self) -> Option<crate::runtime::cdp::BrowserFramePacket> {
+        self.browser_frame_slot.take()
     }
 }
 
@@ -478,6 +493,8 @@ pub fn spawn_runtime(store: Store, initial_scheduler_enabled: bool) -> RuntimeHa
     let (event_tx, event_rx) = mpsc::unbounded_channel::<RuntimeEvent>();
     let repaint_ctx: Arc<Mutex<Option<eframe::egui::Context>>> = Arc::new(Mutex::new(None));
     let repaint_for_thread = repaint_ctx.clone();
+    let browser_frame_slot = crate::runtime::cdp::LatestBrowserFrameSlot::new();
+    let browser_frame_slot_for_thread = browser_frame_slot.clone();
 
     std::thread::Builder::new()
         .name("agent-lab-runtime".to_string())
@@ -500,6 +517,14 @@ pub fn spawn_runtime(store: Store, initial_scheduler_enabled: bool) -> RuntimeHa
 
                 let scheduler_enabled = Arc::new(AtomicBool::new(initial_scheduler_enabled));
                 let running_workflows: RunningWorkflows = Arc::new(Mutex::new(HashSet::new()));
+                let (cdp_tx, cdp_rx) =
+                    mpsc::unbounded_channel::<crate::runtime::cdp::CdpWatcherCmd>();
+                tokio::spawn(crate::runtime::cdp::run_cdp_watcher(
+                    cdp_rx,
+                    event_tx.clone(),
+                    browser_frame_slot_for_thread.clone(),
+                    repaint_for_thread.clone(),
+                ));
 
                 // Initial discovery & git status fetch
                 spawn_discovery(event_tx.clone(), repaint_for_thread.clone());
@@ -678,6 +703,25 @@ pub fn spawn_runtime(store: Store, initial_scheduler_enabled: bool) -> RuntimeHa
                                 }
                             });
                         }
+                        RuntimeCommand::SetBrowserEndpoint { host, port } => {
+                            let _ = cdp_tx.send(
+                                crate::runtime::cdp::CdpWatcherCmd::ConfigureEndpoint {
+                                    host,
+                                    port,
+                                },
+                            );
+                        }
+                        RuntimeCommand::BrowserSubscribe { target_id } => {
+                            let _ = cdp_tx
+                                .send(crate::runtime::cdp::CdpWatcherCmd::Subscribe { target_id });
+                        }
+                        RuntimeCommand::BrowserUnsubscribe => {
+                            let _ = cdp_tx.send(crate::runtime::cdp::CdpWatcherCmd::Unsubscribe);
+                        }
+                        RuntimeCommand::BrowserPause(paused) => {
+                            let _ =
+                                cdp_tx.send(crate::runtime::cdp::CdpWatcherCmd::SetPaused(paused));
+                        }
                     }
                 }
             });
@@ -688,6 +732,7 @@ pub fn spawn_runtime(store: Store, initial_scheduler_enabled: bool) -> RuntimeHa
         cmd_tx,
         event_rx,
         repaint_ctx,
+        browser_frame_slot,
     }
 }
 

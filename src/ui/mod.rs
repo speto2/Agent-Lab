@@ -1,4 +1,5 @@
 pub mod agent_window;
+pub mod browser_view;
 pub mod canvas;
 pub mod lab_dialog;
 pub mod markdown;
