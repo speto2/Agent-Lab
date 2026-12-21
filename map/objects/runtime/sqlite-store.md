@@ -21,11 +21,11 @@ Both the UI thread (`AgentLabApp`) and the background Tokio runtime (`TurnRunner
 
 - Constructors (`src/db/store.rs:30-49`): `Store::open(path)` (creates parent dirs, runs `init_schema`) and `Store::open_in_memory()`.
 - Migrations (`src/db/store.rs:839-908`): after the baseline tables, `run_migrations(conn, MIGRATIONS)` applies each not-yet-applied entry in its own transaction and bumps `PRAGMA user_version`; `schema_version()` reads it. `MIGRATIONS[0]` is the v1 baseline (no-op); `MIGRATIONS[1]` (v2) adds nullable `workflows.lab_id`. `add_column_if_missing` is the idempotent `ALTER TABLE ... ADD COLUMN` helper. A DB newer than the build is left untouched with a warning.
-- Overseer migrations: v4 `labs.kind TEXT NOT NULL DEFAULT 'standard'`, v5 `agents.kind TEXT NOT NULL DEFAULT 'worker'` + backfill-pending key, v6 `labs.auto_watch INTEGER` (NULL = global default), v7 `agent_presets` table + `agents.role_id` / `agents.personality_id`, v8 `agent_memories` table (indexed on `agent_id`) + `agents.memory_auto_prune INTEGER NOT NULL DEFAULT 1`, v9 `usage_stats.last_context_tokens INTEGER NOT NULL DEFAULT 0`. `tests/db_store.rs` asserts `schema_version() == MIGRATIONS.len()`.
+- Overseer & feature migrations: v4 `labs.kind TEXT NOT NULL DEFAULT 'standard'`, v5 `agents.kind TEXT NOT NULL DEFAULT 'worker'` + backfill-pending key, v6 `labs.auto_watch INTEGER` (NULL = global default), v7 `agent_presets` table + `agents.role_id` / `agents.personality_id`, v8 `agent_memories` table (indexed on `agent_id`) + `agents.memory_auto_prune INTEGER NOT NULL DEFAULT 1`, v9 `usage_stats.last_context_tokens INTEGER NOT NULL DEFAULT 0`, v10 `agents.browser_access TEXT NOT NULL DEFAULT 'off'`. `tests/db_store.rs` asserts `schema_version() == MIGRATIONS.len()`.
 - Schema: `PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;` and 10 tables:
   1. `labs` (room geometry + JSON `extra_dirs`, `accent_rgb`, `pinned_mcps`)
   2. `lab_links` (explicit `LabLink`s)
-  3. `agents` (`AgentConfig` + `session_id`, `role_id`, `personality_id`, `memory_auto_prune`)
+  3. `agents` (`AgentConfig` + `session_id`, `role_id`, `personality_id`, `memory_auto_prune`, `browser_access`)
   4. `messages` (indexed on `(agent_id, timestamp)`; `tool_calls_json`; `load_messages` returns the newest `limit` rows in chronological order, ties on `timestamp` broken by `rowid` = insertion order)
   5. `usage_stats` (keyed by `agent_id`)
   6. `workflows` (`trigger_json`, `steps_json`, `last_run_at`, `next_run_at`, nullable `lab_id` added by migration v2)

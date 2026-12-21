@@ -63,6 +63,7 @@ pub fn station_heat_key(kind: &StationKind) -> String {
         StationKind::ToolCode => "code".to_string(),
         StationKind::ToolTerminal => "shell".to_string(),
         StationKind::ToolWeb => "web".to_string(),
+        StationKind::ToolBrowser => "browser".to_string(),
         StationKind::ToolGit => "git".to_string(),
         StationKind::Command => "command".to_string(),
     }
@@ -738,12 +739,13 @@ fn push_tool_bay(stations: &mut Vec<StationLayout>, w: f32, h: f32) {
         (StationKind::ToolCode, "CODE", "files"),
         (StationKind::ToolTerminal, "SHELL", "bash"),
         (StationKind::ToolWeb, "WEB", "net"),
+        (StationKind::ToolBrowser, "BROWSER", "cdp"),
         (StationKind::ToolGit, "GIT", "vcs"),
     ];
     let bay_left = 14.0;
     let bay_right = w - 14.0;
     let gap = 8.0;
-    let tool_w = ((bay_right - bay_left - gap * 3.0) / 4.0).max(58.0);
+    let tool_w = ((bay_right - bay_left - gap * 4.0) / 5.0).max(58.0);
     let tool_y = h - 42.0;
     for (i, (kind, label, sub)) in tools.into_iter().enumerate() {
         stations.push(StationLayout {

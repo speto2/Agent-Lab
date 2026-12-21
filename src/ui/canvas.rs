@@ -1528,6 +1528,7 @@ fn station_tooltip(st: &StationLayout) -> String {
         StationKind::ToolCode => "Code & File Editing Workbench".to_string(),
         StationKind::ToolTerminal => "Terminal / Shell Command Workbench".to_string(),
         StationKind::ToolWeb => "Web Search & Network Workbench".to_string(),
+        StationKind::ToolBrowser => "Live Browser (Chrome CDP)".to_string(),
         StationKind::ToolGit => "Git / Version Control Bay".to_string(),
         // Kept for stored tool calls; these are no longer laid out in a Lab.
         StationKind::ThinkingDesk | StationKind::IdleLounge | StationKind::Command => {

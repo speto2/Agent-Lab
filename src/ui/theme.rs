@@ -1,5 +1,6 @@
 use eframe::egui::{self, Color32, CornerRadius, FontFamily, FontId, Stroke, TextStyle};
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 use std::sync::{OnceLock, RwLock};
 
 use crate::model::{AgentStatus, LinkKind, McpStatus, PermissionMode, Provider, RunStatus};
@@ -147,6 +148,9 @@ pub struct AppSettings {
     pub auto_compact_enabled: bool,
     pub auto_compact_tokens: u64,
     pub max_chain_depth: u8,
+    pub browser_cdp_host: String,
+    pub browser_cdp_port: u16,
+    pub browser_profile_dir: Option<PathBuf>,
 }
 
 impl Default for AppSettings {
@@ -165,11 +169,30 @@ impl Default for AppSettings {
             auto_compact_enabled: true,
             auto_compact_tokens: 400_000,
             max_chain_depth: crate::overseer::guard::DEFAULT_MAX_CHAIN_DEPTH,
+            browser_cdp_host: crate::runtime::browser::DEFAULT_CDP_HOST.to_string(),
+            browser_cdp_port: crate::runtime::browser::DEFAULT_CDP_PORT,
+            browser_profile_dir: None,
         }
     }
 }
 
 impl AppSettings {
+    pub fn try_browser_mcp(&self) -> Result<crate::runtime::browser::BrowserMcp, String> {
+        crate::runtime::browser::BrowserMcp::try_new(
+            &self.browser_cdp_host,
+            self.browser_cdp_port,
+            self.browser_profile_dir.clone(),
+        )
+    }
+
+    pub fn browser_mcp_raw(&self) -> crate::runtime::browser::BrowserMcp {
+        crate::runtime::browser::BrowserMcp::from_raw(
+            &self.browser_cdp_host,
+            self.browser_cdp_port,
+            self.browser_profile_dir.clone(),
+        )
+    }
+
     pub fn session_policy(&self) -> crate::runtime::protocol::SessionPolicy {
         crate::runtime::protocol::SessionPolicy {
             idle_reset_secs: if self.session_idle_reset_enabled {

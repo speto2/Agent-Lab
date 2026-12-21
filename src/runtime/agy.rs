@@ -8,8 +8,11 @@ use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 
 use crate::model::{
-    AgentStatus, AgyQuotaSnapshot, DiscoveredMcp, McpStatus, ModelOption, PermissionMode, Provider,
-    StationKind, TurnUsage,
+    AgentStatus, AgyQuotaSnapshot, BrowserAccess, DiscoveredMcp, McpStatus, ModelOption,
+    PermissionMode, Provider, StationKind, TurnUsage,
+};
+use crate::runtime::browser::{
+    preflight_browser, AGY_DENY_BROWSER_SETTINGS, BROWSER_ATTACH_PROMPT_HINT,
 };
 use crate::runtime::protocol::{
     classify_tool_station, extract_subagent_spawns, looks_like_permission_block,
@@ -39,13 +42,25 @@ pub fn build_agy_args(req: &TurnRequest) -> Vec<OsString> {
     // overseer or worker pack) rides on the first prompt of a conversation,
     // while compact reminders ride on resumed turns when set. Slash commands
     // (`raw_prompt`) bypass these headers so `agy -p` expands a leading `/name`.
+    let browser_hint = (req.agent.browser_access == BrowserAccess::Attach
+        && req.browser_mcp.is_some())
+    .then_some(BROWSER_ATTACH_PROMPT_HINT);
+    let sys = req.agent.system_prompt.trim();
     let prompt_text = if req.raw_prompt {
         req.prompt.clone()
-    } else if (!has_session || req.force_system_prompt) && !req.agent.system_prompt.trim().is_empty()
+    } else if (!has_session || req.force_system_prompt)
+        && (!sys.is_empty() || browser_hint.is_some())
     {
+        let mut sections = Vec::new();
+        if !sys.is_empty() {
+            sections.push(format!("[System Persona & Instructions]\n{sys}"));
+        }
+        if let Some(hint) = browser_hint {
+            sections.push(format!("[Browser Access]\n{hint}"));
+        }
         format!(
-            "[System Persona & Instructions]\n{}\n\n[User Request]\n{}",
-            req.agent.system_prompt.trim(),
+            "{}\n\n[User Request]\n{}",
+            sections.join("\n\n"),
             req.prompt
         )
     } else if has_session {
@@ -65,6 +80,9 @@ pub fn build_agy_args(req: &TurnRequest) -> Vec<OsString> {
             .filter(|s| !s.is_empty())
         {
             headers.push(format!("[Agent Lab]\n{reminder}"));
+        }
+        if let Some(hint) = browser_hint {
+            headers.push(format!("[Browser Access]\n{hint}"));
         }
         if headers.is_empty() {
             req.prompt.clone()
@@ -126,6 +144,11 @@ fn agy_session_flags(req: &TurnRequest) -> Vec<OsString> {
         args.push(dir.into());
     }
 
+    if req.agent.browser_access == BrowserAccess::Off {
+        args.push("--settings".into());
+        args.push(AGY_DENY_BROWSER_SETTINGS.into());
+    }
+
     args
 }
 
@@ -134,6 +157,12 @@ pub async fn run_agy_turn(
     event_tx: mpsc::UnboundedSender<RuntimeEvent>,
     mut cancel_rx: oneshot::Receiver<()>,
 ) -> Result<TurnOutcome, String> {
+    if req.agent.browser_access == BrowserAccess::Attach {
+        if let Some(ref browser) = req.browser_mcp {
+            preflight_browser(browser).await?;
+        }
+    }
+
     let started = Instant::now();
     let agent_id = req.agent.id;
     let lab_folders = req.all_lab_folders();

@@ -72,6 +72,10 @@ pub enum RuntimeCommand {
         /// Echoed back so the app can drop a scan made stale meanwhile.
         scan_id: u64,
     },
+    RegisterAgyBrowser {
+        host: String,
+        port: u16,
+    },
 }
 
 /// Workflows with a run in flight. A second run of the same workflow would
@@ -358,6 +362,7 @@ impl TurnRunner {
                         compact_req.raw_prompt = true;
                         compact_req.force_system_prompt = false;
                         compact_req.timeout_secs = Some(120);
+                        compact_req.browser_mcp = None;
 
                         let (compact_cancel_tx, compact_cancel_rx) = oneshot::channel::<()>();
                         let still_owned = {
@@ -653,6 +658,25 @@ pub fn spawn_runtime(store: Store, initial_scheduler_enabled: bool) -> RuntimeHa
                                     g.remove(&agent_id);
                                 }
                             }
+                        }
+                        RuntimeCommand::RegisterAgyBrowser { host, port } => {
+                            let tx = event_tx.clone();
+                            let repaint = repaint_for_thread.clone();
+                            tokio::spawn(async move {
+                                let res = tokio::task::spawn_blocking(move || {
+                                    crate::runtime::browser::run_agy_register(&host, port)
+                                })
+                                .await
+                                .unwrap_or_else(|e| {
+                                    Err(format!("Failed to run agy registration task: {e}"))
+                                });
+                                let _ = tx.send(RuntimeEvent::AgyBrowserRegistered(res));
+                                if let Ok(guard) = repaint.lock() {
+                                    if let Some(ref ctx) = *guard {
+                                        ctx.request_repaint();
+                                    }
+                                }
+                            });
                         }
                     }
                 }

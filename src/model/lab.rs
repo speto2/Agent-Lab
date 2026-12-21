@@ -190,6 +190,7 @@ pub enum StationKind {
     ToolCode,
     ToolTerminal,
     ToolWeb,
+    ToolBrowser,
     ToolGit,
     Command,
 }
@@ -208,6 +209,7 @@ impl StationKind {
             StationKind::ToolCode => "Code Bench".to_string(),
             StationKind::ToolTerminal => "Terminal".to_string(),
             StationKind::ToolWeb => "Web/Net".to_string(),
+            StationKind::ToolBrowser => "Browser".to_string(),
             StationKind::ToolGit => "Git Bay".to_string(),
             StationKind::Command => "Console".to_string(),
         }

@@ -5,8 +5,8 @@ use uuid::Uuid;
 
 use crate::model::{
     find_preset_by_id, ActivityEntry, AgentConfig, AgentKind, AgentStatus, AgentUsageStats,
-    AgyQuotaSnapshot, AvatarShape, BehaviorPreset, ChatMessage, ClaudeUsageSnapshot, EffortLevel,
-    Lab, MemoryEntry, MessageRole, ModelOption, PermissionMode, PresetKind, Provider,
+    AgyQuotaSnapshot, AvatarShape, BehaviorPreset, BrowserAccess, ChatMessage, ClaudeUsageSnapshot,
+    EffortLevel, Lab, MemoryEntry, MessageRole, ModelOption, PermissionMode, PresetKind, Provider,
     ToolCallRecord, ToolCallStatus,
 };
 use crate::overseer::log::{pending_count, ActionLogEntry, ActionStatus, LogTarget};
@@ -2907,6 +2907,33 @@ fn show_config_tab(
                         .size(typo.scaled_ui(11.0))
                         .color(theme::permission_color(draft.permission_mode)),
                 );
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label("Browser Access:");
+                    egui::ComboBox::from_id_salt(("cfg_browser", agent.id))
+                        .selected_text(draft.browser_access.label())
+                        .show_ui(ui, |ui| {
+                            for mode in BrowserAccess::ALL {
+                                ui.selectable_value(&mut draft.browser_access, mode, mode.label())
+                                    .on_hover_text(mode.description());
+                            }
+                        });
+                });
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new(draft.browser_access.description())
+                        .size(typo.scaled_ui(11.0))
+                        .color(pal.text_secondary),
+                );
+                if draft.browser_access == BrowserAccess::Attach {
+                    ui.add_space(2.0);
+                    ui.label(
+                        RichText::new("This agent can act in your logged-in Chrome profile.")
+                            .size(typo.scaled_ui(11.0))
+                            .strong()
+                            .color(pal.color_error),
+                    );
+                }
                 if agent.is_overseer() {
                     ui.add_space(6.0);
                     ui.checkbox(
@@ -3410,6 +3437,7 @@ fn is_config_dirty(live: &AgentConfig, draft: &AgentConfig) -> bool {
         || live.system_prompt != draft.system_prompt
         || live.extra_dirs != draft.extra_dirs
         || live.memory_auto_prune != draft.memory_auto_prune
+        || live.browser_access != draft.browser_access
 }
 
 // ---------------------------------------------------------------------------

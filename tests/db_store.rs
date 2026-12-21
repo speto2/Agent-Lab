@@ -1112,6 +1112,9 @@ fn app_settings_old_json_loads_with_session_defaults() {
     assert!(cfg.auto_compact_enabled);
     assert_eq!(cfg.auto_compact_tokens, 400_000);
     assert_eq!(cfg.max_chain_depth, 10);
+    assert_eq!(cfg.browser_cdp_host, "127.0.0.1");
+    assert_eq!(cfg.browser_cdp_port, 4444);
+    assert_eq!(cfg.browser_profile_dir, None);
 
     let mut disabled = cfg.clone();
     disabled.session_idle_reset_enabled = false;
@@ -1155,5 +1158,92 @@ fn v8_database_migrates_usage_stats_last_context_tokens() {
     let loaded = store.load_all_usage_stats().unwrap();
     assert_eq!(loaded.len(), 1);
     assert_eq!(loaded[0].last_context_tokens, 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v9_database_migrates_agents_browser_access_and_round_trips() {
+    use agent_lab::app::merge_saved_agent;
+    use agent_lab::model::BrowserAccess;
+    use rusqlite::Connection;
+
+    let dir = std::env::temp_dir().join(format!("agent-lab-v9-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("agent_lab.db");
+    let lab = Lab::new("Browser Lab", PathBuf::from("/tmp/blab"), [0.0, 0.0]);
+    let legacy_id = uuid::Uuid::new_v4();
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE agents (
+                id TEXT PRIMARY KEY,
+                lab_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                role TEXT NOT NULL,
+                provider TEXT NOT NULL,
+                model TEXT,
+                permission_mode TEXT NOT NULL,
+                effort TEXT,
+                system_prompt TEXT NOT NULL,
+                extra_dirs_json TEXT NOT NULL,
+                avatar_rgb_json TEXT NOT NULL,
+                avatar_shape TEXT NOT NULL,
+                session_id TEXT,
+                created_at TEXT NOT NULL,
+                kind TEXT NOT NULL DEFAULT 'worker',
+                role_id TEXT,
+                personality_id TEXT,
+                memory_auto_prune INTEGER NOT NULL DEFAULT 1
+            );
+            PRAGMA user_version = 9;",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO agents (
+                id, lab_id, name, role, provider, model, permission_mode, effort,
+                system_prompt, extra_dirs_json, avatar_rgb_json, avatar_shape,
+                session_id, created_at, kind, role_id, personality_id, memory_auto_prune
+             ) VALUES (?1, ?2, 'Legacy', 'Worker', 'claude', NULL, 'accept_edits', NULL,
+                       '', '[]', '[96,165,250]', '\"Circle\"', NULL, '2026-12-01T00:00:00Z',
+                       'worker', NULL, NULL, 1)",
+            rusqlite::params![legacy_id.to_string(), lab.id.to_string()],
+        )
+        .unwrap();
+    }
+
+    let store = Store::open(&db_path).unwrap();
+    assert_eq!(
+        store.schema_version().unwrap() as usize,
+        agent_lab::db::MIGRATIONS.len()
+    );
+    let loaded = store.load_all_agents().unwrap();
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0].id, legacy_id);
+    assert_eq!(loaded[0].browser_access, BrowserAccess::Off);
+
+    let mut attached = loaded[0].clone();
+    attached.browser_access = BrowserAccess::Attach;
+    store.upsert_agent(&attached).unwrap();
+    assert_eq!(
+        store.load_all_agents().unwrap()[0].browser_access,
+        BrowserAccess::Attach
+    );
+
+    let baseline = loaded[0].clone();
+    let mut stale_draft = baseline.clone();
+    stale_draft.name = "Renamed".to_string();
+    let merged_keep = merge_saved_agent(
+        &attached,
+        stale_draft,
+        Some(&baseline),
+        std::slice::from_ref(&lab),
+    );
+    assert_eq!(merged_keep.browser_access, BrowserAccess::Attach);
+
+    let mut edited_draft = attached.clone();
+    edited_draft.browser_access = BrowserAccess::Off;
+    let merged_change = merge_saved_agent(&attached, edited_draft, Some(&attached), &[lab]);
+    assert_eq!(merged_change.browser_access, BrowserAccess::Off);
+
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -401,6 +401,7 @@ fn station_kind_serde_keeps_old_names_and_adds_command() {
         (StationKind::ToolCode, "\"ToolCode\""),
         (StationKind::ToolTerminal, "\"ToolTerminal\""),
         (StationKind::ToolWeb, "\"ToolWeb\""),
+        (StationKind::ToolBrowser, "\"ToolBrowser\""),
         (StationKind::ToolGit, "\"ToolGit\""),
         (StationKind::Command, "\"Command\""),
     ] {
@@ -700,4 +701,62 @@ fn agy_step_without_subagent_info_yields_no_subagents_item() {
     assert!(!items
         .iter()
         .any(|i| matches!(i, ParsedStreamItem::SubAgents { .. })));
+}
+
+#[test]
+fn classifies_browser_mcp_tools_to_tool_browser_station() {
+    let folders = vec![PathBuf::from("/tmp/work")];
+    assert_eq!(
+        classify_tool_station(
+            "mcp__labbrowser__navigate_page",
+            Some(&json!({"url": "https://example.com"})),
+            &folders,
+        ),
+        StationKind::ToolBrowser
+    );
+    assert_eq!(
+        classify_tool_station("mcp_labbrowser_new_page", None, &folders),
+        StationKind::ToolBrowser
+    );
+    assert_eq!(
+        classify_tool_station(
+            "call_mcp_tool",
+            Some(&json!({"ServerName": "labbrowser", "ToolName": "list_pages"})),
+            &folders,
+        ),
+        StationKind::ToolBrowser
+    );
+    assert_eq!(
+        classify_tool_station(
+            "call_mcp_tool",
+            Some(&json!({"ServerName": "chrome-devtools", "ToolName": "list_pages"})),
+            &folders,
+        ),
+        StationKind::ToolBrowser
+    );
+    assert_eq!(
+        classify_tool_station("mcp__playwright__browser_navigate", None, &folders),
+        StationKind::ToolBrowser
+    );
+    assert_eq!(
+        classify_tool_station("mcp__claude-in-chrome__navigate", None, &folders),
+        StationKind::ToolBrowser
+    );
+    assert_eq!(
+        classify_tool_station("mcp__github__list_issues", None, &folders),
+        StationKind::Mcp("github".to_string())
+    );
+    assert_eq!(
+        classify_tool_station(
+            "call_mcp_tool",
+            Some(&json!({"ServerName": "context7", "ToolName": "query-docs"})),
+            &folders,
+        ),
+        StationKind::Mcp("context7".to_string())
+    );
+    assert_eq!(
+        classify_tool_station("WebSearch", Some(&json!({"query": "rust"})), &folders),
+        StationKind::ToolWeb
+    );
+    assert_eq!(StationKind::ToolBrowser.short_label(), "Browser");
 }

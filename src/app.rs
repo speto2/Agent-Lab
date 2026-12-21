@@ -8,9 +8,9 @@ use uuid::Uuid;
 use crate::db::Store;
 use crate::model::{
     ActivityEntry, AgentConfig, AgentStatus, AgentUsageStats, AgyQuotaSnapshot, BehaviorPreset,
-    ChatMessage, ClaudeRateLimitWindow, ClaudeUsageSnapshot, DiscoveredMcp, Lab, LabGitStatus,
-    LabLink, MemoryEntry, MemorySource, MessageRole, ModelOption, PermissionMode, PresetKind,
-    ToolCallRecord, ToolCallStatus, Workflow, WorkflowRun,
+    BrowserAccess, ChatMessage, ClaudeRateLimitWindow, ClaudeUsageSnapshot, DiscoveredMcp, Lab,
+    LabGitStatus, LabLink, MemoryEntry, MemorySource, MessageRole, ModelOption, PermissionMode,
+    PresetKind, ToolCallRecord, ToolCallStatus, Workflow, WorkflowRun,
 };
 use crate::runtime::agy::build_agy_interactive_args;
 use crate::runtime::claude::build_claude_interactive_args;
@@ -107,7 +107,8 @@ pub fn runtime_event_agent(ev: &RuntimeEvent) -> Option<Uuid> {
         | RuntimeEvent::ClaudeRateLimitUpdated(_)
         | RuntimeEvent::WorkflowRunUpdated(_)
         | RuntimeEvent::HandoffPacketFired { .. }
-        | RuntimeEvent::LabGitStatusesUpdated(_) => None,
+        | RuntimeEvent::LabGitStatusesUpdated(_)
+        | RuntimeEvent::AgyBrowserRegistered(_) => None,
     }
 }
 
@@ -157,6 +158,10 @@ pub fn merge_saved_agent(
         baseline.is_some_and(|b| b.permission_mode != updated.permission_mode);
     if !user_changed_permission {
         updated.permission_mode = existing.permission_mode;
+    }
+    let user_changed_browser = baseline.is_some_and(|b| b.browser_access != updated.browser_access);
+    if !user_changed_browser {
+        updated.browser_access = existing.browser_access;
     }
     // The kind is never edited in the Config tab. Overseers stay in their Lab,
     // and nothing moves into the Command Lab (it holds only the EO).
@@ -1121,6 +1126,14 @@ impl AgentLabApp {
                         self.request_slash_scan(agent_id);
                     }
                 }
+                RuntimeEvent::AgyBrowserRegistered(res) => {
+                    self.settings_panel_state.browser_register_in_flight = false;
+                    let ok = res.is_ok();
+                    self.settings_panel_state.browser_register_status = Some(res);
+                    if ok {
+                        self.runtime.send(RuntimeCommand::RefreshDiscovery);
+                    }
+                }
             }
         }
     }
@@ -1418,6 +1431,9 @@ impl AgentLabApp {
             false
         };
 
+        let browser_mcp = (agent.browser_access == BrowserAccess::Attach)
+            .then(|| self.app_settings.browser_mcp_raw());
+
         self.runtime.send(RuntimeCommand::SendPrompt {
             req: Box::new(TurnRequest {
                 agent,
@@ -1432,6 +1448,7 @@ impl AgentLabApp {
                 raw_prompt,
                 force_system_prompt,
                 auto_compact_window: None,
+                browser_mcp,
             }),
         });
     }
@@ -1509,6 +1526,19 @@ impl AgentLabApp {
         );
         let behavior_reminder =
             crate::overseer::knowledge::active_behavior_reminder(&agent, &self.custom_presets);
+        let browser_mcp = match crate::runtime::browser::preflight_terminal_browser(
+            &turn_agent,
+            &self.app_settings.browser_cdp_host,
+            self.app_settings.browser_cdp_port,
+            self.app_settings.browser_profile_dir.clone(),
+        ) {
+            Ok(mcp) => mcp,
+            Err(err) => {
+                self.push_system_message(agent_id, err.clone());
+                self.push_activity(agent_id, "TERMINAL", err, None);
+                return;
+            }
+        };
         let req = TurnRequest {
             agent: turn_agent,
             lab,
@@ -1522,6 +1552,7 @@ impl AgentLabApp {
             raw_prompt: false,
             force_system_prompt: false,
             auto_compact_window: None,
+            browser_mcp,
         };
 
         let has_session = agent.session_id.as_deref().is_some_and(|s| !s.is_empty());
@@ -1944,6 +1975,20 @@ impl eframe::App for AgentLabApp {
                             "save auto-watch default",
                             self.store.set_auto_watch_default(on),
                         );
+                    }
+                    SettingsPanelAction::RegisterBrowserWithAgy => {
+                        match self.app_settings.try_browser_mcp() {
+                            Ok(mcp) => {
+                                self.runtime.send(RuntimeCommand::RegisterAgyBrowser {
+                                    host: mcp.host,
+                                    port: mcp.port,
+                                });
+                            }
+                            Err(err) => {
+                                self.settings_panel_state.browser_register_in_flight = false;
+                                self.settings_panel_state.browser_register_status = Some(Err(err));
+                            }
+                        }
                     }
                     SettingsPanelAction::Close => {
                         self.settings_open = false;
