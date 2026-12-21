@@ -2,22 +2,22 @@ use base64::Engine;
 use eframe::egui;
 use futures_util::{SinkExt, StreamExt};
 use image::{ImageFormat, ImageReader, Limits};
-use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Cursor;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio::time::timeout;
-use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+use tokio_tungstenite::tungstenite::Message;
 use uuid::Uuid;
 
-use crate::runtime::browser::{DEFAULT_CDP_HOST, DEFAULT_CDP_PORT, validate_loopback_host};
+use crate::runtime::browser::{validate_loopback_host, DEFAULT_CDP_HOST, DEFAULT_CDP_PORT};
 use crate::runtime::protocol::RuntimeEvent;
 
 pub const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
@@ -642,12 +642,33 @@ pub async fn run_cdp_watcher(
 }
 
 pub async fn run_cdp_watcher_with_backoff(
+    cmd_rx: mpsc::UnboundedReceiver<CdpWatcherCmd>,
+    event_tx: mpsc::UnboundedSender<RuntimeEvent>,
+    frame_slot: LatestBrowserFrameSlot,
+    repaint_ctx: Arc<Mutex<Option<egui::Context>>>,
+    initial_backoff: Duration,
+    max_backoff: Duration,
+) {
+    run_cdp_watcher_with_intervals(
+        cmd_rx,
+        event_tx,
+        frame_slot,
+        repaint_ctx,
+        initial_backoff,
+        max_backoff,
+        MIN_FRAME_INTERVAL,
+    )
+    .await;
+}
+
+pub async fn run_cdp_watcher_with_intervals(
     mut cmd_rx: mpsc::UnboundedReceiver<CdpWatcherCmd>,
     event_tx: mpsc::UnboundedSender<RuntimeEvent>,
     frame_slot: LatestBrowserFrameSlot,
     repaint_ctx: Arc<Mutex<Option<egui::Context>>>,
     initial_backoff: Duration,
     max_backoff: Duration,
+    min_frame_interval: Duration,
 ) {
     let mut host = DEFAULT_CDP_HOST.to_string();
     let mut port = DEFAULT_CDP_PORT;
@@ -888,23 +909,27 @@ pub async fn run_cdp_watcher_with_backoff(
         let mut targets: Vec<BrowserTarget> = Vec::new();
         let mut attached: Option<(String, String)> = None;
         let mut attach_requested_for: Option<String> = None;
-        let mut pending_ack: Option<(String, i64)> = None;
-        let mut delayed_ack: Option<(String, i64)> = None;
-        let mut last_frame_at: Option<Instant> = None;
+        let mut pending_acks: VecDeque<(String, i64)> = VecDeque::new();
+        let mut last_frame_at: Option<tokio::time::Instant> = None;
         let mut disconnect_reason: Option<String> = None;
         let ack_sleep = tokio::time::sleep(Duration::ZERO);
         tokio::pin!(ack_sleep);
 
         loop {
             tokio::select! {
-                _ = &mut ack_sleep, if delayed_ack.is_some() && !paused => {
-                    if let Some((sid, fid)) = delayed_ack.take() {
-                        last_frame_at = Some(Instant::now());
+                _ = &mut ack_sleep, if !pending_acks.is_empty() && !paused => {
+                    if let Some((sid, fid)) = pending_acks.pop_front() {
+                        last_frame_at = Some(tokio::time::Instant::now());
                         let ack = cdp_ack_screencast_cmd(next_id, &sid, fid);
                         next_id += 1;
                         if let Err(e) = writer.send(Message::Text(ack.into())).await {
                             disconnect_reason = Some(format!("WebSocket ack failed: {e}"));
                             break;
+                        }
+                        if !pending_acks.is_empty() {
+                            ack_sleep
+                                .as_mut()
+                                .reset(tokio::time::Instant::now() + min_frame_interval);
                         }
                     }
                 }
@@ -948,9 +973,8 @@ pub async fn run_cdp_watcher_with_backoff(
                             let current_tid = attached.as_ref().map(|(t, _)| t.as_str());
                             if target_to_watch.as_deref() != current_tid {
                                 frame_slot.clear();
-                                delayed_ack = None;
+                                pending_acks.clear();
                                 if let Some((_, sid)) = attached.take() {
-                                    pending_ack = None;
                                     let stop = cdp_stop_screencast_cmd(next_id, &sid);
                                     next_id += 1;
                                     let _ = writer.send(Message::Text(stop.into())).await;
@@ -971,17 +995,20 @@ pub async fn run_cdp_watcher_with_backoff(
                         }
                         Some(CdpWatcherCmd::SetPaused(p)) => {
                             paused = p;
-                            if paused {
-                                if let Some(ack) = delayed_ack.take() {
-                                    pending_ack = Some(ack);
-                                }
-                            } else if let Some((sid, fid)) = pending_ack.take() {
-                                last_frame_at = Some(Instant::now());
-                                let ack = cdp_ack_screencast_cmd(next_id, &sid, fid);
-                                next_id += 1;
-                                if let Err(e) = writer.send(Message::Text(ack.into())).await {
-                                    disconnect_reason = Some(format!("WebSocket ack failed: {e}"));
-                                    break;
+                            if !paused {
+                                if let Some((sid, fid)) = pending_acks.pop_front() {
+                                    last_frame_at = Some(tokio::time::Instant::now());
+                                    let ack = cdp_ack_screencast_cmd(next_id, &sid, fid);
+                                    next_id += 1;
+                                    if let Err(e) = writer.send(Message::Text(ack.into())).await {
+                                        disconnect_reason = Some(format!("WebSocket ack failed: {e}"));
+                                        break;
+                                    }
+                                    if !pending_acks.is_empty() {
+                                        ack_sleep
+                                            .as_mut()
+                                            .reset(tokio::time::Instant::now() + min_frame_interval);
+                                    }
                                 }
                             }
                         }
@@ -1045,8 +1072,7 @@ pub async fn run_cdp_watcher_with_backoff(
                                         == Some(target_id.as_str());
                                     if was_attached {
                                         attached = None;
-                                        pending_ack = None;
-                                        delayed_ack = None;
+                                        pending_acks.clear();
                                         frame_slot.clear();
                                     }
                                     if was_requested {
@@ -1066,8 +1092,7 @@ pub async fn run_cdp_watcher_with_backoff(
                                 CdpIncoming::AttachedToTarget { target_id, session_id } => {
                                     attach_requested_for = None;
                                     attached = Some((target_id, session_id.clone()));
-                                    pending_ack = None;
-                                    delayed_ack = None;
+                                    pending_acks.clear();
                                     let enable = cdp_page_enable_cmd(next_id, &session_id);
                                     next_id += 1;
                                     let start = cdp_start_screencast_cmd(
@@ -1092,8 +1117,7 @@ pub async fn run_cdp_watcher_with_backoff(
                                         if attached_sid == &session_id {
                                             let closed_id = target_id.unwrap_or_else(|| attached_tid.clone());
                                             attached = None;
-                                            pending_ack = None;
-                                            delayed_ack = None;
+                                            pending_acks.clear();
                                             frame_slot.clear();
                                             emit_event(
                                                 &event_tx,
@@ -1115,7 +1139,7 @@ pub async fn run_cdp_watcher_with_backoff(
                                         continue;
                                     }
                                     if paused {
-                                        pending_ack = Some((session_id, frame_session_id));
+                                        pending_acks.push_back((session_id, frame_session_id));
                                         continue;
                                     }
                                     let decoded = tokio::task::spawn_blocking(move || {
@@ -1161,16 +1185,18 @@ pub async fn run_cdp_watcher_with_backoff(
                                             );
                                         }
                                     }
-                                    let remaining = last_frame_at
-                                        .and_then(|prev| MIN_FRAME_INTERVAL.checked_sub(prev.elapsed()))
-                                        .filter(|d| !d.is_zero());
-                                    if let Some(wait) = remaining {
-                                        delayed_ack = Some((session_id, frame_session_id));
+                                    if !pending_acks.is_empty() {
+                                        pending_acks.push_back((session_id, frame_session_id));
+                                    } else if let Some(wait) = last_frame_at
+                                        .and_then(|prev| min_frame_interval.checked_sub(prev.elapsed()))
+                                        .filter(|d| !d.is_zero())
+                                    {
+                                        pending_acks.push_back((session_id, frame_session_id));
                                         ack_sleep
                                             .as_mut()
                                             .reset(tokio::time::Instant::now() + wait);
                                     } else {
-                                        last_frame_at = Some(Instant::now());
+                                        last_frame_at = Some(tokio::time::Instant::now());
                                         let ack = cdp_ack_screencast_cmd(
                                             next_id,
                                             &session_id,
@@ -1321,5 +1347,19 @@ mod tests {
         assert!(!slot.publish(make_frame("Recovered 2")));
         slot.clear();
         assert!(slot.take().is_none());
+    }
+
+    #[test]
+    fn request_ui_repaint_recovers_from_poisoned_mutex() {
+        let repaint_ctx: Arc<Mutex<Option<egui::Context>>> = Arc::new(Mutex::new(None));
+        let ctx_for_panic = repaint_ctx.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = ctx_for_panic.lock().unwrap();
+            panic!("intentional poison");
+        })
+        .join();
+
+        assert!(repaint_ctx.is_poisoned());
+        request_ui_repaint(&repaint_ctx);
     }
 }

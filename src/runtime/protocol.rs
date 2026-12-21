@@ -10,7 +10,7 @@ use crate::model::{
     ClaudeUsageSnapshot, DiscoveredMcp, Lab, LabGitStatus, McpStatus, ModelOption, PermissionMode,
     Provider, QuotaBucket, QuotaGroup, StationKind, TurnUsage, WorkflowRun,
 };
-use crate::runtime::browser::{BrowserMcp, is_browser_mcp_server};
+use crate::runtime::browser::{is_browser_mcp_server, BrowserMcp};
 use crate::runtime::cdp::{BrowserConnectionStatus, BrowserTarget};
 
 /// Runtime-owned session lifecycle and auto-compaction policy.

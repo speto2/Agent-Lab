@@ -1,22 +1,23 @@
 use agent_lab::app::resolve_active_browser_watcher;
 use agent_lab::model::{ActivityEntry, StationKind};
-use agent_lab::runtime::RuntimeEvent;
 use agent_lab::runtime::browser::{DEFAULT_CDP_HOST, DEFAULT_CDP_PORT};
 use agent_lab::runtime::cdp::{
-    BrowserConnectionStatus, BrowserFramePacket, BrowserTarget, CdpWatcherCmd, INITIAL_BACKOFF,
-    LatestBrowserFrameSlot, MAX_BACKOFF, MAX_DECODE_HEIGHT, MAX_DECODE_PIXELS, MAX_DECODE_WIDTH,
-    MAX_VERSION_BODY_BYTES, MAX_WS_FRAME_BYTES, MAX_WS_MESSAGE_BYTES, attribute_browser_targets,
-    build_ws_request_no_origin, cdp_ws_config, decode_screencast_jpeg, fetch_cdp_ws_url,
-    format_endpoint, next_backoff, parse_http_content_length, parse_version_json_ws_url,
-    pick_target, run_cdp_watcher, run_cdp_watcher_with_backoff, validate_cdp_ws_url,
+    attribute_browser_targets, build_ws_request_no_origin, cdp_ws_config, decode_screencast_jpeg,
+    fetch_cdp_ws_url, format_endpoint, next_backoff, parse_http_content_length,
+    parse_version_json_ws_url, pick_target, run_cdp_watcher, run_cdp_watcher_with_backoff,
+    run_cdp_watcher_with_intervals, validate_cdp_ws_url, BrowserConnectionStatus,
+    BrowserFramePacket, BrowserTarget, CdpWatcherCmd, LatestBrowserFrameSlot, INITIAL_BACKOFF,
+    MAX_BACKOFF, MAX_DECODE_HEIGHT, MAX_DECODE_PIXELS, MAX_DECODE_WIDTH, MAX_VERSION_BODY_BYTES,
+    MAX_WS_FRAME_BYTES, MAX_WS_MESSAGE_BYTES,
 };
-use agent_lab::ui::browser_view::{BrowserViewState, filter_browser_action_log};
+use agent_lab::runtime::RuntimeEvent;
+use agent_lab::ui::browser_view::{filter_browser_action_log, BrowserViewState};
 use base64::Engine;
 use chrono::Utc;
 use eframe::egui;
 use futures_util::{SinkExt, StreamExt};
 use image::{ImageBuffer, Rgb};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -26,8 +27,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpSocket};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
-use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+use tokio_tungstenite::tungstenite::Message;
 use uuid::Uuid;
 
 fn make_oversized_header_jpeg_b64(width: u16, height: u16) -> String {
@@ -83,18 +84,14 @@ fn parse_http_content_length_handles_valid_and_invalid_headers() {
     assert_eq!(parse_http_content_length(lower).unwrap(), (200, 12));
 
     let missing = b"HTTP/1.1 200 OK\r\nContent-Type: application/json";
-    assert!(
-        parse_http_content_length(missing)
-            .unwrap_err()
-            .contains("Content-Length")
-    );
+    assert!(parse_http_content_length(missing)
+        .unwrap_err()
+        .contains("Content-Length"));
 
     let not_found = b"HTTP/1.1 404 Not Found\r\nContent-Length: 0";
-    assert!(
-        parse_http_content_length(not_found)
-            .unwrap_err()
-            .contains("404")
-    );
+    assert!(parse_http_content_length(not_found)
+        .unwrap_err()
+        .contains("404"));
 
     let bad_proto = b"GARBAGE 200 OK\r\nContent-Length: 0";
     assert!(parse_http_content_length(bad_proto).is_err());
@@ -103,21 +100,17 @@ fn parse_http_content_length_handles_valid_and_invalid_headers() {
     assert!(parse_http_content_length(bad_int).is_err());
 
     let conflicting = b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nContent-Length: 20";
-    assert!(
-        parse_http_content_length(conflicting)
-            .unwrap_err()
-            .contains("conflicting")
-    );
+    assert!(parse_http_content_length(conflicting)
+        .unwrap_err()
+        .contains("conflicting"));
 
     let huge = format!(
         "HTTP/1.1 200 OK\r\nContent-Length: {}",
         MAX_VERSION_BODY_BYTES + 1
     );
-    assert!(
-        parse_http_content_length(huge.as_bytes())
-            .unwrap_err()
-            .contains("exceeds")
-    );
+    assert!(parse_http_content_length(huge.as_bytes())
+        .unwrap_err()
+        .contains("exceeds"));
 }
 
 #[test]
@@ -1368,11 +1361,14 @@ async fn cdp_watcher_does_not_block_commands_during_frame_rate_limit() {
 
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
-    let watcher = tokio::spawn(run_cdp_watcher(
+    let watcher = tokio::spawn(run_cdp_watcher_with_intervals(
         cmd_rx,
         ev_tx,
         LatestBrowserFrameSlot::new(),
         Arc::new(Mutex::new(None)),
+        INITIAL_BACKOFF,
+        MAX_BACKOFF,
+        Duration::from_millis(600),
     ));
 
     cmd_tx
@@ -1389,7 +1385,7 @@ async fn cdp_watcher_does_not_block_commands_during_frame_rate_limit() {
         .await
         .unwrap()
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(10)).await;
+    tokio::time::sleep(Duration::from_millis(15)).await;
 
     let started = std::time::Instant::now();
     cmd_tx.send(CdpWatcherCmd::Unsubscribe).unwrap();
@@ -1408,9 +1404,132 @@ async fn cdp_watcher_does_not_block_commands_during_frame_rate_limit() {
     .expect("timed out waiting for Unsubscribe disconnect");
     let elapsed = started.elapsed();
     assert!(
-        elapsed < Duration::from_millis(50),
-        "Unsubscribe was blocked during frame rate-limit delay: took {elapsed:?}"
+        elapsed < Duration::from_millis(250),
+        "Unsubscribe was blocked during 600ms frame rate-limit delay: took {elapsed:?}"
     );
+
+    drop(cmd_tx);
+    let _ = timeout(Duration::from_secs(2), watcher).await;
+    let _ = timeout(Duration::from_secs(2), server).await;
+}
+
+#[tokio::test]
+async fn cdp_watcher_queues_acks_for_pipelined_frames_without_dropping() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let jpeg_b64 = make_test_jpeg_b64(2, 2);
+    let (acks_tx, acks_rx) = tokio::sync::oneshot::channel::<Vec<i64>>();
+
+    let server = tokio::spawn(async move {
+        let (mut http_sock, _) = listener.accept().await.unwrap();
+        let mut req_buf = [0u8; 512];
+        let _ = http_sock.read(&mut req_buf).await.unwrap();
+        let body = format!(
+            r#"{{"webSocketDebuggerUrl":"ws://127.0.0.1:{port}/devtools/browser/pipeline"}}"#
+        );
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        http_sock.write_all(resp.as_bytes()).await.unwrap();
+        http_sock.flush().await.unwrap();
+
+        let (ws_sock, _) = listener.accept().await.unwrap();
+        let ws = tokio_tungstenite::accept_async(ws_sock).await.unwrap();
+        let (mut ws_tx, mut ws_rx) = ws.split();
+
+        let _ = ws_rx.next().await;
+        ws_tx
+            .send(Message::Text(
+                json!({
+                    "method": "Target.targetCreated",
+                    "params": {
+                        "targetInfo": {
+                            "targetId": "t1",
+                            "type": "page",
+                            "title": "Pipeline Test",
+                            "url": "https://pipeline.test"
+                        }
+                    }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+        let _ = ws_rx.next().await;
+        ws_tx
+            .send(Message::Text(
+                json!({
+                    "method": "Target.attachedToTarget",
+                    "params": {
+                        "sessionId": "sid-pipe",
+                        "targetInfo": {
+                            "targetId": "t1",
+                            "type": "page",
+                            "title": "Pipeline Test",
+                            "url": "https://pipeline.test"
+                        }
+                    }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+        let _ = ws_rx.next().await;
+        let _ = ws_rx.next().await;
+
+        for fid in 1..=3i64 {
+            ws_tx
+                .send(Message::Text(
+                    json!({
+                        "method": "Page.screencastFrame",
+                        "sessionId": "sid-pipe",
+                        "params": { "data": jpeg_b64, "sessionId": fid }
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+        }
+
+        let mut acks = Vec::new();
+        for _ in 0..3 {
+            let ack_msg = ws_rx.next().await.unwrap().unwrap().into_text().unwrap();
+            let ack_val: Value = serde_json::from_str(&ack_msg).unwrap();
+            assert_eq!(ack_val["method"], "Page.screencastFrameAck");
+            acks.push(ack_val["params"]["sessionId"].as_i64().unwrap());
+        }
+        let _ = acks_tx.send(acks);
+    });
+
+    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+    let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
+    let watcher = tokio::spawn(run_cdp_watcher(
+        cmd_rx,
+        ev_tx,
+        LatestBrowserFrameSlot::new(),
+        Arc::new(Mutex::new(None)),
+    ));
+
+    cmd_tx
+        .send(CdpWatcherCmd::ConfigureEndpoint {
+            host: "127.0.0.1".to_string(),
+            port,
+        })
+        .unwrap();
+    cmd_tx
+        .send(CdpWatcherCmd::Subscribe { target_id: None })
+        .unwrap();
+
+    let acks = timeout(Duration::from_secs(3), acks_rx)
+        .await
+        .expect("all pipelined frames must be acknowledged without dropping")
+        .unwrap();
+    assert_eq!(acks, vec![1, 2, 3]);
 
     drop(cmd_tx);
     let _ = timeout(Duration::from_secs(2), watcher).await;
