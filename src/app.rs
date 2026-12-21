@@ -16,26 +16,26 @@ use crate::runtime::agy::build_agy_interactive_args;
 use crate::runtime::cdp::{self, BrowserConnectionStatus, BrowserTarget};
 use crate::runtime::claude::build_claude_interactive_args;
 use crate::runtime::scheduler::{compute_next_run, resolve_linked_dirs};
-use crate::runtime::slash::{builtin_slash_commands, slash_invocation, SlashCatalog};
+use crate::runtime::slash::{SlashCatalog, builtin_slash_commands, slash_invocation};
 use crate::runtime::terminal::{GridSize, TerminalSession};
 use crate::runtime::{RuntimeCommand, RuntimeEvent, RuntimeHandle, TurnRequest};
 use crate::sim::WorldSim;
-use crate::ui::agent_window::{show_agent_window, AgentTab, AgentWindowAction, AgentWindowState};
+use crate::ui::agent_window::{AgentTab, AgentWindowAction, AgentWindowState, show_agent_window};
 use crate::ui::canvas::{
-    show_world_canvas, CanvasAction, CanvasCamera, CanvasInteraction, CanvasTelemetry,
+    CanvasAction, CanvasCamera, CanvasInteraction, CanvasTelemetry, show_world_canvas,
 };
 use crate::ui::lab_dialog::{
-    show_add_agent_dialog, show_connect_labs_dialog, show_lab_dialog, AddAgentAction,
-    AddAgentDialogState, ConnectLabsAction, ConnectLabsDialogState, LabDialogAction,
-    LabDialogState,
+    AddAgentAction, AddAgentDialogState, ConnectLabsAction, ConnectLabsDialogState,
+    LabDialogAction, LabDialogState, show_add_agent_dialog, show_connect_labs_dialog,
+    show_lab_dialog,
 };
-use crate::ui::persona_dialog::{show_persona_dialog, PersonaDialogAction, PersonaDialogState};
-use crate::ui::settings_panel::{show_settings_panel, SettingsPanelAction, SettingsPanelState};
-use crate::ui::sidebar::{show_sidebar, SidebarAction};
+use crate::ui::persona_dialog::{PersonaDialogAction, PersonaDialogState, show_persona_dialog};
+use crate::ui::settings_panel::{SettingsPanelAction, SettingsPanelState, show_settings_panel};
+use crate::ui::sidebar::{SidebarAction, show_sidebar};
 use crate::ui::theme::{self, AppSettings, ThemeConfig};
-use crate::ui::top_bar::{show_top_bar, TopBarAction};
+use crate::ui::top_bar::{TopBarAction, show_top_bar};
 use crate::ui::workflow_panel::{
-    show_workflow_panel, WorkflowPanelAction, WorkflowPanelState, WorkflowPanelTab,
+    WorkflowPanelAction, WorkflowPanelState, WorkflowPanelTab, show_workflow_panel,
 };
 
 /// Logs a failed persistence call instead of silently dropping it.
@@ -112,7 +112,8 @@ pub fn runtime_event_agent(ev: &RuntimeEvent) -> Option<Uuid> {
         | RuntimeEvent::AgyBrowserRegistered(_)
         | RuntimeEvent::BrowserTargets(_)
         | RuntimeEvent::BrowserStatus(_)
-        | RuntimeEvent::BrowserTargetClosed { .. } => None,
+        | RuntimeEvent::BrowserTargetClosed { .. }
+        | RuntimeEvent::BrowserDecodeError { .. } => None,
     }
 }
 
@@ -539,8 +540,8 @@ impl AgentLabApp {
 
     /// Approves (re-validates and applies) or rejects a pending overseer action.
     fn resolve_pending_action(&mut self, entry_id: Uuid, approve: bool) {
-        use crate::overseer::executor::{execute_action, ActionOutcome};
-        use crate::overseer::log::{target_of, ActionStatus};
+        use crate::overseer::executor::{ActionOutcome, execute_action};
+        use crate::overseer::log::{ActionStatus, target_of};
         let Some(idx) = self
             .action_log
             .iter()
@@ -593,7 +594,7 @@ impl AgentLabApp {
     /// turn and carries out the effects.
     fn handle_overseer_reply(&mut self, actor: Uuid, final_reply: &str) {
         use crate::overseer::executor::process_reply;
-        use crate::overseer::log::{push_entries, ActionLogEntry};
+        use crate::overseer::log::{ActionLogEntry, push_entries};
         let report = self.with_overseer_world(|world, guard| {
             process_reply(world, guard, actor, final_reply, Instant::now())
         });
@@ -737,7 +738,7 @@ impl AgentLabApp {
 
     /// Snapshot an overseer sees at the start of a turn.
     fn overseer_snapshot(&self, agent: &AgentConfig) -> String {
-        use crate::overseer::snapshot::{build_env_snapshot, build_lab_snapshot, SnapshotInput};
+        use crate::overseer::snapshot::{SnapshotInput, build_env_snapshot, build_lab_snapshot};
         let input = SnapshotInput {
             labs: &self.labs,
             agents: &self.agents,
@@ -1243,6 +1244,19 @@ impl AgentLabApp {
                     }
                     self.reconcile_browser_watcher();
                 }
+                RuntimeEvent::BrowserDecodeError { target_id, message } => {
+                    if let Some(active_agent_id) = self.active_browser_watcher_agent {
+                        if let Some(win_state) = self.agent_window_states.get_mut(&active_agent_id)
+                        {
+                            let matches_target = win_state.browser.selected_target_id.is_none()
+                                || win_state.browser.selected_target_id.as_deref()
+                                    == Some(target_id.as_str());
+                            if matches_target {
+                                win_state.browser.last_error = Some(message);
+                            }
+                        }
+                    }
+                }
             }
         }
         if let Some(frame) = self.runtime.take_latest_browser_frame() {
@@ -1431,7 +1445,7 @@ impl AgentLabApp {
         kind: crate::overseer::watch::WatchKind,
         depth: u8,
     ) {
-        use crate::overseer::watch::{should_watch, WatchEvent};
+        use crate::overseer::watch::{WatchEvent, should_watch};
         let Some(agent) = self.agents.iter().find(|a| a.id == agent_id) else {
             return;
         };
@@ -1459,7 +1473,7 @@ impl AgentLabApp {
 
     /// Starts one overseer turn for each Lab whose auto-watch window closed.
     fn poll_auto_watch(&mut self, now: Instant) {
-        use crate::overseer::watch::{compose_watch_prompt, Readiness};
+        use crate::overseer::watch::{Readiness, compose_watch_prompt};
         if self.auto_watch.is_empty() {
             return;
         }

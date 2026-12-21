@@ -24,8 +24,12 @@
    - Opening a second Browser tab does not steal the stream; the inactive tab explicitly displays `"Live watch is active in <Agent>'s Browser tab"` with a `"Switch live watch here"` button (`AgentWindowAction::BrowserTakeWatch`) and drops its GPU texture while still showing its own `ToolBrowser` action log.
    - Closing or leaving the active Browser tab automatically hands ownership to the next open Browser tab, or unsubscribes when none remain.
 
+4. **Deterministic, fail-closed target selection (`pick_target`):**
+   - When an explicit `desired` target ID is requested (`Some(wanted)`), `pick_target` returns `Some(wanted)` only if that target is present in `targets` and `None` otherwise — never silently falling back to an unrelated tab.
+   - When in Auto mode (`None`), `pick_target` deterministically selects the lexicographically smallest `target_id` so selection does not depend on CDP discovery arrival order.
+
 ## Consequences
 
 - Memory for buffered screencast frames is strictly O(1) (at most 1 decoded frame).
-- Control events (`BrowserStatus`, `BrowserTargets`, `BrowserTargetClosed`) remain lossless on `RuntimeEvent`.
+- Control events (`BrowserStatus`, `BrowserTargets`, `BrowserTargetClosed`, `BrowserDecodeError`) remain lossless on `RuntimeEvent`.
 - Multiple open Browser tabs have predictable, transparent ownership with zero competing CDP subscriptions.
