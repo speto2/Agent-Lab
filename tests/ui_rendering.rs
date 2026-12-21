@@ -2699,3 +2699,154 @@ fn canvas_renders_fading_finished_sub_agent_satellites() {
         }
     }
 }
+
+#[test]
+fn canvas_renders_agent_attention_pills_at_normal_and_low_zoom() {
+    let _theme = theme_guard();
+    use agent_lab::overseer::actions::OverseerAction;
+    use agent_lab::overseer::log::{ActionLogEntry, ActionStatus};
+
+    let ctx = egui::Context::default();
+    theme::apply_theme(&ctx, &ThemeConfig::default());
+
+    let lab = Lab::new("Attention Lab", PathBuf::from("/tmp/attn"), [40.0, 40.0]);
+    let cmd = Lab::new_command_lab(PathBuf::from("/tmp/cmd"), [560.0, 40.0]);
+    let lo = AgentConfig::new_lab_overseer(lab.id, Provider::Claude);
+    let approval_worker = AgentConfig::new(lab.id, "Approver", "Eng", Provider::Claude);
+    let error_worker = AgentConfig::new(lab.id, "Faulted", "Eng", Provider::Agy);
+    let eo = AgentConfig::new_env_overseer(cmd.id, Provider::Claude);
+
+    let agents = vec![
+        lo.clone(),
+        approval_worker.clone(),
+        error_worker.clone(),
+        eo.clone(),
+    ];
+    let statuses = HashMap::from([
+        (lo.id, AgentStatus::Idle),
+        (
+            approval_worker.id,
+            AgentStatus::NeedsApproval {
+                reason: "needs shell".into(),
+                pending_prompt: "run".into(),
+            },
+        ),
+        (error_worker.id, AgentStatus::Error("cli exited 1".into())),
+        (eo.id, AgentStatus::Thinking),
+    ]);
+
+    let action_log = vec![
+        ActionLogEntry::new(
+            lo.id,
+            OverseerAction::DeleteLab {
+                lab: "Old Lab".into(),
+            },
+            ActionStatus::Pending("deletes Lab".into()),
+            &[],
+        ),
+        ActionLogEntry::new(
+            lo.id,
+            OverseerAction::SetScheduler { enabled: true },
+            ActionStatus::Applied("ok".into()),
+            &[],
+        ),
+        ActionLogEntry::new(
+            eo.id,
+            OverseerAction::DeleteLab {
+                lab: "Another Lab".into(),
+            },
+            ActionStatus::Pending("deletes Lab".into()),
+            &[],
+        ),
+        ActionLogEntry::new(
+            eo.id,
+            OverseerAction::DeleteLab {
+                lab: "Third Lab".into(),
+            },
+            ActionStatus::Pending("deletes Lab".into()),
+            &[],
+        ),
+    ];
+
+    let mut labs = vec![lab, cmd];
+    let mut sim = WorldSim::default();
+    sim.step(0.05, &labs, &agents, &statuses);
+
+    for zoom in [1.0_f32, 0.42_f32] {
+        let mut camera = CanvasCamera {
+            zoom,
+            ..Default::default()
+        };
+        let mut interaction = CanvasInteraction::default();
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1400.0, 860.0),
+            )),
+            ..Default::default()
+        };
+        let full_output = ctx.run(raw_input, |ctx| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE.fill(theme::palette().bg_canvas))
+                .show(ctx, |ui| {
+                    let _ = show_world_canvas(
+                        ui,
+                        &mut camera,
+                        &mut interaction,
+                        &mut labs,
+                        &agents,
+                        &statuses,
+                        &[],
+                        &[],
+                        &[],
+                        &sim,
+                        &[],
+                        CanvasTelemetry {
+                            action_log: &action_log,
+                            ..Default::default()
+                        },
+                    );
+                });
+        });
+
+        let texts = rendered_texts(&full_output.shapes);
+        assert!(
+            texts.iter().any(|t| t == "Needs Approval"),
+            "missing 'Needs Approval' at zoom {zoom}: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t == "Error"),
+            "missing 'Error' at zoom {zoom}: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t == "1 to approve"),
+            "missing '1 to approve' at zoom {zoom}: {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|t| t == "2 to approve"),
+            "busy overseer should keep busy pill, not '2 to approve', at zoom {zoom}: {texts:?}"
+        );
+        if zoom >= 0.55 {
+            assert!(
+                texts.iter().any(|t| t == "Thinking..."),
+                "missing 'Thinking...' at zoom {zoom}: {texts:?}"
+            );
+        } else {
+            assert!(
+                !texts.iter().any(|t| t == "Thinking..."),
+                "busy pill should hide below 0.55 zoom: {texts:?}"
+            );
+        }
+
+        let clipped = ctx.tessellate(full_output.shapes, full_output.pixels_per_point);
+        assert!(!clipped.is_empty());
+        for prim in clipped {
+            assert!(prim.clip_rect.is_finite());
+            if let egui::epaint::Primitive::Mesh(mesh) = prim.primitive {
+                for v in &mesh.vertices {
+                    assert!(v.pos.x.is_finite() && v.pos.y.is_finite());
+                }
+            }
+        }
+    }
+}

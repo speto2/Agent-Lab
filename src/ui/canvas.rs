@@ -6,10 +6,11 @@ use std::collections::HashMap;
 use uuid::Uuid;
 
 use crate::model::{
-    find_preset_by_id, ActivityChip, ActivityChipKind, AgentConfig, AgentStatus, AgentUsageStats,
-    AvatarShape, BehaviorPreset, DiscoveredMcp, Lab, LabGitStatus, LabLink, LinkKind, StationKind,
-    Workflow,
+    find_preset_by_id, ActivityChip, ActivityChipKind, AgentAttention, AgentConfig, AgentStatus,
+    AgentUsageStats, AvatarShape, BehaviorPreset, DiscoveredMcp, Lab, LabGitStatus, LabLink,
+    LinkKind, StationKind, Workflow,
 };
+use crate::overseer::log::ActionLogEntry;
 use crate::sim::world::{
     agent_live_edges, collect_linked_dirs_for_lab, compute_lab_auto_fit_size, effective_lab_size,
     ring_agent_count, ring_center, ring_min_lab_size,
@@ -100,6 +101,7 @@ pub struct CanvasTelemetry<'a> {
     pub auto_watch_default: bool,
     /// User-created Role & Personality presets for tooltip labels.
     pub custom_presets: &'a [BehaviorPreset],
+    pub action_log: &'a [ActionLogEntry],
 }
 
 #[derive(Debug, Clone)]
@@ -243,6 +245,12 @@ pub fn show_world_canvas(
     }
 
     // Build lookup maps & precomputed station layouts
+    let mut pending_by_actor: HashMap<Uuid, usize> = HashMap::new();
+    for entry in telemetry.action_log {
+        if entry.is_pending() {
+            *pending_by_actor.entry(entry.actor).or_insert(0) += 1;
+        }
+    }
     let labs_snapshot: HashMap<Uuid, Lab> = labs.iter().map(|l| (l.id, l.clone())).collect();
     let labs_ref_map: HashMap<Uuid, &Lab> = labs_snapshot.iter().map(|(k, v)| (*k, v)).collect();
     let mut stations_by_lab: HashMap<Uuid, Vec<StationLayout>> = HashMap::new();
@@ -1095,6 +1103,12 @@ pub fn show_world_canvas(
                 let is_hovered = lab_pointer
                     .map(|p| p.distance(center) <= radius_px + 6.0)
                     .unwrap_or(false);
+                let pending_actions = if agent.is_overseer() {
+                    pending_by_actor.get(&agent.id).copied().unwrap_or(0)
+                } else {
+                    0
+                };
+                let attention = status.attention(pending_actions);
 
                 draw_agent_avatar(
                     &painter,
@@ -1102,6 +1116,7 @@ pub fn show_world_canvas(
                     radius_px,
                     agent,
                     &status,
+                    attention,
                     pulse,
                     is_open,
                     is_hovered,
@@ -1111,12 +1126,27 @@ pub fn show_world_canvas(
 
                 if is_hovered {
                     let trait_label = format_agent_trait_summary(agent, telemetry.custom_presets);
+                    let status_line = match (&status, attention) {
+                        (AgentStatus::NeedsApproval { reason, .. }, _) if !reason.is_empty() => {
+                            format!(
+                                "Needs Approval: {}",
+                                crate::runtime::protocol::truncate_str(reason, 80)
+                            )
+                        }
+                        (AgentStatus::Error(err), _) if !err.is_empty() => {
+                            format!("Error: {}", crate::runtime::protocol::truncate_str(err, 80))
+                        }
+                        (_, Some(AgentAttention::PendingActions(n))) => {
+                            format!("Idle — {n} to approve")
+                        }
+                        _ => status.short_text(),
+                    };
                     hover_tooltip = Some(format!(
                         "{} ({}) — {}\nStatus: {}\nClick to open Inspector & Chat",
                         agent.name,
                         agent.provider.short_badge(),
                         trait_label,
-                        status.short_text()
+                        status_line
                     ));
                     if response.clicked() && !consumed_click {
                         actions.push(CanvasAction::OpenAgent(agent.id));
@@ -1850,6 +1880,7 @@ fn draw_agent_avatar(
     radius: f32,
     agent: &AgentConfig,
     status: &AgentStatus,
+    attention: Option<AgentAttention>,
     pulse: f32,
     is_open: bool,
     is_hovered: bool,
@@ -1860,13 +1891,18 @@ fn draw_agent_avatar(
     let body_col = theme::rgb(agent.avatar_color);
 
     // Animated outer halo when busy / needs approval / selected
-    if status.is_busy() || matches!(status, AgentStatus::NeedsApproval { .. }) {
+    if status.is_busy() || attention.is_some() {
+        let halo_col = if attention.is_some() {
+            pal.color_error
+        } else {
+            status_col
+        };
         let wave = (pulse.sin() * 0.5 + 0.5) * 6.0 * zoom;
         let alpha = (68.0 - wave * 4.5).clamp(16.0, 82.0) as u8;
         painter.circle_filled(
             center,
             radius + 4.0 * zoom + wave,
-            Color32::from_rgba_unmultiplied(status_col.r(), status_col.g(), status_col.b(), alpha),
+            Color32::from_rgba_unmultiplied(halo_col.r(), halo_col.g(), halo_col.b(), alpha),
         );
     }
 
@@ -1980,7 +2016,47 @@ fn draw_agent_avatar(
     }
 
     // Floating activity pill above avatar when active or alerting
-    if zoom >= 0.55 && !matches!(status, AgentStatus::Idle) {
+    if let Some(attn) = attention {
+        let label = crate::runtime::protocol::truncate_str(&attn.pill_label(), 22);
+        let font_size = if zoom < 0.55 {
+            theme::typography().scaled_canvas(8.8, zoom, 6.0, 11.5)
+        } else {
+            theme::typography().scaled_canvas(8.8, zoom, 7.0, 11.5)
+        };
+        let (pill_w, pill_h) = if zoom < 0.55 {
+            let h = (16.0 * zoom).max(font_size + 5.0);
+            let w = ((label.len() as f32) * (font_size * 0.64) + 10.0).max(36.0);
+            (w, h)
+        } else {
+            let w = (((label.len() as f32) * 5.8 + 14.0) * zoom).max(46.0 * zoom);
+            (w, 16.0 * zoom)
+        };
+        let y_offset = (13.0 * zoom).max(pill_h * 0.5 + 4.0);
+        let pill_rect = Rect::from_center_size(
+            Pos2::new(center.x, center.y - radius - y_offset),
+            Vec2::new(pill_w, pill_h),
+        );
+        let fill = Color32::from_rgba_unmultiplied(
+            ((pal.bg_panel.r() as u16 * 3 + pal.color_error.r() as u16) / 4) as u8,
+            ((pal.bg_panel.g() as u16 * 3 + pal.color_error.g() as u16) / 4) as u8,
+            ((pal.bg_panel.b() as u16 * 3 + pal.color_error.b() as u16) / 4) as u8,
+            242,
+        );
+        painter.rect_filled(pill_rect, CornerRadius::same(4), fill);
+        painter.rect_stroke(
+            pill_rect,
+            CornerRadius::same(4),
+            Stroke::new(1.5_f32, pal.color_error),
+            egui::StrokeKind::Inside,
+        );
+        painter.text(
+            pill_rect.center(),
+            Align2::CENTER_CENTER,
+            label,
+            FontId::monospace(font_size),
+            pal.color_error,
+        );
+    } else if zoom >= 0.55 && !matches!(status, AgentStatus::Idle) {
         let label = crate::runtime::protocol::truncate_str(&status.short_text(), 22);
         let pill_w = ((label.len() as f32) * 5.8 + 14.0) * zoom;
         let pill_h = 16.0 * zoom;
