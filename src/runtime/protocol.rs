@@ -202,6 +202,10 @@ pub enum RuntimeEvent {
     BrowserTargetClosed {
         target_id: String,
     },
+    BrowserDecodeError {
+        target_id: String,
+        message: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -266,10 +270,7 @@ pub fn extract_skill_name(tool_name: &str, args: Option<&Value>) -> Option<Strin
         let mut paths = Vec::new();
         collect_path_strings(args, &mut paths);
         for p in paths {
-            let segments: Vec<&str> = p
-                .split(['/', '\\'])
-                .filter(|seg| !seg.is_empty())
-                .collect();
+            let segments: Vec<&str> = p.split(['/', '\\']).filter(|seg| !seg.is_empty()).collect();
             if segments.len() >= 2
                 && segments
                     .last()
@@ -345,11 +346,7 @@ pub fn parse_git_status_porcelain(stdout: &str) -> LabGitStatus {
             } else {
                 trimmed
             };
-            let base = raw_branch
-                .split("...")
-                .next()
-                .unwrap_or(raw_branch)
-                .trim();
+            let base = raw_branch.split("...").next().unwrap_or(raw_branch).trim();
             branch = if base == "HEAD (no branch)" || base.starts_with("HEAD (") {
                 "detached".to_string()
             } else {

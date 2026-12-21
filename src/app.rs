@@ -112,7 +112,8 @@ pub fn runtime_event_agent(ev: &RuntimeEvent) -> Option<Uuid> {
         | RuntimeEvent::AgyBrowserRegistered(_)
         | RuntimeEvent::BrowserTargets(_)
         | RuntimeEvent::BrowserStatus(_)
-        | RuntimeEvent::BrowserTargetClosed { .. } => None,
+        | RuntimeEvent::BrowserTargetClosed { .. }
+        | RuntimeEvent::BrowserDecodeError { .. } => None,
     }
 }
 
@@ -1242,6 +1243,19 @@ impl AgentLabApp {
                         }
                     }
                     self.reconcile_browser_watcher();
+                }
+                RuntimeEvent::BrowserDecodeError { target_id, message } => {
+                    if let Some(active_agent_id) = self.active_browser_watcher_agent {
+                        if let Some(win_state) = self.agent_window_states.get_mut(&active_agent_id)
+                        {
+                            let matches_target = win_state.browser.selected_target_id.is_none()
+                                || win_state.browser.selected_target_id.as_deref()
+                                    == Some(target_id.as_str());
+                            if matches_target {
+                                win_state.browser.last_error = Some(message);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -2947,5 +2961,69 @@ mod tests {
             .collect();
         assert_eq!(sub_entries.len(), 1);
         assert_eq!(sub_entries[0].detail, "List Cargo.toml files");
+    }
+
+    #[test]
+    fn browser_decode_error_filters_by_active_watcher_and_selected_target() {
+        let store = Store::open_in_memory().unwrap();
+        let lab = Lab::new("Test Lab", PathBuf::from("/tmp/test-lab"), [0.0, 0.0]);
+        let agent_a = AgentConfig::new(lab.id, "Worker A", "Eng", crate::model::Provider::Claude);
+        let agent_b = AgentConfig::new(lab.id, "Worker B", "Eng", crate::model::Provider::Claude);
+        let id_a = agent_a.id;
+        let id_b = agent_b.id;
+        store.upsert_lab(&lab).unwrap();
+        store.upsert_agent(&agent_a).unwrap();
+        store.upsert_agent(&agent_b).unwrap();
+
+        let (runtime, event_tx) = RuntimeHandle::for_test();
+        let mut app = AgentLabApp::new(store, runtime, false, PathBuf::from("/tmp/overseer-test"));
+        app.active_browser_watcher_agent = Some(id_a);
+        let mut state_a = AgentWindowState::default();
+        state_a.browser.selected_target_id = Some("t1".to_string());
+        let mut state_b = AgentWindowState::default();
+        state_b.browser.selected_target_id = Some("t1".to_string());
+        app.agent_window_states.insert(id_a, state_a);
+        app.agent_window_states.insert(id_b, state_b);
+
+        event_tx
+            .send(RuntimeEvent::BrowserDecodeError {
+                target_id: "t2".to_string(),
+                message: "wrong tab".to_string(),
+            })
+            .unwrap();
+        app.drain_runtime_events();
+        assert_eq!(app.agent_window_states[&id_a].browser.last_error, None);
+        assert_eq!(app.agent_window_states[&id_b].browser.last_error, None);
+
+        event_tx
+            .send(RuntimeEvent::BrowserDecodeError {
+                target_id: "t1".to_string(),
+                message: "bad jpeg".to_string(),
+            })
+            .unwrap();
+        app.drain_runtime_events();
+        assert_eq!(
+            app.agent_window_states[&id_a].browser.last_error.as_deref(),
+            Some("bad jpeg")
+        );
+        assert_eq!(app.agent_window_states[&id_b].browser.last_error, None);
+
+        app.agent_window_states
+            .get_mut(&id_a)
+            .unwrap()
+            .browser
+            .selected_target_id = None;
+        event_tx
+            .send(RuntimeEvent::BrowserDecodeError {
+                target_id: "t9".to_string(),
+                message: "auto mode err".to_string(),
+            })
+            .unwrap();
+        app.drain_runtime_events();
+        assert_eq!(
+            app.agent_window_states[&id_a].browser.last_error.as_deref(),
+            Some("auto mode err")
+        );
+        assert_eq!(app.agent_window_states[&id_b].browser.last_error, None);
     }
 }
