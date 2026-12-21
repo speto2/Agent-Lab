@@ -1472,6 +1472,35 @@ fn agy_browser_off_passes_deny_rule_and_attach_omits_it() {
     assert!(!attach_interactive.iter().any(|a| a == "--settings"));
 }
 
+fn closed_non_ephemeral_port() -> u16 {
+    use agent_lab::runtime::browser::endpoint_reachable_sync;
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicU16, Ordering};
+
+    static NEXT_CLOSED_PORT: AtomicU16 = AtomicU16::new(29100);
+
+    let ephemeral_lo = std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
+        .ok()
+        .and_then(|s| s.split_whitespace().next()?.parse::<u16>().ok())
+        .filter(|&lo| lo > 2048)
+        .unwrap_or(32768);
+    let range_end = ephemeral_lo.saturating_sub(1);
+    let range_start = 29100u16.min(range_end.saturating_sub(500)).max(1025);
+    let span = (range_end - range_start).max(1);
+
+    for _ in 0..500 {
+        let offset = NEXT_CLOSED_PORT.fetch_add(1, Ordering::Relaxed) % span;
+        let port = range_start + offset;
+        if let Ok(listener) = TcpListener::bind(("127.0.0.1", port)) {
+            drop(listener);
+            if !endpoint_reachable_sync("127.0.0.1", port) {
+                return port;
+            }
+        }
+    }
+    panic!("could not find an unbound non-ephemeral loopback port");
+}
+
 #[tokio::test]
 async fn browser_preflight_checks_endpoint_and_uses_dedicated_profile_in_error() {
     use agent_lab::runtime::browser::{
@@ -1492,7 +1521,8 @@ async fn browser_preflight_checks_endpoint_and_uses_dedicated_profile_in_error()
         "{cmd}"
     );
 
-    let closed_mcp = BrowserMcp::try_new("127.0.0.1", live_port, Some(profile)).unwrap();
+    let closed_port = closed_non_ephemeral_port();
+    let closed_mcp = BrowserMcp::try_new("127.0.0.1", closed_port, Some(profile)).unwrap();
     let err = preflight_browser(&closed_mcp)
         .await
         .expect_err("unreachable port must fail preflight");
@@ -1689,7 +1719,6 @@ fn claude_session_flags_refuses_mcp_when_browser_access_is_off_or_host_invalid()
 async fn terminal_and_agy_raw_prompt_enforce_browser_preflight() {
     use agent_lab::model::BrowserAccess;
     use agent_lab::runtime::browser::{preflight_terminal_browser, BrowserMcp};
-    use std::net::TcpListener;
 
     let lab = Lab::new("Lab", PathBuf::from("/tmp"), [0.0, 0.0]);
     let mut agent = AgentConfig::new(lab.id, "Surf", "Worker", Provider::Agy);
@@ -1704,9 +1733,7 @@ async fn terminal_and_agy_raw_prompt_enforce_browser_preflight() {
         .expect_err("non-loopback terminal launch must fail");
     assert!(err.contains("loopback"), "{err}");
 
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let closed_port = listener.local_addr().unwrap().port();
-    drop(listener);
+    let closed_port = closed_non_ephemeral_port();
     let err = preflight_terminal_browser(
         &agent,
         "127.0.0.1",
