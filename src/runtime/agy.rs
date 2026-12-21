@@ -42,7 +42,9 @@ pub fn build_agy_args(req: &TurnRequest) -> Vec<OsString> {
     // overseer or worker pack) rides on the first prompt of a conversation,
     // while compact reminders ride on resumed turns when set. Slash commands
     // (`raw_prompt`) bypass these headers so `agy -p` expands a leading `/name`.
-    let browser_hint = req.browser_mcp.as_ref().map(|_| BROWSER_ATTACH_PROMPT_HINT);
+    let browser_hint = (req.agent.browser_access == BrowserAccess::Attach
+        && req.browser_mcp.is_some())
+    .then_some(BROWSER_ATTACH_PROMPT_HINT);
     let sys = req.agent.system_prompt.trim();
     let prompt_text = if req.raw_prompt {
         req.prompt.clone()
@@ -155,7 +157,7 @@ pub async fn run_agy_turn(
     event_tx: mpsc::UnboundedSender<RuntimeEvent>,
     mut cancel_rx: oneshot::Receiver<()>,
 ) -> Result<TurnOutcome, String> {
-    if !req.raw_prompt {
+    if req.agent.browser_access == BrowserAccess::Attach {
         if let Some(ref browser) = req.browser_mcp {
             preflight_browser(browser).await?;
         }

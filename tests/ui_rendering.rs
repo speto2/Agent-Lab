@@ -2497,6 +2497,37 @@ fn settings_workspace_tab_renders_sessions_and_tokens_section() {
         "got: {joined}"
     );
     assert!(!joined.to_lowercase().contains("advisory"), "got: {joined}");
+
+    app_cfg.browser_cdp_host = "0.0.0.0".to_string();
+    let bad_output = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 1600.0),
+            )),
+            ..Default::default()
+        },
+        |ctx| {
+            let _ = show_settings_panel(
+                ctx,
+                &mut panel_state,
+                &mut theme_cfg,
+                &mut app_cfg,
+                true,
+                true,
+            );
+        },
+    );
+    let bad_joined = rendered_texts(&bad_output.shapes).join("\n");
+    assert!(bad_joined.contains("loopback"), "got: {bad_joined}");
+    assert!(
+        !bad_joined.contains("Copy Chrome Command"),
+        "got: {bad_joined}"
+    );
+    assert!(
+        !bad_joined.contains("Register browser with agy"),
+        "got: {bad_joined}"
+    );
 }
 
 #[test]

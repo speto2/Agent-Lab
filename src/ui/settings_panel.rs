@@ -267,7 +267,9 @@ fn show_theme_tab(
 
             ui.label("Grid Intensity");
             if ui
-                .add(egui::Slider::new(&mut config.grid_intensity, 0.0..=0.85).fixed_decimals(2))
+                .add(
+                    egui::Slider::new(&mut config.grid_intensity, 0.0..=0.85).fixed_decimals(2),
+                )
                 .changed()
             {
                 config.preset_name = "Custom".to_string();
@@ -277,7 +279,10 @@ fn show_theme_tab(
 
             ui.label("Text Brightness");
             if ui
-                .add(egui::Slider::new(&mut config.text_brightness, 0.50..=0.95).fixed_decimals(2))
+                .add(
+                    egui::Slider::new(&mut config.text_brightness, 0.50..=0.95)
+                        .fixed_decimals(2),
+                )
                 .changed()
             {
                 config.preset_name = "Custom".to_string();
@@ -342,10 +347,7 @@ fn show_theme_tab(
             ui.end_row();
 
             ui.label("Claude Provider");
-            if ui
-                .color_edit_button_srgb(&mut config.color_claude)
-                .changed()
-            {
+            if ui.color_edit_button_srgb(&mut config.color_claude).changed() {
                 config.preset_name = "Custom".to_string();
                 *changed = true;
             }
@@ -685,11 +687,9 @@ fn show_workspace_tab(
         *app_changed = true;
     }
     ui.label(
-        RichText::new(
-            "Lowers idle repaint rate (10 fps) during quiet overnight Night Shift sessions.",
-        )
-        .size(hint_size)
-        .color(pal.text_muted),
+        RichText::new("Lowers idle repaint rate (10 fps) during quiet overnight Night Shift sessions.")
+            .size(hint_size)
+            .color(pal.text_muted),
     );
 
     ui.add_space(10.0);
@@ -707,10 +707,7 @@ fn show_workspace_tab(
 
     ui.horizontal(|ui| {
         if ui
-            .checkbox(
-                &mut settings.session_idle_reset_enabled,
-                "Idle session reset",
-            )
+            .checkbox(&mut settings.session_idle_reset_enabled, "Idle session reset")
             .changed()
         {
             *app_changed = true;
@@ -798,7 +795,10 @@ fn show_workspace_tab(
         .show(ui, |ui| {
             ui.label("Max handoff chain depth");
             let mut depth = settings.max_chain_depth.clamp(1, 20);
-            if ui.add(egui::Slider::new(&mut depth, 1..=20)).changed() {
+            if ui
+                .add(egui::Slider::new(&mut depth, 1..=20))
+                .changed()
+            {
                 settings.max_chain_depth = depth;
                 *app_changed = true;
             }
@@ -915,86 +915,101 @@ fn show_workspace_tab(
         });
 
     ui.add_space(6.0);
-    let effective_browser = settings.browser_mcp();
-    let chrome_cmd = chrome_launch_command(
-        &effective_browser.host,
-        effective_browser.port,
-        &effective_browser.profile_dir,
-    );
-    ui.label(
-        RichText::new("Start Chrome with a dedicated profile:")
-            .size(hint_size)
-            .color(pal.text_secondary),
-    );
-    egui::Frame::NONE
-        .fill(pal.bg_input)
-        .stroke(Stroke::new(1.0_f32, pal.border_subtle))
-        .corner_radius(CornerRadius::same(4))
-        .inner_margin(egui::Margin::same(6))
-        .show(ui, |ui| {
+    match settings.try_browser_mcp() {
+        Ok(effective_browser) => {
+            if let Ok(chrome_cmd) = chrome_launch_command(
+                &effective_browser.host,
+                effective_browser.port,
+                &effective_browser.profile_dir,
+            ) {
+                ui.label(
+                    RichText::new("Start Chrome with a dedicated profile:")
+                        .size(hint_size)
+                        .color(pal.text_secondary),
+                );
+                egui::Frame::NONE
+                    .fill(pal.bg_input)
+                    .stroke(Stroke::new(1.0_f32, pal.border_subtle))
+                    .corner_radius(CornerRadius::same(4))
+                    .inner_margin(egui::Margin::same(6))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(&chrome_cmd)
+                                .monospace()
+                                .size(settings.typography.scaled_mono(10.0))
+                                .color(pal.text_primary),
+                        );
+                    });
+                ui.add_space(4.0);
+                if ui.small_button("Copy Chrome Command").clicked() {
+                    ui.ctx().copy_text(chrome_cmd);
+                }
+            }
             ui.label(
-                RichText::new(&chrome_cmd)
-                    .monospace()
-                    .size(settings.typography.scaled_mono(10.0))
-                    .color(pal.text_primary),
+                RichText::new(
+                    "Loopback only (127.0.0.1, ::1, localhost; reachable by local processes). Chrome 159 requires a non-default --user-data-dir.",
+                )
+                .size(hint_size)
+                .color(pal.text_muted),
             );
-        });
-    ui.add_space(4.0);
-    if ui.small_button("Copy Chrome Command").clicked() {
-        ui.ctx().copy_text(chrome_cmd);
-    }
-    ui.label(
-        RichText::new(
-            "Debug port binds 127.0.0.1 (reachable by local processes). Chrome 159 requires a non-default --user-data-dir.",
-        )
-        .size(hint_size)
-        .color(pal.text_muted),
-    );
 
-    ui.add_space(8.0);
-    let agy_cmd = agy_register_command_display(&effective_browser.host, effective_browser.port);
-    ui.label(
-        RichText::new("Register labbrowser MCP for agy agents:")
-            .size(hint_size)
-            .color(pal.text_secondary),
-    );
-    egui::Frame::NONE
-        .fill(pal.bg_input)
-        .stroke(Stroke::new(1.0_f32, pal.border_subtle))
-        .corner_radius(CornerRadius::same(4))
-        .inner_margin(egui::Margin::same(6))
-        .show(ui, |ui| {
+            ui.add_space(8.0);
+            if let Ok(agy_cmd) =
+                agy_register_command_display(&effective_browser.host, effective_browser.port)
+            {
+                ui.label(
+                    RichText::new("Register labbrowser MCP for agy agents:")
+                        .size(hint_size)
+                        .color(pal.text_secondary),
+                );
+                egui::Frame::NONE
+                    .fill(pal.bg_input)
+                    .stroke(Stroke::new(1.0_f32, pal.border_subtle))
+                    .corner_radius(CornerRadius::same(4))
+                    .inner_margin(egui::Margin::same(6))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(&agy_cmd)
+                                .monospace()
+                                .size(settings.typography.scaled_mono(10.0))
+                                .color(pal.text_primary),
+                        );
+                    });
+                ui.add_space(4.0);
+                let btn_label = if state.browser_register_in_flight {
+                    "Registering with agy..."
+                } else {
+                    "Register browser with agy"
+                };
+                if ui
+                    .add_enabled(
+                        !state.browser_register_in_flight,
+                        egui::Button::new(btn_label),
+                    )
+                    .clicked()
+                {
+                    state.browser_register_in_flight = true;
+                    state.browser_register_status = None;
+                    actions.push(SettingsPanelAction::RegisterBrowserWithAgy);
+                }
+            }
             ui.label(
-                RichText::new(&agy_cmd)
-                    .monospace()
-                    .size(settings.typography.scaled_mono(10.0))
-                    .color(pal.text_primary),
+                RichText::new(
+                    "Writes labbrowser to ~/.gemini/config/mcp_config.json only on click. Agents with Browser Access Off are blocked per agent via agy --settings.",
+                )
+                .size(hint_size)
+                .color(pal.text_muted),
             );
-        });
-    ui.add_space(4.0);
-    let btn_label = if state.browser_register_in_flight {
-        "Registering with agy..."
-    } else {
-        "Register browser with agy"
-    };
-    if ui
-        .add_enabled(
-            !state.browser_register_in_flight,
-            egui::Button::new(btn_label),
-        )
-        .clicked()
-    {
-        state.browser_register_in_flight = true;
-        state.browser_register_status = None;
-        actions.push(SettingsPanelAction::RegisterBrowserWithAgy);
+        }
+        Err(err) => {
+            ui.label(
+                RichText::new(err)
+                    .size(hint_size)
+                    .strong()
+                    .color(pal.color_error),
+            );
+        }
     }
-    ui.label(
-        RichText::new(
-            "Writes labbrowser to ~/.gemini/config/mcp_config.json only on click. Agents with Browser Access Off are blocked per agent via agy --settings.",
-        )
-        .size(hint_size)
-        .color(pal.text_muted),
-    );
     if let Some(ref status) = state.browser_register_status {
         ui.add_space(4.0);
         let (msg, color) = match status {

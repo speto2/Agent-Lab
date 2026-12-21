@@ -360,10 +360,7 @@ fn detects_claude_and_agy_skills_and_routes_to_skill_station() {
 
     // Normal file reads are not skills
     assert_eq!(
-        extract_skill_name(
-            "read_file",
-            Some(&json!({ "Path": "/home/ty/project/README.md" }))
-        ),
+        extract_skill_name("read_file", Some(&json!({ "Path": "/home/ty/project/README.md" }))),
         None
     );
 }

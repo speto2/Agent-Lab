@@ -8,7 +8,8 @@ use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::model::{
-    AgentStatus, ClaudeUsageSnapshot, DiscoveredMcp, PermissionMode, StationKind, TurnUsage,
+    AgentStatus, BrowserAccess, ClaudeUsageSnapshot, DiscoveredMcp, PermissionMode, StationKind,
+    TurnUsage,
 };
 use crate::runtime::browser::{
     claude_mcp_config_json, preflight_browser, BROWSER_ATTACH_PROMPT_HINT,
@@ -92,8 +93,13 @@ fn claude_session_flags(req: &TurnRequest) -> Vec<OsString> {
         args.push(effort.as_cli_arg().into());
     }
 
+    let active_browser = (req.agent.browser_access == BrowserAccess::Attach)
+        .then_some(req.browser_mcp.as_ref())
+        .flatten()
+        .and_then(|b| claude_mcp_config_json(&b.host, b.port).ok());
+
     let base_sys = req.agent.system_prompt.trim();
-    match (base_sys.is_empty(), req.browser_mcp.is_some()) {
+    match (base_sys.is_empty(), active_browser.is_some()) {
         (false, false) => {
             args.push("--append-system-prompt".into());
             args.push(base_sys.into());
@@ -140,9 +146,9 @@ fn claude_session_flags(req: &TurnRequest) -> Vec<OsString> {
         args.push(dir.into());
     }
 
-    if let Some(ref browser) = req.browser_mcp {
+    if let Some(mcp_json) = active_browser {
         args.push("--mcp-config".into());
-        args.push(claude_mcp_config_json(&browser.host, browser.port).into());
+        args.push(mcp_json.into());
         args.push("--allowedTools".into());
         args.push(CLAUDE_ALLOWED_BROWSER_TOOL.into());
     }
@@ -155,8 +161,10 @@ pub async fn run_claude_turn(
     event_tx: mpsc::UnboundedSender<RuntimeEvent>,
     mut cancel_rx: oneshot::Receiver<()>,
 ) -> Result<TurnOutcome, String> {
-    if let Some(ref browser) = req.browser_mcp {
-        preflight_browser(browser).await?;
+    if req.agent.browser_access == BrowserAccess::Attach {
+        if let Some(ref browser) = req.browser_mcp {
+            preflight_browser(browser).await?;
+        }
     }
 
     let started = Instant::now();

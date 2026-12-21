@@ -1432,7 +1432,7 @@ impl AgentLabApp {
         };
 
         let browser_mcp = (agent.browser_access == BrowserAccess::Attach)
-            .then(|| self.app_settings.browser_mcp());
+            .then(|| self.app_settings.browser_mcp_raw());
 
         self.runtime.send(RuntimeCommand::SendPrompt {
             req: Box::new(TurnRequest {
@@ -1526,8 +1526,19 @@ impl AgentLabApp {
         );
         let behavior_reminder =
             crate::overseer::knowledge::active_behavior_reminder(&agent, &self.custom_presets);
-        let browser_mcp = (turn_agent.browser_access == BrowserAccess::Attach)
-            .then(|| self.app_settings.browser_mcp());
+        let browser_mcp = match crate::runtime::browser::preflight_terminal_browser(
+            &turn_agent,
+            &self.app_settings.browser_cdp_host,
+            self.app_settings.browser_cdp_port,
+            self.app_settings.browser_profile_dir.clone(),
+        ) {
+            Ok(mcp) => mcp,
+            Err(err) => {
+                self.push_system_message(agent_id, err.clone());
+                self.push_activity(agent_id, "TERMINAL", err, None);
+                return;
+            }
+        };
         let req = TurnRequest {
             agent: turn_agent,
             lab,
@@ -1966,11 +1977,18 @@ impl eframe::App for AgentLabApp {
                         );
                     }
                     SettingsPanelAction::RegisterBrowserWithAgy => {
-                        let mcp = self.app_settings.browser_mcp();
-                        self.runtime.send(RuntimeCommand::RegisterAgyBrowser {
-                            host: mcp.host,
-                            port: mcp.port,
-                        });
+                        match self.app_settings.try_browser_mcp() {
+                            Ok(mcp) => {
+                                self.runtime.send(RuntimeCommand::RegisterAgyBrowser {
+                                    host: mcp.host,
+                                    port: mcp.port,
+                                });
+                            }
+                            Err(err) => {
+                                self.settings_panel_state.browser_register_in_flight = false;
+                                self.settings_panel_state.browser_register_status = Some(Err(err));
+                            }
+                        }
                     }
                     SettingsPanelAction::Close => {
                         self.settings_open = false;

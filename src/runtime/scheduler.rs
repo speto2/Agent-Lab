@@ -327,7 +327,7 @@ pub async fn execute_workflow<E: StepExecutor>(
                 .flatten()
                 .and_then(|raw| serde_json::from_str(&raw).ok())
                 .unwrap_or_default();
-            settings.browser_mcp()
+            settings.browser_mcp_raw()
         });
         let req = TurnRequest {
             agent: turn_agent,

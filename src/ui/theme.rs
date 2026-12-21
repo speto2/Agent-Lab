@@ -177,8 +177,16 @@ impl Default for AppSettings {
 }
 
 impl AppSettings {
-    pub fn browser_mcp(&self) -> crate::runtime::browser::BrowserMcp {
-        crate::runtime::browser::BrowserMcp::normalized(
+    pub fn try_browser_mcp(&self) -> Result<crate::runtime::browser::BrowserMcp, String> {
+        crate::runtime::browser::BrowserMcp::try_new(
+            &self.browser_cdp_host,
+            self.browser_cdp_port,
+            self.browser_profile_dir.clone(),
+        )
+    }
+
+    pub fn browser_mcp_raw(&self) -> crate::runtime::browser::BrowserMcp {
+        crate::runtime::browser::BrowserMcp::from_raw(
             &self.browser_cdp_host,
             self.browser_cdp_port,
             self.browser_profile_dir.clone(),
