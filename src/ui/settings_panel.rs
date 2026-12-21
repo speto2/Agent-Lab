@@ -1,5 +1,9 @@
 use eframe::egui::{self, CornerRadius, RichText, Stroke};
+use std::path::PathBuf;
 
+use crate::runtime::browser::{
+    agy_register_command_display, chrome_launch_command, default_browser_profile_dir,
+};
 use crate::ui::theme::{self, AppSettings, ThemeConfig, TypographyConfig, UiDensity};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -27,6 +31,8 @@ impl SettingsTab {
 #[derive(Debug, Clone, Default)]
 pub struct SettingsPanelState {
     pub tab: SettingsTab,
+    pub browser_register_status: Option<Result<String, String>>,
+    pub browser_register_in_flight: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -35,6 +41,7 @@ pub enum SettingsPanelAction {
     UpdateAppSettings(AppSettings),
     SetSchedulerEnabled(bool),
     SetGlobalAutoWatch(bool),
+    RegisterBrowserWithAgy,
     Close,
 }
 
@@ -134,6 +141,7 @@ pub fn show_settings_panel(
                     SettingsTab::Workspace => {
                         show_workspace_tab(
                             ui,
+                            state,
                             theme_cfg,
                             app_settings,
                             scheduler_enabled,
@@ -259,9 +267,7 @@ fn show_theme_tab(
 
             ui.label("Grid Intensity");
             if ui
-                .add(
-                    egui::Slider::new(&mut config.grid_intensity, 0.0..=0.85).fixed_decimals(2),
-                )
+                .add(egui::Slider::new(&mut config.grid_intensity, 0.0..=0.85).fixed_decimals(2))
                 .changed()
             {
                 config.preset_name = "Custom".to_string();
@@ -271,10 +277,7 @@ fn show_theme_tab(
 
             ui.label("Text Brightness");
             if ui
-                .add(
-                    egui::Slider::new(&mut config.text_brightness, 0.50..=0.95)
-                        .fixed_decimals(2),
-                )
+                .add(egui::Slider::new(&mut config.text_brightness, 0.50..=0.95).fixed_decimals(2))
                 .changed()
             {
                 config.preset_name = "Custom".to_string();
@@ -339,7 +342,10 @@ fn show_theme_tab(
             ui.end_row();
 
             ui.label("Claude Provider");
-            if ui.color_edit_button_srgb(&mut config.color_claude).changed() {
+            if ui
+                .color_edit_button_srgb(&mut config.color_claude)
+                .changed()
+            {
                 config.preset_name = "Custom".to_string();
                 *changed = true;
             }
@@ -561,6 +567,7 @@ fn show_typography_tab(
 #[allow(clippy::too_many_arguments)]
 fn show_workspace_tab(
     ui: &mut egui::Ui,
+    state: &mut SettingsPanelState,
     theme_cfg: &mut ThemeConfig,
     settings: &mut AppSettings,
     scheduler_enabled: bool,
@@ -598,6 +605,9 @@ fn show_workspace_tab(
                 settings.auto_compact_enabled = def.auto_compact_enabled;
                 settings.auto_compact_tokens = def.auto_compact_tokens;
                 settings.max_chain_depth = def.max_chain_depth;
+                settings.browser_cdp_host = def.browser_cdp_host;
+                settings.browser_cdp_port = def.browser_cdp_port;
+                settings.browser_profile_dir = def.browser_profile_dir;
                 *app_changed = true;
             }
         });
@@ -675,9 +685,11 @@ fn show_workspace_tab(
         *app_changed = true;
     }
     ui.label(
-        RichText::new("Lowers idle repaint rate (10 fps) during quiet overnight Night Shift sessions.")
-            .size(hint_size)
-            .color(pal.text_muted),
+        RichText::new(
+            "Lowers idle repaint rate (10 fps) during quiet overnight Night Shift sessions.",
+        )
+        .size(hint_size)
+        .color(pal.text_muted),
     );
 
     ui.add_space(10.0);
@@ -695,7 +707,10 @@ fn show_workspace_tab(
 
     ui.horizontal(|ui| {
         if ui
-            .checkbox(&mut settings.session_idle_reset_enabled, "Idle session reset")
+            .checkbox(
+                &mut settings.session_idle_reset_enabled,
+                "Idle session reset",
+            )
             .changed()
         {
             *app_changed = true;
@@ -783,10 +798,7 @@ fn show_workspace_tab(
         .show(ui, |ui| {
             ui.label("Max handoff chain depth");
             let mut depth = settings.max_chain_depth.clamp(1, 20);
-            if ui
-                .add(egui::Slider::new(&mut depth, 1..=20))
-                .changed()
-            {
+            if ui.add(egui::Slider::new(&mut depth, 1..=20)).changed() {
                 settings.max_chain_depth = depth;
                 *app_changed = true;
             }
@@ -829,5 +841,166 @@ fn show_workspace_tab(
         .changed()
     {
         actions.push(SettingsPanelAction::SetGlobalAutoWatch(auto_watch));
+    }
+
+    ui.add_space(10.0);
+    ui.separator();
+    ui.add_space(8.0);
+
+    ui.label(
+        RichText::new("BROWSER (CHROME CDP)")
+            .monospace()
+            .size(section_size)
+            .strong()
+            .color(pal.text_muted),
+    );
+    ui.add_space(6.0);
+
+    egui::Grid::new("settings_browser_grid")
+        .num_columns(2)
+        .spacing([14.0, 8.0])
+        .show(ui, |ui| {
+            ui.label("CDP Host");
+            if ui
+                .add(
+                    egui::TextEdit::singleline(&mut settings.browser_cdp_host)
+                        .desired_width(150.0)
+                        .hint_text("127.0.0.1"),
+                )
+                .changed()
+            {
+                *app_changed = true;
+            }
+            ui.end_row();
+
+            ui.label("CDP Port");
+            let mut port = settings.browser_cdp_port;
+            if ui
+                .add(egui::DragValue::new(&mut port).range(1..=65535))
+                .changed()
+            {
+                settings.browser_cdp_port = port;
+                *app_changed = true;
+            }
+            ui.end_row();
+
+            ui.label("Dedicated Profile Dir");
+            ui.horizontal(|ui| {
+                let default_dir = default_browser_profile_dir();
+                let mut dir_text = settings
+                    .browser_profile_dir
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default();
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut dir_text)
+                        .desired_width(150.0)
+                        .hint_text(default_dir.display().to_string()),
+                );
+                if resp.changed() {
+                    let trimmed = dir_text.trim();
+                    settings.browser_profile_dir = if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(PathBuf::from(trimmed))
+                    };
+                    *app_changed = true;
+                }
+                if settings.browser_profile_dir.is_some() && ui.small_button("Default").clicked() {
+                    settings.browser_profile_dir = None;
+                    *app_changed = true;
+                }
+            });
+            ui.end_row();
+        });
+
+    ui.add_space(6.0);
+    let effective_browser = settings.browser_mcp();
+    let chrome_cmd = chrome_launch_command(
+        &effective_browser.host,
+        effective_browser.port,
+        &effective_browser.profile_dir,
+    );
+    ui.label(
+        RichText::new("Start Chrome with a dedicated profile:")
+            .size(hint_size)
+            .color(pal.text_secondary),
+    );
+    egui::Frame::NONE
+        .fill(pal.bg_input)
+        .stroke(Stroke::new(1.0_f32, pal.border_subtle))
+        .corner_radius(CornerRadius::same(4))
+        .inner_margin(egui::Margin::same(6))
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new(&chrome_cmd)
+                    .monospace()
+                    .size(settings.typography.scaled_mono(10.0))
+                    .color(pal.text_primary),
+            );
+        });
+    ui.add_space(4.0);
+    if ui.small_button("Copy Chrome Command").clicked() {
+        ui.ctx().copy_text(chrome_cmd);
+    }
+    ui.label(
+        RichText::new(
+            "Debug port binds 127.0.0.1 (reachable by local processes). Chrome 159 requires a non-default --user-data-dir.",
+        )
+        .size(hint_size)
+        .color(pal.text_muted),
+    );
+
+    ui.add_space(8.0);
+    let agy_cmd = agy_register_command_display(&effective_browser.host, effective_browser.port);
+    ui.label(
+        RichText::new("Register labbrowser MCP for agy agents:")
+            .size(hint_size)
+            .color(pal.text_secondary),
+    );
+    egui::Frame::NONE
+        .fill(pal.bg_input)
+        .stroke(Stroke::new(1.0_f32, pal.border_subtle))
+        .corner_radius(CornerRadius::same(4))
+        .inner_margin(egui::Margin::same(6))
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new(&agy_cmd)
+                    .monospace()
+                    .size(settings.typography.scaled_mono(10.0))
+                    .color(pal.text_primary),
+            );
+        });
+    ui.add_space(4.0);
+    let btn_label = if state.browser_register_in_flight {
+        "Registering with agy..."
+    } else {
+        "Register browser with agy"
+    };
+    if ui
+        .add_enabled(
+            !state.browser_register_in_flight,
+            egui::Button::new(btn_label),
+        )
+        .clicked()
+    {
+        state.browser_register_in_flight = true;
+        state.browser_register_status = None;
+        actions.push(SettingsPanelAction::RegisterBrowserWithAgy);
+    }
+    ui.label(
+        RichText::new(
+            "Writes labbrowser to ~/.gemini/config/mcp_config.json only on click. Agents with Browser Access Off are blocked per agent via agy --settings.",
+        )
+        .size(hint_size)
+        .color(pal.text_muted),
+    );
+    if let Some(ref status) = state.browser_register_status {
+        ui.add_space(4.0);
+        let (msg, color) = match status {
+            Ok(ok) => (ok.as_str(), pal.color_running),
+            Err(err) => (err.as_str(), pal.color_error),
+        };
+        ui.label(RichText::new(msg).size(hint_size).color(color));
     }
 }

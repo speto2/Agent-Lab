@@ -11,10 +11,11 @@ use uuid::Uuid;
 
 use crate::db::Store;
 use crate::model::{
-    AgentConfig, Lab, LabLink, PermissionMode, RunStatus, StepRun, Workflow, WorkflowRun,
-    WorkflowTrigger,
+    AgentConfig, BrowserAccess, Lab, LabLink, PermissionMode, RunStatus, StepRun, Workflow,
+    WorkflowRun, WorkflowTrigger,
 };
 use crate::runtime::protocol::{RuntimeEvent, TurnOutcome, TurnRequest};
+use crate::ui::theme::{AppSettings, APP_SETTINGS_KEY};
 
 /// Renders `{{input}}`, `{{workflow.input}}`, `{{prev.output}}`, and `{{step.N.output}}` (1-indexed).
 ///
@@ -319,6 +320,15 @@ pub async fn execute_workflow<E: StepExecutor>(
         );
         let behavior_reminder =
             crate::overseer::knowledge::active_behavior_reminder(&agent, &custom_presets);
+        let browser_mcp = (agent.browser_access == BrowserAccess::Attach).then(|| {
+            let settings: AppSettings = store
+                .get_setting(APP_SETTINGS_KEY)
+                .ok()
+                .flatten()
+                .and_then(|raw| serde_json::from_str(&raw).ok())
+                .unwrap_or_default();
+            settings.browser_mcp()
+        });
         let req = TurnRequest {
             agent: turn_agent,
             lab: lab.clone(),
@@ -332,6 +342,7 @@ pub async fn execute_workflow<E: StepExecutor>(
             raw_prompt: false,
             force_system_prompt: false,
             auto_compact_window: None,
+            browser_mcp,
         };
 
         let result = executor.execute_step(req).await;

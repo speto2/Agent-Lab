@@ -33,6 +33,7 @@ fn request(provider: Provider, root: PathBuf) -> TurnRequest {
         raw_prompt: false,
         force_system_prompt: false,
         auto_compact_window: None,
+        browser_mcp: None,
     }
 }
 
@@ -229,7 +230,8 @@ fn claude_interactive_resumes_stored_session_with_same_flags() {
 
     // Headless args carry the same session flags after the print header.
     let headless = strings(&build_claude_args(&req));
-    let tail = &headless[headless.len() - 1 - args.len()..headless.len() - 1];
+    assert_eq!(headless[headless.len() - 2], "--");
+    let tail = &headless[headless.len() - 2 - args.len()..headless.len() - 2];
     assert_eq!(tail, args.as_slice());
 }
 
@@ -1146,7 +1148,9 @@ fn runtime_auto_compacts_agy_silently_and_stays_busy_until_done() {
         "agent must stay Thinking until compaction finishes"
     );
     assert!(
-        !events.iter().any(|e| matches!(e, RuntimeEvent::TextDelta { delta, .. } if delta.contains("COMPACT_LEAK"))),
+        !events.iter().any(
+            |e| matches!(e, RuntimeEvent::TextDelta { delta, .. } if delta.contains("COMPACT_LEAK"))
+        ),
         "compaction output must not leak into chat"
     );
     let compact_args = read_args(&compact_args_file);
@@ -1248,7 +1252,10 @@ fn runtime_backs_off_after_failed_agy_compaction() {
             }
             std::thread::sleep(Duration::from_millis(20));
         }
-        assert!(!saw_compacted, "failed compaction must not emit SessionCompacted");
+        assert!(
+            !saw_compacted,
+            "failed compaction must not emit SessionCompacted"
+        );
     }
 
     let attempts = std::fs::read_to_string(&count_file)
@@ -1351,4 +1358,215 @@ async fn agy_active_and_done_subagent_step_emits_one_spawn() {
             true,
         )]
     );
+}
+
+#[test]
+fn claude_browser_attach_passes_mcp_config_allowed_tools_and_separator_in_order() {
+    use agent_lab::model::BrowserAccess;
+    use agent_lab::runtime::browser::{
+        claude_mcp_config_json, BrowserMcp, CHROME_DEVTOOLS_MCP_VERSION,
+        CLAUDE_ALLOWED_BROWSER_TOOL,
+    };
+
+    let mut off_req = request(Provider::Claude, PathBuf::from("/tmp"));
+    off_req.agent.browser_access = BrowserAccess::Off;
+    off_req.browser_mcp = None;
+    let off_args = strings(&build_claude_args(&off_req));
+    assert!(!off_args.iter().any(|a| a == "--mcp-config"));
+    assert!(!off_args.iter().any(|a| a == "--allowedTools"));
+    assert!(!off_args.iter().any(|a| a == "--strict-mcp-config"));
+    assert!(!off_args.iter().any(|a| a.contains("new_page")));
+    assert_eq!(&off_args[off_args.len() - 2..], ["--", "do the thing"]);
+
+    let mut attach_req = request(Provider::Claude, PathBuf::from("/tmp"));
+    attach_req.agent.browser_access = BrowserAccess::Attach;
+    attach_req.agent.system_prompt = "Be concise.".into();
+    attach_req.browser_mcp = Some(BrowserMcp::normalized(
+        "127.0.0.1",
+        4444,
+        Some(PathBuf::from("/tmp/agent-lab-chrome")),
+    ));
+    let attach_args = strings(&build_claude_args(&attach_req));
+    let expected_json = claude_mcp_config_json("127.0.0.1", 4444);
+    assert!(!attach_args.iter().any(|a| a == "--strict-mcp-config"));
+
+    let mcp_idx = attach_args
+        .iter()
+        .position(|a| a == "--mcp-config")
+        .expect("--mcp-config present");
+    assert_eq!(attach_args[mcp_idx + 1], expected_json);
+    assert_eq!(attach_args[mcp_idx + 2], "--allowedTools");
+    assert_eq!(attach_args[mcp_idx + 3], CLAUDE_ALLOWED_BROWSER_TOOL);
+    assert_eq!(attach_args[mcp_idx + 4], "--");
+    assert_eq!(attach_args[mcp_idx + 5], "do the thing");
+    assert_eq!(attach_args.len(), mcp_idx + 6);
+
+    let parsed: serde_json::Value = serde_json::from_str(&expected_json).unwrap();
+    let mcp_args: Vec<&str> = parsed["mcpServers"]["labbrowser"]["args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(parsed["mcpServers"]["labbrowser"]["command"], "npx");
+    assert_eq!(
+        mcp_args,
+        vec![
+            "-y",
+            &format!("chrome-devtools-mcp@{CHROME_DEVTOOLS_MCP_VERSION}"),
+            "--browser-url=http://127.0.0.1:4444",
+            "--no-usage-statistics",
+            "--no-performance-crux",
+        ]
+    );
+    assert_eq!(CHROME_DEVTOOLS_MCP_VERSION, "1.17.0");
+
+    let sys_idx = attach_args
+        .iter()
+        .position(|a| a == "--append-system-prompt")
+        .expect("--append-system-prompt present");
+    assert!(attach_args[sys_idx + 1].contains("Be concise."));
+    assert!(attach_args[sys_idx + 1].contains("new_page"));
+    assert!(attach_args[sys_idx + 1].contains("isolatedContext"));
+
+    let interactive = strings(&build_claude_interactive_args(&attach_req, Some("s-1")));
+    assert!(has_pair(&interactive, "--mcp-config", &expected_json));
+    assert!(has_pair(
+        &interactive,
+        "--allowedTools",
+        CLAUDE_ALLOWED_BROWSER_TOOL
+    ));
+    assert!(!interactive.iter().any(|a| a == "--strict-mcp-config"));
+}
+
+#[test]
+fn agy_browser_off_passes_deny_rule_and_attach_omits_it() {
+    use agent_lab::model::BrowserAccess;
+    use agent_lab::runtime::browser::{BrowserMcp, AGY_DENY_BROWSER_SETTINGS};
+
+    let mut off_req = request(Provider::Agy, PathBuf::from("/tmp"));
+    off_req.agent.browser_access = BrowserAccess::Off;
+    off_req.browser_mcp = None;
+    let off_args = strings(&build_agy_args(&off_req));
+    assert!(has_pair(&off_args, "--settings", AGY_DENY_BROWSER_SETTINGS));
+    let off_interactive = strings(&build_agy_interactive_args(&off_req));
+    assert!(has_pair(
+        &off_interactive,
+        "--settings",
+        AGY_DENY_BROWSER_SETTINGS
+    ));
+    let parsed: serde_json::Value = serde_json::from_str(AGY_DENY_BROWSER_SETTINGS).unwrap();
+    assert_eq!(
+        parsed["permissions"]["deny"],
+        serde_json::json!(["mcp(labbrowser/*)"])
+    );
+
+    let mut attach_req = request(Provider::Agy, PathBuf::from("/tmp"));
+    attach_req.agent.browser_access = BrowserAccess::Attach;
+    attach_req.browser_mcp = Some(BrowserMcp::normalized(
+        "127.0.0.1",
+        4444,
+        Some(PathBuf::from("/tmp/agent-lab-chrome")),
+    ));
+    let attach_args = strings(&build_agy_args(&attach_req));
+    assert!(!attach_args.iter().any(|a| a == "--settings"));
+    assert!(!attach_args.iter().any(|a| a == AGY_DENY_BROWSER_SETTINGS));
+    let prompt_val = attach_args.last().unwrap();
+    assert!(prompt_val.contains("new_page"));
+    assert!(prompt_val.contains("isolatedContext"));
+
+    let attach_interactive = strings(&build_agy_interactive_args(&attach_req));
+    assert!(!attach_interactive.iter().any(|a| a == "--settings"));
+}
+
+#[tokio::test]
+async fn browser_preflight_checks_endpoint_and_uses_dedicated_profile_in_error() {
+    use agent_lab::runtime::browser::{
+        chrome_launch_command, endpoint_reachable, preflight_browser, BrowserMcp,
+    };
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let live_port = listener.local_addr().unwrap().port();
+    assert!(endpoint_reachable("127.0.0.1", live_port).await);
+    drop(listener);
+
+    let profile = PathBuf::from("/tmp/Agent Lab/chrome-profile");
+    let cmd = chrome_launch_command("127.0.0.1", 4444, &profile);
+    assert!(cmd.contains("--remote-debugging-port=4444"), "{cmd}");
+    assert!(
+        cmd.contains("--user-data-dir=\"/tmp/Agent Lab/chrome-profile\""),
+        "{cmd}"
+    );
+
+    let closed_mcp = BrowserMcp::normalized("127.0.0.1", live_port, Some(profile));
+    let err = preflight_browser(&closed_mcp)
+        .await
+        .expect_err("unreachable port must fail preflight");
+    assert!(
+        err.contains("not reachable") || err.contains("npx"),
+        "unexpected preflight error: {err}"
+    );
+    if err.contains("not reachable") {
+        assert!(err.contains("--user-data-dir="), "{err}");
+    }
+}
+
+#[test]
+fn agy_register_runs_against_mock_and_temp_home_without_touching_real_config() {
+    use agent_lab::runtime::browser::{agy_register_command_display, run_agy_register_with};
+
+    let tmp = scratch_dir("agy-reg");
+    let fake_home = tmp.join("home");
+    std::fs::create_dir_all(&fake_home).unwrap();
+    let recorded = tmp.join("args.txt");
+    let script = tmp.join("mock-agy");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$HOME\" > \"{}\"\nfor a in \"$@\"; do printf '%s\\n' \"$a\" >> \"{}\"; done\necho 'Added MCP server \"labbrowser\" (stdio)'\n",
+            recorded.display(),
+            recorded.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let display = agy_register_command_display("127.0.0.1", 4444);
+    assert_eq!(
+        display,
+        "agy mcp add labbrowser -- npx -y chrome-devtools-mcp@1.17.0 --browser-url=http://127.0.0.1:4444 --no-usage-statistics --no-performance-crux"
+    );
+
+    let msg = run_agy_register_with(
+        script.to_str().unwrap(),
+        "127.0.0.1",
+        4444,
+        Some(&fake_home),
+    )
+    .expect("mock registration succeeds");
+    assert!(msg.contains("labbrowser"), "{msg}");
+
+    let lines: Vec<String> = std::fs::read_to_string(&recorded)
+        .unwrap()
+        .lines()
+        .map(String::from)
+        .collect();
+    assert_eq!(lines[0], fake_home.to_string_lossy());
+    assert_eq!(
+        &lines[1..],
+        &[
+            "mcp",
+            "add",
+            "labbrowser",
+            "--",
+            "npx",
+            "-y",
+            "chrome-devtools-mcp@1.17.0",
+            "--browser-url=http://127.0.0.1:4444",
+            "--no-usage-statistics",
+            "--no-performance-crux",
+        ]
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
 }

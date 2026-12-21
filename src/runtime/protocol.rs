@@ -10,6 +10,7 @@ use crate::model::{
     ClaudeUsageSnapshot, DiscoveredMcp, Lab, LabGitStatus, McpStatus, ModelOption, PermissionMode,
     Provider, QuotaBucket, QuotaGroup, StationKind, TurnUsage, WorkflowRun,
 };
+use crate::runtime::browser::{is_browser_mcp_server, BrowserMcp};
 
 /// Runtime-owned session lifecycle and auto-compaction policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,6 +58,7 @@ pub struct TurnRequest {
     /// Optional `CLAUDE_CODE_AUTO_COMPACT_WINDOW` value passed to Claude CLI
     /// (values below 100_000 are ignored).
     pub auto_compact_window: Option<u64>,
+    pub browser_mcp: Option<BrowserMcp>,
 }
 
 impl TurnRequest {
@@ -193,6 +195,7 @@ pub enum RuntimeEvent {
         /// for a CLI list.
         scan_id: Option<u64>,
     },
+    AgyBrowserRegistered(Result<String, String>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -257,10 +260,7 @@ pub fn extract_skill_name(tool_name: &str, args: Option<&Value>) -> Option<Strin
         let mut paths = Vec::new();
         collect_path_strings(args, &mut paths);
         for p in paths {
-            let segments: Vec<&str> = p
-                .split(['/', '\\'])
-                .filter(|seg| !seg.is_empty())
-                .collect();
+            let segments: Vec<&str> = p.split(['/', '\\']).filter(|seg| !seg.is_empty()).collect();
             if segments.len() >= 2
                 && segments
                     .last()
@@ -336,11 +336,7 @@ pub fn parse_git_status_porcelain(stdout: &str) -> LabGitStatus {
             } else {
                 trimmed
             };
-            let base = raw_branch
-                .split("...")
-                .next()
-                .unwrap_or(raw_branch)
-                .trim();
+            let base = raw_branch.split("...").next().unwrap_or(raw_branch).trim();
             branch = if base == "HEAD (no branch)" || base.starts_with("HEAD (") {
                 "detached".to_string()
             } else {
@@ -383,22 +379,22 @@ pub fn classify_tool_station(
             .and_then(|v| v.get("ServerName").or_else(|| v.get("server_name")))
             .and_then(|v| v.as_str())
         {
-            return StationKind::Mcp(normalize_mcp_name(server));
+            return classify_mcp_server_station(server);
         }
     }
     if let Some(rest) = tool_name.strip_prefix("mcp__") {
         if let Some((server, _)) = rest.split_once("__") {
-            return StationKind::Mcp(normalize_mcp_name(server));
+            return classify_mcp_server_station(server);
         }
     }
     if let Some(rest) = tool_name.strip_prefix("mcp_") {
         if let Some((server, _)) = rest.split_once('_') {
-            return StationKind::Mcp(normalize_mcp_name(server));
+            return classify_mcp_server_station(server);
         }
     }
     if let Some((server, _)) = tool_name.split_once(':') {
         if !server.eq_ignore_ascii_case("bash") && !server.eq_ignore_ascii_case("tool") {
-            return StationKind::Mcp(normalize_mcp_name(server));
+            return classify_mcp_server_station(server);
         }
     }
 
@@ -471,6 +467,15 @@ pub fn classify_tool_station(
     }
 
     StationKind::ToolCode
+}
+
+fn classify_mcp_server_station(server: &str) -> StationKind {
+    let normalized = normalize_mcp_name(server);
+    if is_browser_mcp_server(&normalized) {
+        StationKind::ToolBrowser
+    } else {
+        StationKind::Mcp(normalized)
+    }
 }
 
 fn normalize_mcp_name(raw: &str) -> String {

@@ -10,6 +10,10 @@ use tokio::sync::{mpsc, oneshot};
 use crate::model::{
     AgentStatus, ClaudeUsageSnapshot, DiscoveredMcp, PermissionMode, StationKind, TurnUsage,
 };
+use crate::runtime::browser::{
+    claude_mcp_config_json, preflight_browser, BROWSER_ATTACH_PROMPT_HINT,
+    CLAUDE_ALLOWED_BROWSER_TOOL,
+};
 use crate::runtime::protocol::{
     classify_tool_station, extract_subagent_spawns, looks_like_permission_block,
     parse_claude_history_jsonl_as_of, parse_claude_mcp_list, parse_claude_stats_json_as_of,
@@ -40,6 +44,7 @@ pub fn build_claude_args(req: &TurnRequest) -> Vec<OsString> {
     }
 
     args.extend(claude_session_flags(req));
+    args.push("--".into());
     args.push(req.prompt.clone().into());
     args
 }
@@ -87,9 +92,21 @@ fn claude_session_flags(req: &TurnRequest) -> Vec<OsString> {
         args.push(effort.as_cli_arg().into());
     }
 
-    if !req.agent.system_prompt.trim().is_empty() {
-        args.push("--append-system-prompt".into());
-        args.push(req.agent.system_prompt.trim().into());
+    let base_sys = req.agent.system_prompt.trim();
+    match (base_sys.is_empty(), req.browser_mcp.is_some()) {
+        (false, false) => {
+            args.push("--append-system-prompt".into());
+            args.push(base_sys.into());
+        }
+        (false, true) => {
+            args.push("--append-system-prompt".into());
+            args.push(format!("{base_sys}\n\n{BROWSER_ATTACH_PROMPT_HINT}").into());
+        }
+        (true, true) => {
+            args.push("--append-system-prompt".into());
+            args.push(BROWSER_ATTACH_PROMPT_HINT.into());
+        }
+        (true, false) => {}
     }
 
     match req.effective_permission_mode() {
@@ -123,6 +140,13 @@ fn claude_session_flags(req: &TurnRequest) -> Vec<OsString> {
         args.push(dir.into());
     }
 
+    if let Some(ref browser) = req.browser_mcp {
+        args.push("--mcp-config".into());
+        args.push(claude_mcp_config_json(&browser.host, browser.port).into());
+        args.push("--allowedTools".into());
+        args.push(CLAUDE_ALLOWED_BROWSER_TOOL.into());
+    }
+
     args
 }
 
@@ -131,6 +155,10 @@ pub async fn run_claude_turn(
     event_tx: mpsc::UnboundedSender<RuntimeEvent>,
     mut cancel_rx: oneshot::Receiver<()>,
 ) -> Result<TurnOutcome, String> {
+    if let Some(ref browser) = req.browser_mcp {
+        preflight_browser(browser).await?;
+    }
+
     let started = Instant::now();
     let agent_id = req.agent.id;
     let lab_folders = req.all_lab_folders();

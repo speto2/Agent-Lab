@@ -72,6 +72,10 @@ pub enum RuntimeCommand {
         /// Echoed back so the app can drop a scan made stale meanwhile.
         scan_id: u64,
     },
+    RegisterAgyBrowser {
+        host: String,
+        port: u16,
+    },
 }
 
 /// Workflows with a run in flight. A second run of the same workflow would
@@ -158,10 +162,7 @@ struct TurnRunner {
 
 impl TurnRunner {
     fn session_policy(&self) -> SessionPolicy {
-        self.session_policy
-            .lock()
-            .map(|g| *g)
-            .unwrap_or_default()
+        self.session_policy.lock().map(|g| *g).unwrap_or_default()
     }
 
     fn compact_in_cooldown(&self, agent_id: Uuid) -> bool {
@@ -292,10 +293,9 @@ impl TurnRunner {
         req.auto_compact_window = (provider == Provider::Claude
             && policy.auto_compact_tokens >= 100_000)
             .then_some(policy.auto_compact_tokens);
-        let compact_base_req = (provider == Provider::Agy
-            && !is_raw_prompt
-            && policy.auto_compact_tokens > 0)
-            .then(|| req.clone());
+        let compact_base_req =
+            (provider == Provider::Agy && !is_raw_prompt && policy.auto_compact_tokens > 0)
+                .then(|| req.clone());
 
         let fut = async {
             match provider {
@@ -358,6 +358,7 @@ impl TurnRunner {
                         compact_req.raw_prompt = true;
                         compact_req.force_system_prompt = false;
                         compact_req.timeout_secs = Some(120);
+                        compact_req.browser_mcp = None;
 
                         let (compact_cancel_tx, compact_cancel_rx) = oneshot::channel::<()>();
                         let still_owned = {
@@ -498,11 +499,7 @@ pub fn spawn_runtime(store: Store, initial_scheduler_enabled: bool) -> RuntimeHa
 
                 // Initial discovery & git status fetch
                 spawn_discovery(event_tx.clone(), repaint_for_thread.clone());
-                spawn_git_status_poll(
-                    store.clone(),
-                    event_tx.clone(),
-                    repaint_for_thread.clone(),
-                );
+                spawn_git_status_poll(store.clone(), event_tx.clone(), repaint_for_thread.clone());
 
                 // Periodic discovery poller (every 60 seconds)
                 let disc_tx = event_tx.clone();
@@ -525,7 +522,11 @@ pub fn spawn_runtime(store: Store, initial_scheduler_enabled: bool) -> RuntimeHa
                     ticker.tick().await; // skip immediate
                     loop {
                         ticker.tick().await;
-                        spawn_git_status_poll(git_store.clone(), git_tx.clone(), git_repaint.clone());
+                        spawn_git_status_poll(
+                            git_store.clone(),
+                            git_tx.clone(),
+                            git_repaint.clone(),
+                        );
                     }
                 });
 
@@ -654,6 +655,25 @@ pub fn spawn_runtime(store: Store, initial_scheduler_enabled: bool) -> RuntimeHa
                                 }
                             }
                         }
+                        RuntimeCommand::RegisterAgyBrowser { host, port } => {
+                            let tx = event_tx.clone();
+                            let repaint = repaint_for_thread.clone();
+                            tokio::spawn(async move {
+                                let res = tokio::task::spawn_blocking(move || {
+                                    crate::runtime::browser::run_agy_register(&host, port)
+                                })
+                                .await
+                                .unwrap_or_else(|e| {
+                                    Err(format!("Failed to run agy registration task: {e}"))
+                                });
+                                let _ = tx.send(RuntimeEvent::AgyBrowserRegistered(res));
+                                if let Ok(guard) = repaint.lock() {
+                                    if let Some(ref ctx) = *guard {
+                                        ctx.request_repaint();
+                                    }
+                                }
+                            });
+                        }
                     }
                 }
             });
@@ -736,9 +756,7 @@ fn spawn_slash_scan(
             Provider::Claude => {
                 crate::runtime::slash::scan_claude_commands(&home.join(".claude"), &lab_root)
             }
-            Provider::Agy => {
-                crate::runtime::slash::scan_agy_commands(&home, &lab_root)
-            }
+            Provider::Agy => crate::runtime::slash::scan_agy_commands(&home, &lab_root),
         })
         .await;
         let commands = match scan {

@@ -116,6 +116,51 @@ impl PermissionMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, Default)]
+pub enum BrowserAccess {
+    #[default]
+    Off,
+    Attach,
+}
+
+impl BrowserAccess {
+    pub const ALL: [BrowserAccess; 2] = [BrowserAccess::Off, BrowserAccess::Attach];
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            BrowserAccess::Off => "Off",
+            BrowserAccess::Attach => "Attach (Chrome CDP)",
+        }
+    }
+
+    pub fn description(&self) -> &'static str {
+        match self {
+            BrowserAccess::Off => "No browser access. Blocked per agent for both Claude and agy.",
+            BrowserAccess::Attach => {
+                "Attaches to your running Chrome over CDP via the labbrowser MCP server."
+            }
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            BrowserAccess::Off => "off",
+            BrowserAccess::Attach => "attach",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s {
+            "attach" => BrowserAccess::Attach,
+            _ => BrowserAccess::Off,
+        }
+    }
+
+    pub fn is_attached(&self) -> bool {
+        matches!(self, BrowserAccess::Attach)
+    }
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub enum EffortLevel {
     Low,
@@ -243,6 +288,8 @@ pub struct AgentConfig {
     pub kind: AgentKind,
     #[serde(default = "default_true")]
     pub memory_auto_prune: bool,
+    #[serde(default)]
+    pub browser_access: BrowserAccess,
 }
 
 fn default_true() -> bool {
@@ -279,6 +326,7 @@ impl AgentConfig {
             created_at: Utc::now(),
             kind: AgentKind::Worker,
             memory_auto_prune: true,
+            browser_access: BrowserAccess::Off,
         }
     }
 

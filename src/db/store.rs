@@ -7,10 +7,10 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use crate::model::{
-    AgentConfig, AgentKind, AgentUsageStats, AvatarShape, BehaviorPreset, ChatMessage, EffortLevel,
-    Lab, LabKind, LabLink, LinkKind, MemoryEntry, MemorySource, MessageRole, PermissionMode,
-    PresetKind, Provider, RunStatus, StepRun, ToolCallRecord, Workflow, WorkflowRun, WorkflowStep,
-    WorkflowTrigger,
+    AgentConfig, AgentKind, AgentUsageStats, AvatarShape, BehaviorPreset, BrowserAccess,
+    ChatMessage, EffortLevel, Lab, LabKind, LabLink, LinkKind, MemoryEntry, MemorySource,
+    MessageRole, PermissionMode, PresetKind, Provider, RunStatus, StepRun, ToolCallRecord,
+    Workflow, WorkflowRun, WorkflowStep, WorkflowTrigger,
 };
 
 #[derive(Debug, Error)]
@@ -425,7 +425,7 @@ impl Store {
         let mut stmt = conn.prepare(
             "SELECT id, lab_id, name, role, provider, model, permission_mode, effort,
                     system_prompt, extra_dirs_json, avatar_rgb_json, avatar_shape, session_id, created_at, kind,
-                    role_id, personality_id, memory_auto_prune
+                    role_id, personality_id, memory_auto_prune, browser_access
              FROM agents ORDER BY created_at ASC",
         )?;
         let rows = stmt.query_map([], |row| {
@@ -447,6 +447,7 @@ impl Store {
             let role_id: Option<String> = row.get(15)?;
             let personality_id: Option<String> = row.get(16)?;
             let memory_auto_prune: bool = row.get::<_, i64>(17).unwrap_or(1) != 0;
+            let browser_access_s: String = row.get(18).unwrap_or_else(|_| "off".to_string());
 
             let effort = effort_s
                 .as_deref()
@@ -474,6 +475,7 @@ impl Store {
                     .unwrap_or_else(|_| Utc::now()),
                 kind: AgentKind::from_str_lossy(&kind_s),
                 memory_auto_prune,
+                browser_access: BrowserAccess::from_str_lossy(&browser_access_s),
             })
         })?;
 
@@ -495,8 +497,8 @@ impl Store {
             "INSERT INTO agents (
                 id, lab_id, name, role, provider, model, permission_mode, effort,
                 system_prompt, extra_dirs_json, avatar_rgb_json, avatar_shape, session_id, created_at, kind,
-                role_id, personality_id, memory_auto_prune
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+                role_id, personality_id, memory_auto_prune, browser_access
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
              ON CONFLICT(id) DO UPDATE SET
                 lab_id=excluded.lab_id,
                 name=excluded.name,
@@ -513,7 +515,8 @@ impl Store {
                 kind=excluded.kind,
                 role_id=excluded.role_id,
                 personality_id=excluded.personality_id,
-                memory_auto_prune=excluded.memory_auto_prune",
+                memory_auto_prune=excluded.memory_auto_prune,
+                browser_access=excluded.browser_access",
             params![
                 agent.id.to_string(),
                 agent.lab_id.to_string(),
@@ -533,6 +536,7 @@ impl Store {
                 agent.role_id,
                 agent.personality_id,
                 if agent.memory_auto_prune { 1i64 } else { 0i64 },
+                agent.browser_access.as_str(),
             ],
         )?;
         Ok(())
@@ -1552,6 +1556,7 @@ pub const MIGRATIONS: &[Migration] = &[
             "INTEGER NOT NULL DEFAULT 0",
         )
     },
+    |c| add_column_if_missing(c, "agents", "browser_access", "TEXT NOT NULL DEFAULT 'off'"),
 ];
 
 fn read_user_version(conn: &Connection) -> rusqlite::Result<u32> {

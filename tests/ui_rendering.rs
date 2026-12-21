@@ -2457,11 +2457,12 @@ fn settings_workspace_tab_renders_sessions_and_tokens_section() {
 
     let mut panel_state = SettingsPanelState {
         tab: SettingsTab::Workspace,
+        ..Default::default()
     };
     let raw_input = egui::RawInput {
         screen_rect: Some(egui::Rect::from_min_size(
             egui::Pos2::ZERO,
-            egui::vec2(1280.0, 900.0),
+            egui::vec2(1280.0, 1600.0),
         )),
         ..Default::default()
     };
@@ -2480,6 +2481,22 @@ fn settings_workspace_tab_renders_sessions_and_tokens_section() {
     assert!(joined.contains("Idle session reset"), "got: {joined}");
     assert!(joined.contains("Auto-compact"), "got: {joined}");
     assert!(joined.contains("Max handoff chain depth"), "got: {joined}");
+    assert!(joined.contains("BROWSER (CHROME CDP)"), "got: {joined}");
+    assert!(
+        joined.contains("--remote-debugging-port=4444"),
+        "got: {joined}"
+    );
+    assert!(joined.contains("--user-data-dir="), "got: {joined}");
+    assert!(joined.contains("Copy Chrome Command"), "got: {joined}");
+    assert!(
+        joined.contains("Register browser with agy"),
+        "got: {joined}"
+    );
+    assert!(
+        joined.contains("chrome-devtools-mcp@1.17.0"),
+        "got: {joined}"
+    );
+    assert!(!joined.to_lowercase().contains("advisory"), "got: {joined}");
 }
 
 #[test]
@@ -2849,4 +2866,97 @@ fn canvas_renders_agent_attention_pills_at_normal_and_low_zoom() {
             }
         }
     }
+}
+
+#[test]
+fn agent_config_tab_renders_browser_access_and_attach_warning_and_tool_bay_has_browser() {
+    use agent_lab::model::{BrowserAccess, StationKind};
+    use agent_lab::sim::compute_lab_stations;
+
+    let _theme = theme_guard();
+    let lab = Lab::new("Browser Lab", PathBuf::from("/tmp/blab"), [40.0, 40.0]);
+    let mut agent = AgentConfig::new(lab.id, "Surf", "Researcher", Provider::Agy);
+    let labs = vec![lab.clone()];
+
+    let stations = compute_lab_stations(&lab, &[&agent], &[], &[], &[]);
+    assert!(
+        stations
+            .iter()
+            .any(|s| s.kind == StationKind::ToolBrowser && s.label == "BROWSER"),
+        "ToolBrowser must appear in the Lab tool bay"
+    );
+
+    let render_config = |a: &AgentConfig| -> String {
+        let cfg_ctx = egui::Context::default();
+        theme::apply_all(&cfg_ctx, &ThemeConfig::default(), &AppSettings::default());
+        let mut win_state = AgentWindowState {
+            active_tab: AgentTab::Config,
+            ..Default::default()
+        };
+        let stats = AgentUsageStats::empty(a.id);
+        let win_id = egui::Id::new(("agent_win", a.id));
+        let mut last_texts = Vec::new();
+        for frame in 0..6 {
+            let mut events = Vec::new();
+            if frame == 2 {
+                if let Some(rect) = cfg_ctx.memory(|m| m.area_rect(win_id)) {
+                    let center = rect.center();
+                    events.push(egui::Event::PointerMoved(center));
+                    events.push(egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: egui::vec2(0.0, -500.0),
+                        modifiers: egui::Modifiers::NONE,
+                    });
+                }
+            }
+            let out = cfg_ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1400.0, 900.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    let _ = show_agent_window(
+                        ctx,
+                        a,
+                        &labs,
+                        &AgentStatus::Idle,
+                        &[],
+                        &[],
+                        &stats,
+                        None,
+                        &[],
+                        None,
+                        &mut win_state,
+                        None,
+                        &[],
+                        &[],
+                        &[],
+                        &[],
+                    );
+                },
+            );
+            last_texts = rendered_texts(&out.shapes);
+        }
+        last_texts.join("\n")
+    };
+
+    let off_text = render_config(&agent);
+    assert!(off_text.contains("Browser Access:"), "{off_text}");
+    assert!(
+        !off_text.contains("This agent can act in your logged-in Chrome profile."),
+        "{off_text}"
+    );
+    assert!(!off_text.to_lowercase().contains("advisory"), "{off_text}");
+
+    agent.browser_access = BrowserAccess::Attach;
+    let attach_text = render_config(&agent);
+    assert!(attach_text.contains("Browser Access:"), "{attach_text}");
+    assert!(
+        attach_text.contains("This agent can act in your logged-in Chrome profile."),
+        "{attach_text}"
+    );
 }
