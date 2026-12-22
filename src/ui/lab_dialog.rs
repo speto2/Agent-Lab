@@ -8,7 +8,8 @@ use crate::model::{
     DEFAULT_OVERSEER_ROLE_ID,
 };
 use crate::sim::derive_effective_conduits;
-use crate::ui::{persona_dialog, theme};
+use crate::ui::image_picker::{self, ImagePickerState};
+use crate::ui::{avatar_editor, persona_dialog, theme};
 
 #[derive(Debug, Clone)]
 pub struct FolderPickerState {
@@ -531,6 +532,7 @@ pub fn show_lab_dialog(
 #[derive(Debug, Clone)]
 pub struct AddAgentDialogState {
     pub agent: AgentConfig,
+    pub avatar_picker: Option<ImagePickerState>,
 }
 
 impl AddAgentDialogState {
@@ -538,7 +540,23 @@ impl AddAgentDialogState {
         let mut agent = AgentConfig::new(lab_id, "Agent", "Engineer", Provider::Agy);
         agent.role_id = Some("role:engineer".to_string());
         agent.personality_id = Some("personality:pragmatic".to_string());
-        Self { agent }
+        Self {
+            agent,
+            avatar_picker: None,
+        }
+    }
+}
+
+pub fn apply_provider_switch(agent: &mut AgentConfig, prev: Provider, next: Provider) {
+    agent.provider = next;
+    agent.model = None;
+    let (prev_color, prev_shape) = prev.default_avatar();
+    let (next_color, next_shape) = next.default_avatar();
+    if agent.avatar_color == prev_color {
+        agent.avatar_color = next_color;
+    }
+    if agent.avatar_shape == prev_shape {
+        agent.avatar_shape = next_shape;
     }
 }
 
@@ -558,7 +576,7 @@ pub fn show_add_agent_dialog(
 ) -> Option<AddAgentAction> {
     let mut action = None;
     let mut open = true;
-    let pal = theme::palette();
+    let mut open_avatar_picker = false;
 
     egui::Window::new("Add Agent to Lab")
         .id(egui::Id::new("add_agent_dialog"))
@@ -613,6 +631,7 @@ pub fn show_add_agent_dialog(
                     ui.end_row();
 
                     ui.label("CLI Backend:");
+                    let prev_provider = state.agent.provider;
                     ui.horizontal(|ui| {
                         if ui
                             .selectable_value(
@@ -622,9 +641,7 @@ pub fn show_add_agent_dialog(
                             )
                             .changed()
                         {
-                            state.agent.model = None;
-                            state.agent.avatar_color = [96, 165, 250];
-                            state.agent.avatar_shape = AvatarShape::Hexagon;
+                            apply_provider_switch(&mut state.agent, prev_provider, Provider::Agy);
                         }
                         if ui
                             .selectable_value(
@@ -634,9 +651,11 @@ pub fn show_add_agent_dialog(
                             )
                             .changed()
                         {
-                            state.agent.model = None;
-                            state.agent.avatar_color = [251, 146, 60];
-                            state.agent.avatar_shape = AvatarShape::RoundedSquare;
+                            apply_provider_switch(
+                                &mut state.agent,
+                                prev_provider,
+                                Provider::Claude,
+                            );
                         }
                     });
                     ui.end_row();
@@ -694,33 +713,33 @@ pub fn show_add_agent_dialog(
                         });
                     ui.end_row();
 
+                    ui.label("Avatar Image:");
+                    avatar_editor::show_avatar_image_row(
+                        ui,
+                        &mut state.agent.avatar_image,
+                        &mut open_avatar_picker,
+                    );
+                    ui.end_row();
+
+                    let has_image = state.agent.avatar_image.is_some();
+
                     ui.label("Avatar Shape:");
-                    ui.horizontal(|ui| {
-                        for s in AvatarShape::ALL {
-                            ui.selectable_value(&mut state.agent.avatar_shape, s, s.label());
-                        }
+                    ui.add_enabled_ui(!has_image, |ui| {
+                        ui.horizontal(|ui| {
+                            for s in AvatarShape::ALL {
+                                ui.selectable_value(&mut state.agent.avatar_shape, s, s.label());
+                            }
+                        });
                     });
                     ui.end_row();
 
                     ui.label("Color:");
-                    ui.horizontal(|ui| {
-                        for c in theme::AVATAR_COLOR_PALETTE {
-                            let col = theme::rgb(c);
-                            let selected = state.agent.avatar_color == c;
-                            let (r, resp) = ui
-                                .allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::click());
-                            ui.painter().circle_filled(r.center(), 7.5, col);
-                            if selected {
-                                ui.painter().circle_stroke(
-                                    r.center(),
-                                    8.5,
-                                    Stroke::new(1.5_f32, pal.text_primary),
-                                );
-                            }
-                            if resp.clicked() {
-                                state.agent.avatar_color = c;
-                            }
-                        }
+                    ui.add_enabled_ui(!has_image, |ui| {
+                        avatar_editor::show_avatar_color_row(
+                            ui,
+                            "add_agent_avatar_color",
+                            &mut state.agent.avatar_color,
+                        );
                     });
                     ui.end_row();
                 });
@@ -751,7 +770,19 @@ pub fn show_add_agent_dialog(
             });
         });
 
+    if open_avatar_picker {
+        state.avatar_picker = Some(ImagePickerState::new());
+    }
+    if let Some(imported) = image_picker::show_image_picker(
+        ctx,
+        egui::Id::new("add_agent_avatar_picker"),
+        &mut state.avatar_picker,
+    ) {
+        state.agent.avatar_image = Some(imported);
+    }
+
     if !open && action.is_none() {
+        state.avatar_picker = None;
         action = Some(AddAgentAction::Close);
     }
     action

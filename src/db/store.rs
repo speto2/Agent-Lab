@@ -7,10 +7,10 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use crate::model::{
-    AgentConfig, AgentKind, AgentUsageStats, AvatarShape, BehaviorPreset, BrowserAccess,
-    ChatMessage, EffortLevel, Lab, LabKind, LabLink, LinkKind, MemoryEntry, MemorySource,
-    MessageRole, PermissionMode, PresetKind, Provider, RunStatus, StepRun, ToolCallRecord,
-    Workflow, WorkflowRun, WorkflowStep, WorkflowTrigger,
+    AgentConfig, AgentKind, AgentUsageStats, AvatarImage, AvatarShape, BehaviorPreset,
+    BrowserAccess, ChatMessage, EffortLevel, Lab, LabKind, LabLink, LinkKind, MemoryEntry,
+    MemorySource, MessageRole, PermissionMode, PresetKind, Provider, RunStatus, StepRun,
+    ToolCallRecord, Workflow, WorkflowRun, WorkflowStep, WorkflowTrigger,
 };
 
 #[derive(Debug, Error)]
@@ -425,7 +425,7 @@ impl Store {
         let mut stmt = conn.prepare(
             "SELECT id, lab_id, name, role, provider, model, permission_mode, effort,
                     system_prompt, extra_dirs_json, avatar_rgb_json, avatar_shape, session_id, created_at, kind,
-                    role_id, personality_id, memory_auto_prune, browser_access
+                    role_id, personality_id, memory_auto_prune, browser_access, avatar_image
              FROM agents ORDER BY created_at ASC",
         )?;
         let rows = stmt.query_map([], |row| {
@@ -448,6 +448,10 @@ impl Store {
             let personality_id: Option<String> = row.get(16)?;
             let memory_auto_prune: bool = row.get::<_, i64>(17).unwrap_or(1) != 0;
             let browser_access_s: String = row.get(18).unwrap_or_else(|_| "off".to_string());
+            let avatar_image_bytes: Option<Vec<u8>> = row.get(19)?;
+            let avatar_image = avatar_image_bytes
+                .filter(|b| !b.is_empty())
+                .map(AvatarImage::from_png);
 
             let effort = effort_s
                 .as_deref()
@@ -469,6 +473,7 @@ impl Store {
                 extra_dirs: serde_json::from_str(&extra_s).unwrap_or_default(),
                 avatar_color: serde_json::from_str(&rgb_s).unwrap_or([96, 165, 250]),
                 avatar_shape,
+                avatar_image,
                 session_id,
                 created_at: DateTime::parse_from_rfc3339(&created_s)
                     .map(|dt| dt.with_timezone(&Utc))
@@ -497,8 +502,8 @@ impl Store {
             "INSERT INTO agents (
                 id, lab_id, name, role, provider, model, permission_mode, effort,
                 system_prompt, extra_dirs_json, avatar_rgb_json, avatar_shape, session_id, created_at, kind,
-                role_id, personality_id, memory_auto_prune, browser_access
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+                role_id, personality_id, memory_auto_prune, browser_access, avatar_image
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
              ON CONFLICT(id) DO UPDATE SET
                 lab_id=excluded.lab_id,
                 name=excluded.name,
@@ -516,7 +521,8 @@ impl Store {
                 role_id=excluded.role_id,
                 personality_id=excluded.personality_id,
                 memory_auto_prune=excluded.memory_auto_prune,
-                browser_access=excluded.browser_access",
+                browser_access=excluded.browser_access,
+                avatar_image=excluded.avatar_image",
             params![
                 agent.id.to_string(),
                 agent.lab_id.to_string(),
@@ -537,6 +543,7 @@ impl Store {
                 agent.personality_id,
                 if agent.memory_auto_prune { 1i64 } else { 0i64 },
                 agent.browser_access.as_str(),
+                agent.avatar_image.as_ref().map(|img| img.png.as_ref()),
             ],
         )?;
         Ok(())
@@ -1557,6 +1564,7 @@ pub const MIGRATIONS: &[Migration] = &[
         )
     },
     |c| add_column_if_missing(c, "agents", "browser_access", "TEXT NOT NULL DEFAULT 'off'"),
+    |c| add_column_if_missing(c, "agents", "avatar_image", "BLOB"),
 ];
 
 fn read_user_version(conn: &Connection) -> rusqlite::Result<u32> {

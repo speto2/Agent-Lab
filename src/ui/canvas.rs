@@ -16,7 +16,7 @@ use crate::sim::world::{
     ring_agent_count, ring_center, ring_min_lab_size,
 };
 use crate::sim::{compute_lab_stations, derive_effective_conduits, StationLayout, WorldSim};
-use crate::ui::theme;
+use crate::ui::{avatar_editor, theme};
 
 #[derive(Debug, Clone)]
 pub struct CanvasCamera {
@@ -1915,40 +1915,51 @@ fn draw_agent_avatar(
         );
     }
 
+    let image_tex = agent
+        .avatar_image
+        .as_ref()
+        .and_then(|img| avatar_editor::avatar_texture(painter.ctx(), img));
+
     // Avatar geometric body
     let stroke = Stroke::new((2.2 * zoom).clamp(1.2, 3.0), status_col);
-    match agent.avatar_shape {
-        AvatarShape::Circle => {
-            painter.circle_filled(center, radius, body_col);
-            painter.circle_stroke(center, radius, stroke);
-        }
-        AvatarShape::RoundedSquare => {
-            let r = Rect::from_center_size(center, Vec2::splat(radius * 1.85));
-            let cr = CornerRadius::same((6.0 * zoom).clamp(3.0, 10.0) as u8);
-            painter.rect_filled(r, cr, body_col);
-            painter.rect_stroke(r, cr, stroke, egui::StrokeKind::Inside);
-        }
-        AvatarShape::Hexagon => {
-            let pts: Vec<Pos2> = (0..6)
-                .map(|i| {
-                    let a = (i as f32) * std::f32::consts::TAU / 6.0 - std::f32::consts::FRAC_PI_6;
-                    Pos2::new(
-                        center.x + a.cos() * radius * 1.08,
-                        center.y + a.sin() * radius * 1.08,
-                    )
-                })
-                .collect();
-            painter.add(egui::Shape::convex_polygon(pts, body_col, stroke));
-        }
-        AvatarShape::Diamond => {
-            let r = radius * 1.15;
-            let pts = vec![
-                Pos2::new(center.x, center.y - r),
-                Pos2::new(center.x + r, center.y),
-                Pos2::new(center.x, center.y + r),
-                Pos2::new(center.x - r, center.y),
-            ];
-            painter.add(egui::Shape::convex_polygon(pts, body_col, stroke));
+    if let Some(tex) = image_tex.as_ref() {
+        avatar_editor::paint_circular_avatar_image(painter, center, radius, tex);
+        painter.circle_stroke(center, radius, stroke);
+    } else {
+        match agent.avatar_shape {
+            AvatarShape::Circle => {
+                painter.circle_filled(center, radius, body_col);
+                painter.circle_stroke(center, radius, stroke);
+            }
+            AvatarShape::RoundedSquare => {
+                let r = Rect::from_center_size(center, Vec2::splat(radius * 1.85));
+                let cr = CornerRadius::same((6.0 * zoom).clamp(3.0, 10.0) as u8);
+                painter.rect_filled(r, cr, body_col);
+                painter.rect_stroke(r, cr, stroke, egui::StrokeKind::Inside);
+            }
+            AvatarShape::Hexagon => {
+                let pts: Vec<Pos2> = (0..6)
+                    .map(|i| {
+                        let a =
+                            (i as f32) * std::f32::consts::TAU / 6.0 - std::f32::consts::FRAC_PI_6;
+                        Pos2::new(
+                            center.x + a.cos() * radius * 1.08,
+                            center.y + a.sin() * radius * 1.08,
+                        )
+                    })
+                    .collect();
+                painter.add(egui::Shape::convex_polygon(pts, body_col, stroke));
+            }
+            AvatarShape::Diamond => {
+                let r = radius * 1.15;
+                let pts = vec![
+                    Pos2::new(center.x, center.y - r),
+                    Pos2::new(center.x + r, center.y),
+                    Pos2::new(center.x, center.y + r),
+                    Pos2::new(center.x - r, center.y),
+                ];
+                painter.add(egui::Shape::convex_polygon(pts, body_col, stroke));
+            }
         }
     }
 
@@ -1980,11 +1991,14 @@ fn draw_agent_avatar(
     }
 
     // Minimalist expressive eyes inside avatar
-    let eye_y = center.y - radius * 0.12;
-    let eye_dx = radius * 0.28;
-    let eye_r = (2.1 * zoom).clamp(1.2, 3.2);
-    painter.circle_filled(Pos2::new(center.x - eye_dx, eye_y), eye_r, pal.bg_canvas);
-    painter.circle_filled(Pos2::new(center.x + eye_dx, eye_y), eye_r, pal.bg_canvas);
+    if image_tex.is_none() {
+        let eye_col = avatar_editor::avatar_eye_color(agent.avatar_color, pal);
+        let eye_y = center.y - radius * 0.12;
+        let eye_dx = radius * 0.28;
+        let eye_r = (2.1 * zoom).clamp(1.2, 3.2);
+        painter.circle_filled(Pos2::new(center.x - eye_dx, eye_y), eye_r, eye_col);
+        painter.circle_filled(Pos2::new(center.x + eye_dx, eye_y), eye_r, eye_col);
+    }
 
     // Provider mini-badge on bottom-right corner
     let badge_pos = Pos2::new(center.x + radius * 0.78, center.y + radius * 0.72);

@@ -3216,3 +3216,627 @@ fn browser_watch_tab_renders_disconnected_connected_paused_closed_and_action_log
         "{inactive_text}"
     );
 }
+
+fn make_test_avatar_image(rgba: [u8; 4]) -> agent_lab::model::AvatarImage {
+    use image::codecs::png::PngEncoder;
+    use image::{ExtendedColorType, ImageEncoder, Rgba, RgbaImage};
+    let img = RgbaImage::from_pixel(16, 16, Rgba(rgba));
+    let mut bytes = Vec::new();
+    PngEncoder::new(&mut bytes)
+        .write_image(img.as_raw(), 16, 16, ExtendedColorType::Rgba8)
+        .unwrap();
+    agent_lab::model::AvatarImage::import(&bytes).unwrap()
+}
+
+#[test]
+fn config_tab_and_add_agent_dialog_render_custom_color_and_image_controls() {
+    let _theme = theme_guard();
+    let lab = Lab::new("Avatar Lab", PathBuf::from("/tmp/avatar-lab"), [0.0, 0.0]);
+    let labs = vec![lab.clone()];
+    let mut agent = AgentConfig::new(lab.id, "Pixel", "Engineer", Provider::Agy);
+    agent.avatar_color = [12, 34, 56];
+
+    let ctx = egui::Context::default();
+    let mut win_state = AgentWindowState {
+        active_tab: AgentTab::Config,
+        ..Default::default()
+    };
+    let stats = AgentUsageStats::empty(agent.id);
+
+    let no_img_text = frame_texts(&ctx, |ctx| {
+        let _ = show_agent_window(
+            ctx,
+            &agent,
+            &labs,
+            &AgentStatus::Idle,
+            &[],
+            &[],
+            &stats,
+            None,
+            &[],
+            None,
+            &mut win_state,
+            None,
+            &[],
+            &[],
+            &[],
+            &[],
+        );
+    })
+    .join("\n");
+    assert!(no_img_text.contains("Custom"), "{no_img_text}");
+    assert!(no_img_text.contains("Upload Image"), "{no_img_text}");
+    assert!(!no_img_text.contains("Remove Image"), "{no_img_text}");
+
+    let img = make_test_avatar_image([80, 190, 240, 255]);
+    let mut agent_with_img = agent.clone();
+    agent_with_img.avatar_image = Some(img.clone());
+    assert!(agent_lab::ui::agent_window::is_config_dirty(
+        &agent,
+        &agent_with_img
+    ));
+    assert!(!agent_lab::ui::agent_window::is_config_dirty(
+        &agent_with_img,
+        &agent_with_img
+    ));
+
+    let merged =
+        agent_lab::app::merge_saved_agent(&agent, agent_with_img.clone(), Some(&agent), &labs);
+    assert_eq!(merged.avatar_image, Some(img.clone()));
+
+    let mut win_state_img = AgentWindowState {
+        active_tab: AgentTab::Config,
+        ..Default::default()
+    };
+    let with_img_text = frame_texts(&ctx, |ctx| {
+        let _ = show_agent_window(
+            ctx,
+            &agent_with_img,
+            &labs,
+            &AgentStatus::Idle,
+            &[],
+            &[],
+            &stats,
+            None,
+            &[],
+            None,
+            &mut win_state_img,
+            None,
+            &[],
+            &[],
+            &[],
+            &[],
+        );
+    })
+    .join("\n");
+    assert!(with_img_text.contains("Upload Image"), "{with_img_text}");
+    assert!(with_img_text.contains("Remove Image"), "{with_img_text}");
+    assert!(
+        with_img_text.contains("Image overrides shape and color"),
+        "{with_img_text}"
+    );
+
+    let mut add_state = agent_lab::ui::lab_dialog::AddAgentDialogState::new(lab.id);
+    add_state.agent.avatar_color = [99, 44, 188];
+    let add_text = frame_texts(&ctx, |ctx| {
+        let _ =
+            agent_lab::ui::lab_dialog::show_add_agent_dialog(ctx, &mut add_state, &labs, &[], &[]);
+    })
+    .join("\n");
+    assert!(add_text.contains("Custom"), "{add_text}");
+    assert!(add_text.contains("Upload Image"), "{add_text}");
+}
+
+#[test]
+fn add_agent_provider_switch_preserves_custom_avatar_and_updates_untouched_defaults() {
+    let lab_id = uuid::Uuid::new_v4();
+    let mut untouched = AgentConfig::new(lab_id, "Default", "Engineer", Provider::Agy);
+    untouched.model = Some("some-model".to_string());
+    agent_lab::ui::lab_dialog::apply_provider_switch(
+        &mut untouched,
+        Provider::Agy,
+        Provider::Claude,
+    );
+    assert_eq!(untouched.provider, Provider::Claude);
+    assert_eq!(untouched.model, None);
+    assert_eq!(untouched.avatar_color, Provider::Claude.default_avatar().0);
+    assert_eq!(untouched.avatar_shape, Provider::Claude.default_avatar().1);
+
+    let img = make_test_avatar_image([200, 100, 50, 255]);
+    let mut custom = AgentConfig::new(lab_id, "Custom", "Engineer", Provider::Agy);
+    custom.avatar_color = [10, 20, 30];
+    custom.avatar_shape = agent_lab::model::AvatarShape::Diamond;
+    custom.avatar_image = Some(img.clone());
+    agent_lab::ui::lab_dialog::apply_provider_switch(&mut custom, Provider::Agy, Provider::Claude);
+    assert_eq!(custom.provider, Provider::Claude);
+    assert_eq!(custom.avatar_color, [10, 20, 30]);
+    assert_eq!(custom.avatar_shape, agent_lab::model::AvatarShape::Diamond);
+    assert_eq!(custom.avatar_image, Some(img));
+}
+
+#[test]
+fn canvas_and_window_render_image_overseer_and_corrupt_avatar_across_zooms() {
+    let _theme = theme_guard();
+    let lab = Lab::new("Visual Lab", PathBuf::from("/tmp/vis-lab"), [0.0, 0.0]);
+    let img = make_test_avatar_image([60, 210, 140, 255]);
+
+    let mut overseer = AgentConfig::new_lab_overseer(lab.id, Provider::Claude);
+    overseer.avatar_image = Some(img.clone());
+
+    let mut corrupt = AgentConfig::new(lab.id, "Corrupt", "Worker", Provider::Agy);
+    corrupt.avatar_image = Some(agent_lab::model::AvatarImage::from_png(vec![1, 2, 3, 4]));
+
+    let mut dark_agent = AgentConfig::new(lab.id, "Dark", "Worker", Provider::Agy);
+    dark_agent.avatar_color = [0, 0, 0];
+
+    let mut labs = vec![lab.clone()];
+    let agents = vec![overseer.clone(), corrupt.clone(), dark_agent];
+    let statuses = HashMap::new();
+    let mut sim = WorldSim::default();
+    sim.step(0.05, &labs, &agents, &statuses);
+
+    let ctx = egui::Context::default();
+    let mut interaction = CanvasInteraction::default();
+    let stats = AgentUsageStats::empty(overseer.id);
+    let mut win_state = AgentWindowState {
+        active_tab: AgentTab::Chat,
+        ..Default::default()
+    };
+    let mut corrupt_cfg_state = AgentWindowState {
+        active_tab: AgentTab::Config,
+        ..Default::default()
+    };
+    let msgs = vec![agent_lab::model::ChatMessage::new(
+        overseer.id,
+        agent_lab::model::MessageRole::Assistant,
+        "Hello from image avatar",
+    )];
+
+    for zoom in [0.35_f32, 1.0_f32, 2.0_f32] {
+        let mut camera = CanvasCamera {
+            pan: egui::Vec2::ZERO,
+            zoom,
+        };
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1400.0, 900.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        let _ = show_world_canvas(
+                            ui,
+                            &mut camera,
+                            &mut interaction,
+                            &mut labs,
+                            &agents,
+                            &statuses,
+                            &[],
+                            &[],
+                            &[],
+                            &sim,
+                            &[],
+                            CanvasTelemetry::default(),
+                        );
+                    });
+                let _ = show_agent_window(
+                    ctx,
+                    &overseer,
+                    &labs,
+                    &AgentStatus::Idle,
+                    &msgs,
+                    &[],
+                    &stats,
+                    None,
+                    &[],
+                    None,
+                    &mut win_state,
+                    None,
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                );
+                let _ = show_agent_window(
+                    ctx,
+                    &corrupt,
+                    &labs,
+                    &AgentStatus::Idle,
+                    &[],
+                    &[],
+                    &stats,
+                    None,
+                    &[],
+                    None,
+                    &mut corrupt_cfg_state,
+                    None,
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                );
+            },
+        );
+        for prim in ctx.tessellate(out.shapes.clone(), out.pixels_per_point) {
+            assert!(prim.clip_rect.is_finite());
+        }
+
+        if (zoom - 1.0).abs() < 1e-4 {
+            let mut has_textured_rect = false;
+            let mut has_amber_crown = false;
+            let mut has_amber_ring = false;
+            let amber = theme::rgb(agent_lab::model::COMMAND_LAB_ACCENT);
+            fn inspect(
+                shape: &egui::Shape,
+                amber: egui::Color32,
+                has_tex: &mut bool,
+                has_crown: &mut bool,
+                has_ring: &mut bool,
+            ) {
+                match shape {
+                    egui::Shape::Rect(r) if r.fill_texture_id() != egui::TextureId::default() => {
+                        *has_tex = true;
+                    }
+                    egui::Shape::Path(p)
+                        if p.closed
+                            && p.stroke.color == eframe::epaint::ColorMode::Solid(amber) =>
+                    {
+                        *has_crown = true;
+                    }
+                    egui::Shape::Circle(c) if c.stroke.color == amber => {
+                        *has_ring = true;
+                    }
+                    egui::Shape::Vec(v) => {
+                        for s in v {
+                            inspect(s, amber, has_tex, has_crown, has_ring);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for cs in &out.shapes {
+                inspect(
+                    &cs.shape,
+                    amber,
+                    &mut has_textured_rect,
+                    &mut has_amber_crown,
+                    &mut has_amber_ring,
+                );
+            }
+            assert!(has_textured_rect, "expected textured avatar rect");
+            assert!(has_amber_crown, "expected overseer crown over image avatar");
+            assert!(
+                has_amber_ring,
+                "expected overseer amber ring over image avatar"
+            );
+            let texts = rendered_texts(&out.shapes).join("\n");
+            assert!(texts.contains('C'), "expected Claude provider badge");
+            assert!(
+                texts.contains("Stored image could not be decoded"),
+                "expected decode warning for corrupt blob: {texts}"
+            );
+        }
+    }
+}
+
+#[test]
+fn image_picker_window_width_stays_constant_across_frames_and_densities() {
+    let _theme = theme_guard();
+    use agent_lab::ui::image_picker::{show_image_picker, ImagePickerState};
+    use uuid::Uuid;
+
+    let root = std::env::temp_dir().join(format!("agent-lab-picker-width-{}", Uuid::new_v4()));
+    let long_dir = root
+        .join("a_very_long_directory_segment_to_exceed_default_window_width_one")
+        .join("another_very_long_directory_segment_to_exceed_default_window_width_two")
+        .join("third_very_long_directory_segment_for_deep_path_truncation_check");
+    std::fs::create_dir_all(&long_dir).unwrap();
+    let long_subdir = long_dir.join(format!("subdir_{}", "d".repeat(120)));
+    std::fs::create_dir_all(&long_subdir).unwrap();
+    let long_file = long_dir.join(format!("avatar_{}.png", "f".repeat(120)));
+    std::fs::write(&long_file, b"not-opened").unwrap();
+
+    for (case_name, dir) in [
+        ("short_dir", root.clone()),
+        ("long_dir_and_names", long_dir.clone()),
+    ] {
+        for density in UiDensity::all() {
+            let ctx = egui::Context::default();
+            let settings = AppSettings {
+                density,
+                ..Default::default()
+            };
+            theme::apply_all(&ctx, &ThemeConfig::default(), &settings);
+
+            let win_id = egui::Id::new(("test_image_picker", density.label(), case_name));
+            let mut state = ImagePickerState::in_dir(dir.clone());
+            if case_name == "long_dir_and_names" {
+                state.path_input = long_file.display().to_string();
+                state.error = Some(format!("Could not open file: {}", long_file.display()));
+            }
+            let mut picker = Some(state);
+            let mut widths = Vec::new();
+
+            for frame in 0..20 {
+                let raw_input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1400.0, 900.0),
+                    )),
+                    time: Some(frame as f64 * 0.016),
+                    ..Default::default()
+                };
+                let _ = ctx.run(raw_input, |ctx| {
+                    let _ = show_image_picker(ctx, win_id, &mut picker);
+                });
+                let rect = ctx
+                    .memory(|m| m.area_rect(win_id))
+                    .expect("image picker window should have an area rect");
+                widths.push(rect.width());
+            }
+
+            let settled = widths[2];
+            assert!(
+                settled <= 600.0,
+                "density={density:?} case={case_name}: window width inflated to {settled:.1} (widths={widths:?})"
+            );
+            for (i, &w) in widths.iter().enumerate().skip(2) {
+                assert!(
+                    (w - settled).abs() < 1.0,
+                    "density={density:?} case={case_name}: width drifted on frame {i} from {settled:.1} to {w:.1} (widths={widths:?})"
+                );
+            }
+
+            let before_rect = ctx.memory(|m| m.area_rect(win_id)).unwrap();
+            let corner = before_rect.right_bottom() - egui::vec2(4.0, 4.0);
+            let drag_to = corner + egui::vec2(140.0, 0.0);
+            let resize_events: [Vec<egui::Event>; 5] = [
+                vec![egui::Event::PointerMoved(corner)],
+                vec![egui::Event::PointerButton {
+                    pos: corner,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                vec![egui::Event::PointerMoved(drag_to)],
+                vec![egui::Event::PointerButton {
+                    pos: drag_to,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                vec![],
+            ];
+            for (step, events) in resize_events.into_iter().enumerate() {
+                let raw_input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1400.0, 900.0),
+                    )),
+                    time: Some((20 + step) as f64 * 0.016),
+                    events,
+                    ..Default::default()
+                };
+                let _ = ctx.run(raw_input, |ctx| {
+                    let _ = show_image_picker(ctx, win_id, &mut picker);
+                });
+            }
+            let resized_w = ctx.memory(|m| m.area_rect(win_id)).unwrap().width();
+            assert!(
+                resized_w > settled + 80.0,
+                "density={density:?} case={case_name}: expected manual resize to widen window from {settled:.1}, got {resized_w:.1}"
+            );
+            for frame in 25..35 {
+                let raw_input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1400.0, 900.0),
+                    )),
+                    time: Some(frame as f64 * 0.016),
+                    ..Default::default()
+                };
+                let _ = ctx.run(raw_input, |ctx| {
+                    let _ = show_image_picker(ctx, win_id, &mut picker);
+                });
+                let w = ctx.memory(|m| m.area_rect(win_id)).unwrap().width();
+                assert!(
+                    (w - resized_w).abs() < 1.0,
+                    "density={density:?} case={case_name}: width drifted after manual resize on frame {frame} from {resized_w:.1} to {w:.1}"
+                );
+            }
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn image_picker_window_resizes_vertically_from_top_and_bottom_edges_without_drift() {
+    let _theme = theme_guard();
+    use agent_lab::ui::image_picker::{show_image_picker, ImagePickerState};
+    use uuid::Uuid;
+
+    let root = std::env::temp_dir().join(format!("agent-lab-picker-vres-{}", Uuid::new_v4()));
+    let empty_dir = root.join("empty");
+    let long_dir = root.join("long");
+    std::fs::create_dir_all(&empty_dir).unwrap();
+    std::fs::create_dir_all(&long_dir).unwrap();
+    for i in 0..30 {
+        std::fs::write(long_dir.join(format!("avatar_{i:02}.png")), b"x").unwrap();
+    }
+
+    let step_frame = |ctx: &egui::Context,
+                      win_id: egui::Id,
+                      picker: &mut Option<ImagePickerState>,
+                      time: &mut f64,
+                      events: Vec<egui::Event>|
+     -> egui::Rect {
+        *time += 0.016;
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1400.0, 900.0),
+            )),
+            time: Some(*time),
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run(raw_input, |ctx| {
+            let _ = show_image_picker(ctx, win_id, picker);
+        });
+        ctx.memory(|m| m.area_rect(win_id))
+            .expect("image picker window should have an area rect")
+    };
+
+    let drag = |ctx: &egui::Context,
+                win_id: egui::Id,
+                picker: &mut Option<ImagePickerState>,
+                time: &mut f64,
+                from: egui::Pos2,
+                to: egui::Pos2|
+     -> egui::Rect {
+        let seq = [
+            vec![egui::Event::PointerMoved(from)],
+            vec![egui::Event::PointerButton {
+                pos: from,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            vec![egui::Event::PointerMoved(to)],
+            vec![egui::Event::PointerButton {
+                pos: to,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            vec![],
+        ];
+        let mut last = egui::Rect::NOTHING;
+        for ev in seq {
+            last = step_frame(ctx, win_id, picker, time, ev);
+        }
+        last
+    };
+
+    for density in UiDensity::all() {
+        for (list_name, dir) in [("empty", &empty_dir), ("long_listing", &long_dir)] {
+            for has_error in [false, true] {
+                let ctx = egui::Context::default();
+                let settings = AppSettings {
+                    density,
+                    ..Default::default()
+                };
+                theme::apply_all(&ctx, &ThemeConfig::default(), &settings);
+
+                let win_id =
+                    egui::Id::new(("test_picker_vres", density.label(), list_name, has_error));
+                let mut state = ImagePickerState::in_dir(dir.clone());
+                if has_error {
+                    state.error = Some(
+                        "Could not open file: permission denied reading avatar image.".to_string(),
+                    );
+                }
+                let mut picker = Some(state);
+                let mut time = 0.0_f64;
+
+                let mut rects = Vec::new();
+                for _ in 0..10 {
+                    rects.push(step_frame(&ctx, win_id, &mut picker, &mut time, vec![]));
+                }
+                let settled = rects[2];
+                for (i, r) in rects.iter().enumerate().skip(2) {
+                    assert!(
+                        (r.width() - settled.width()).abs() < 1.0
+                            && (r.height() - settled.height()).abs() < 1.0,
+                        "density={density:?} list={list_name} err={has_error}: idle drift on frame {i}: settled={settled:?} cur={r:?}"
+                    );
+                }
+
+                let bottom_mid = egui::pos2(settled.center().x, settled.bottom());
+                let taller = drag(
+                    &ctx,
+                    win_id,
+                    &mut picker,
+                    &mut time,
+                    bottom_mid,
+                    bottom_mid + egui::vec2(0.0, 120.0),
+                );
+                assert!(
+                    taller.height() > settled.height() + 60.0,
+                    "density={density:?} list={list_name} err={has_error}: dragging bottom edge down did not grow height: before={:.1}, after={:.1}",
+                    settled.height(),
+                    taller.height()
+                );
+
+                let top_mid = egui::pos2(taller.center().x, taller.top());
+                let top_shrunk = drag(
+                    &ctx,
+                    win_id,
+                    &mut picker,
+                    &mut time,
+                    top_mid,
+                    top_mid + egui::vec2(0.0, 80.0),
+                );
+                assert!(
+                    top_shrunk.height() < taller.height() - 40.0,
+                    "density={density:?} list={list_name} err={has_error}: dragging top edge down did not shrink height (likely moved window instead): before={taller:?}, after={top_shrunk:?}"
+                );
+                assert!(
+                    (top_shrunk.bottom() - taller.bottom()).abs() < 4.0,
+                    "density={density:?} list={list_name} err={has_error}: dragging top edge moved bottom edge: before={taller:?}, after={top_shrunk:?}"
+                );
+
+                let top_mid2 = egui::pos2(top_shrunk.center().x, top_shrunk.top());
+                let top_grown = drag(
+                    &ctx,
+                    win_id,
+                    &mut picker,
+                    &mut time,
+                    top_mid2,
+                    top_mid2 - egui::vec2(0.0, 70.0),
+                );
+                assert!(
+                    top_grown.height() > top_shrunk.height() + 40.0,
+                    "density={density:?} list={list_name} err={has_error}: dragging top edge up did not grow height: before={top_shrunk:?}, after={top_grown:?}"
+                );
+                assert!(
+                    (top_grown.bottom() - top_shrunk.bottom()).abs() < 4.0,
+                    "density={density:?} list={list_name} err={has_error}: dragging top edge up moved bottom edge: before={top_shrunk:?}, after={top_grown:?}"
+                );
+
+                let bottom_mid2 = egui::pos2(top_grown.center().x, top_grown.bottom());
+                let bottom_shrunk = drag(
+                    &ctx,
+                    win_id,
+                    &mut picker,
+                    &mut time,
+                    bottom_mid2,
+                    bottom_mid2 - egui::vec2(0.0, 140.0),
+                );
+                assert!(
+                    bottom_shrunk.height() < top_grown.height() - 80.0,
+                    "density={density:?} list={list_name} err={has_error}: dragging bottom edge up did not shrink height: before={:.1}, after={:.1}",
+                    top_grown.height(),
+                    bottom_shrunk.height()
+                );
+
+                for frame in 0..10 {
+                    let r = step_frame(&ctx, win_id, &mut picker, &mut time, vec![]);
+                    assert!(
+                        (r.width() - bottom_shrunk.width()).abs() < 1.0
+                            && (r.height() - bottom_shrunk.height()).abs() < 1.0,
+                        "density={density:?} list={list_name} err={has_error}: post-resize drift on frame {frame}: base={bottom_shrunk:?} cur={r:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
+}

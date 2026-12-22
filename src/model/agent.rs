@@ -4,7 +4,8 @@ use std::path::PathBuf;
 use uuid::Uuid;
 
 use crate::model::{
-    BehaviorPreset, StationKind, DEFAULT_OVERSEER_PERSONALITY_ID, DEFAULT_OVERSEER_ROLE_ID,
+    AvatarImage, BehaviorPreset, StationKind, DEFAULT_OVERSEER_PERSONALITY_ID,
+    DEFAULT_OVERSEER_ROLE_ID,
 };
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
@@ -39,6 +40,13 @@ impl Provider {
         match s.to_lowercase().as_str() {
             "claude" | "claude-code" => Provider::Claude,
             _ => Provider::Agy,
+        }
+    }
+
+    pub fn default_avatar(&self) -> ([u8; 3], AvatarShape) {
+        match self {
+            Provider::Agy => ([96, 165, 250], AvatarShape::Hexagon),
+            Provider::Claude => ([251, 146, 60], AvatarShape::RoundedSquare),
         }
     }
 }
@@ -282,6 +290,8 @@ pub struct AgentConfig {
     pub extra_dirs: Vec<PathBuf>,
     pub avatar_color: [u8; 3],
     pub avatar_shape: AvatarShape,
+    #[serde(skip)]
+    pub avatar_image: Option<AvatarImage>,
     pub session_id: Option<String>,
     pub created_at: DateTime<Utc>,
     #[serde(default)]
@@ -303,10 +313,7 @@ impl AgentConfig {
         role: impl Into<String>,
         provider: Provider,
     ) -> Self {
-        let (color, shape) = match provider {
-            Provider::Agy => ([96, 165, 250], AvatarShape::Hexagon),
-            Provider::Claude => ([251, 146, 60], AvatarShape::RoundedSquare),
-        };
+        let (color, shape) = provider.default_avatar();
         Self {
             id: Uuid::new_v4(),
             lab_id,
@@ -322,6 +329,7 @@ impl AgentConfig {
             extra_dirs: Vec::new(),
             avatar_color: color,
             avatar_shape: shape,
+            avatar_image: None,
             session_id: None,
             created_at: Utc::now(),
             kind: AgentKind::Worker,

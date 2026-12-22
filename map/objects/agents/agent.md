@@ -3,7 +3,7 @@ type: object
 cluster: agents
 universe: live
 status: verified
-verified_date: 2026-12-14
+verified_date: 2026-12-21
 verified_ref: working-tree
 description: Agent identity/config, provider/permission enums, live AgentStatus, and 2D AgentSimState
 entity: src/model/agent.rs
@@ -19,12 +19,13 @@ Persisting only `AgentConfig` keeps SQLite clean across restarts while allowing 
 
 ## Shape
 
-- `Provider`: `Agy | Claude` (`src/model/agent.rs:9-42`), defaults to distinct avatar color/shape (`Hexagon` blue for `Agy`, `RoundedSquare` orange for `Claude`, `src/model/agent.rs:207-210`).
+- `Provider`: `Agy | Claude` (`src/model/agent.rs`), defaults to distinct avatar color/shape via `Provider::default_avatar()` (`Hexagon` blue for `Agy`, `RoundedSquare` orange for `Claude`).
 - `PermissionMode`: `Plan | AcceptEdits | Auto | Sandbox | Bypass` (`src/model/agent.rs:45-115`); `is_elevated()` is true only for `Bypass`.
 - `BrowserAccess`: `Off | Attach` (default `Off`, `src/model/agent.rs`); persisted as `off|attach` on `agents.browser_access` (migration v10). Enforced per agent for both Claude (`--mcp-config`/`--allowedTools` only on `Attach`) and `agy` (`--settings '{"permissions":{"deny":["mcp(labbrowser/*)"]}}'` on `Off`).
 - `EffortLevel`: `Low | Medium | High | XHigh | Max` (`src/model/agent.rs`).
 - `AvatarShape`: `Circle | Hexagon | Diamond | RoundedSquare` (`src/model/agent.rs`).
-- `AgentConfig`: `id`, `lab_id`, `name`, `role`, `role_id: Option<String>`, `personality_id: Option<String>`, `provider`, `model: Option<String>`, `permission_mode`, `effort: Option<EffortLevel>`, `system_prompt`, `extra_dirs`, `avatar_color`, `avatar_shape`, `session_id: Option<String>` (CLI resume handle), `created_at`, `kind`, `memory_auto_prune: bool` (migration v8, `#[serde(default = "default_true")]`; controls 45-day automatic expiry of unlocked memories for overseers), `browser_access: BrowserAccess` (migration v10, `#[serde(default)]`).
+- `AvatarImage` / `AvatarImageError` (`src/model/avatar.rs`): normalized 256×256 RGBA PNG (`Arc<[u8]>`) plus in-memory FNV-1a `key: u64` for texture caching; `AvatarImage::import` enforces file size (`MAX_AVATAR_FILE_BYTES = 20 MiB`), PNG/JPEG format sniffing, dimension/decode limits (`MAX_AVATAR_SOURCE_SIDE = 8192`, `MAX_AVATAR_DECODE_BYTES = 256 MiB`), EXIF orientation, and center-square cropping.
+- `AgentConfig`: `id`, `lab_id`, `name`, `role`, `role_id: Option<String>`, `personality_id: Option<String>`, `provider`, `model: Option<String>`, `permission_mode`, `effort: Option<EffortLevel>`, `system_prompt`, `extra_dirs`, `avatar_color`, `avatar_shape`, `avatar_image: Option<AvatarImage>` (`#[serde(skip)]`, migration v11), `session_id: Option<String>` (CLI resume handle), `created_at`, `kind`, `memory_auto_prune: bool` (migration v8, `#[serde(default = "default_true")]`; controls 45-day automatic expiry of unlocked memories for overseers), `browser_access: BrowserAccess` (migration v10, `#[serde(default)]`).
 - `BehaviorPreset` / `PresetKind` (`src/model/preset.rs`): 8 built-in Roles (`Researcher`, `Engineer`, `Reviewer`, `Architect`, `Debugger`, `QA / Tester`, `Technical Writer`, `Coordinator`) and 8 built-in Personalities (`Strict`, `Analytical`, `Creative`, `Pragmatic`, `Concise`, `Mentor`, `Skeptical`, `Proactive`), plus user-created custom presets persisted in SQLite `agent_presets`. Always composed into `effective_system_prompt` (and `active_behavior_reminder` for resumed `agy` turns). Overseers default to `role:coordinator` + `personality:analytical`.
 - `AgentKind`: `Worker | LabOverseer | EnvOverseer` (`src/model/agent.rs:185`), stored as plain text `worker|lab_overseer|env_overseer` (migration v5); `AgentConfig.kind` has `#[serde(default)]` (`src/model/agent.rs:241`). Constructors `new_lab_overseer` / `new_env_overseer` (`src/model/agent.rs:275-290`) default to `PermissionMode::Plan`. `merge_saved_agent` (`src/app.rs:101`) always keeps the live `kind`, keeps an overseer's `lab_id`, and never moves an agent into the Command Lab. Add Agent always creates a `Worker`. The EO cannot be deleted (`Store::delete_agent` -> `DbError::Protected`); deleting an LO is allowed and it is not re-created (see [sqlite-store.md](../runtime/sqlite-store.md) backfill rule).
 - `AgentStatus` (`src/model/agent.rs:344-416`): `Idle`, `Thinking`, `RunningTool { tool_name, summary, target_station }`, `NeedsApproval { reason, pending_prompt }`, `Error(String)`. `target_station()` drives where the avatar walks; `attention(pending_actions)` maps user-attention states (`NeedsApproval`, `Error`, or `Idle` with pending overseer actions) to `Option<AgentAttention>` (`NeedsApproval | Error | PendingActions(usize)` with `pill_label()`), returning `None` while busy.
@@ -53,5 +54,5 @@ Persisting only `AgentConfig` keeps SQLite clean across restarts while allowing 
 
 ## See
 
-- Source: [src/model/agent.rs](../../../src/model/agent.rs)
+- Source: [src/model/agent.rs](../../../src/model/agent.rs), [src/model/avatar.rs](../../../src/model/avatar.rs)
 - Tests: [tests/db_store.rs](../../../tests/db_store.rs)

@@ -1323,6 +1323,7 @@ impl AgentLabApp {
             // A config draft kept from an earlier session of this window is stale.
             state.config_draft = None;
             state.config_baseline = None;
+            state.avatar_picker = None;
         }
     }
 

@@ -1247,3 +1247,122 @@ fn v9_database_migrates_agents_browser_access_and_round_trips() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn v10_database_migrates_avatar_image_and_round_trips_and_deletes() {
+    use agent_lab::model::AvatarImage;
+    use rusqlite::Connection;
+
+    let dir = std::env::temp_dir().join(format!("agent-lab-v10-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("agent_lab.db");
+    let lab = Lab::new("Avatar Lab", PathBuf::from("/tmp/alab"), [0.0, 0.0]);
+    let legacy_id = uuid::Uuid::new_v4();
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE agents (
+                id TEXT PRIMARY KEY,
+                lab_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                role TEXT NOT NULL,
+                provider TEXT NOT NULL,
+                model TEXT,
+                permission_mode TEXT NOT NULL,
+                effort TEXT,
+                system_prompt TEXT NOT NULL,
+                extra_dirs_json TEXT NOT NULL,
+                avatar_rgb_json TEXT NOT NULL,
+                avatar_shape TEXT NOT NULL,
+                session_id TEXT,
+                created_at TEXT NOT NULL,
+                kind TEXT NOT NULL DEFAULT 'worker',
+                role_id TEXT,
+                personality_id TEXT,
+                memory_auto_prune INTEGER NOT NULL DEFAULT 1,
+                browser_access TEXT NOT NULL DEFAULT 'off'
+            );
+            PRAGMA user_version = 10;",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO agents (
+                id, lab_id, name, role, provider, model, permission_mode, effort,
+                system_prompt, extra_dirs_json, avatar_rgb_json, avatar_shape,
+                session_id, created_at, kind, role_id, personality_id, memory_auto_prune,
+                browser_access
+             ) VALUES (?1, ?2, 'Legacy', 'Worker', 'claude', NULL, 'accept_edits', NULL,
+                       '', '[]', '[96,165,250]', '\"Circle\"', NULL, '2026-12-01T00:00:00Z',
+                       'worker', NULL, NULL, 1, 'off')",
+            rusqlite::params![legacy_id.to_string(), lab.id.to_string()],
+        )
+        .unwrap();
+    }
+
+    let store = Store::open(&db_path).unwrap();
+    assert_eq!(
+        store.schema_version().unwrap() as usize,
+        agent_lab::db::MIGRATIONS.len()
+    );
+    let loaded = store.load_all_agents().unwrap();
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0].id, legacy_id);
+    assert_eq!(loaded[0].avatar_image, None);
+
+    let raw_bytes = vec![137u8, 80, 78, 71, 13, 10, 26, 10, 1, 2, 3, 4];
+    let mut with_img = loaded[0].clone();
+    with_img.avatar_image = Some(AvatarImage::from_png(raw_bytes.clone()));
+    store.upsert_agent(&with_img).unwrap();
+
+    let reloaded = store.load_all_agents().unwrap();
+    assert_eq!(
+        reloaded[0].avatar_image.as_ref().map(|i| i.png.as_ref()),
+        Some(raw_bytes.as_slice())
+    );
+
+    let mut cleared = reloaded[0].clone();
+    cleared.avatar_image = None;
+    store.upsert_agent(&cleared).unwrap();
+    assert_eq!(store.load_all_agents().unwrap()[0].avatar_image, None);
+
+    let mut restored = reloaded[0].clone();
+    restored.avatar_image = Some(AvatarImage::from_png(raw_bytes));
+    store.upsert_agent(&restored).unwrap();
+    store.delete_agent(legacy_id).unwrap();
+    assert!(store.load_all_agents().unwrap().is_empty());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wrong_typed_avatar_image_column_surfaces_error_instead_of_none() {
+    use rusqlite::Connection;
+
+    let dir = std::env::temp_dir().join(format!("agent-lab-bad-blob-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("agent_lab.db");
+    let store = Store::open(&db_path).unwrap();
+    let lab = Lab::new("Blob Lab", PathBuf::from("/tmp/blob-lab"), [0.0, 0.0]);
+    store.upsert_lab(&lab).unwrap();
+    let agent = AgentConfig::new(lab.id, "BadBlob", "Worker", Provider::Agy);
+    store.upsert_agent(&agent).unwrap();
+    drop(store);
+
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute(
+            "UPDATE agents SET avatar_image = 'not-a-blob' WHERE id = ?1",
+            rusqlite::params![agent.id.to_string()],
+        )
+        .unwrap();
+    }
+
+    let store = Store::open(&db_path).unwrap();
+    let err = store.load_all_agents().unwrap_err();
+    assert!(
+        matches!(err, agent_lab::db::DbError::Sqlite(_)),
+        "expected sqlite type error, got {err:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -1,6 +1,9 @@
 pub mod agent_window;
+pub mod avatar_editor;
 pub mod browser_view;
 pub mod canvas;
+pub mod color_wheel;
+pub mod image_picker;
 pub mod lab_dialog;
 pub mod markdown;
 pub mod persona_dialog;
