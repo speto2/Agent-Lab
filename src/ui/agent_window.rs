@@ -17,8 +17,9 @@ use crate::overseer::memory::{
 use crate::runtime::slash::SlashCommandInfo;
 use crate::runtime::terminal::TerminalSession;
 use crate::ui::browser_view::BrowserViewState;
+use crate::ui::image_picker::{self, ImagePickerState};
 use crate::ui::slash_popup::{self, SlashPopupState};
-use crate::ui::{browser_view, markdown, persona_dialog, terminal_view, theme};
+use crate::ui::{avatar_editor, browser_view, markdown, persona_dialog, terminal_view, theme};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AgentTab {
@@ -53,6 +54,7 @@ pub struct AgentWindowState {
     /// Memory note id armed for second-click delete confirmation.
     pub memory_delete_armed: Option<i64>,
     pub browser: BrowserViewState,
+    pub avatar_picker: Option<ImagePickerState>,
 }
 
 impl Default for AgentWindowState {
@@ -69,6 +71,7 @@ impl Default for AgentWindowState {
             memory_new: String::new(),
             memory_delete_armed: None,
             browser: BrowserViewState::default(),
+            avatar_picker: None,
         }
     }
 }
@@ -277,7 +280,21 @@ pub fn show_agent_window(
             }
         });
 
+    if let Some(imported) = image_picker::show_image_picker(
+        ctx,
+        egui::Id::new(("agent_avatar_picker", agent.id)),
+        &mut win_state.avatar_picker,
+    ) {
+        if win_state.config_draft.is_none() {
+            win_state.config_baseline = Some(agent.clone());
+            win_state.custom_model_input = agent.model.clone().unwrap_or_default();
+        }
+        let draft = win_state.config_draft.get_or_insert_with(|| agent.clone());
+        draft.avatar_image = Some(imported);
+    }
+
     if !is_open {
+        win_state.avatar_picker = None;
         actions.push(AgentWindowAction::CloseWindow(agent.id));
     }
 
@@ -326,14 +343,7 @@ fn show_dossier_header(
             ui.set_min_width(ui.available_width());
             ui.horizontal(|ui| {
                 // Painted geometric avatar matching the 2D canvas
-                paint_agent_avatar(
-                    ui,
-                    agent.avatar_shape,
-                    theme::rgb(agent.avatar_color),
-                    status_col,
-                    agent.is_overseer(),
-                    28.0,
-                );
+                paint_agent_avatar(ui, agent, status_col, agent.is_overseer(), 28.0);
                 ui.add_space(4.0);
 
                 // Identity & breadcrumb stack
@@ -557,6 +567,7 @@ fn show_tab_bar(
             win_state.config_draft = Some(agent.clone());
             win_state.config_baseline = Some(agent.clone());
             win_state.custom_model_input = agent.model.clone().unwrap_or_default();
+            win_state.avatar_picker = None;
         }
 
         let mem_badge = if memory_count > 0 {
@@ -1015,14 +1026,7 @@ fn show_chat_empty_state(ui: &mut egui::Ui, agent: &AgentConfig, role_name: &str
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.horizontal(|ui| {
-                paint_agent_avatar(
-                    ui,
-                    agent.avatar_shape,
-                    theme::rgb(agent.avatar_color),
-                    pal.border_strong,
-                    agent.is_overseer(),
-                    32.0,
-                );
+                paint_agent_avatar(ui, agent, pal.border_strong, agent.is_overseer(), 32.0);
                 ui.add_space(6.0);
                 ui.vertical(|ui| {
                     ui.label(
@@ -1115,8 +1119,7 @@ fn show_chat_message(ui: &mut egui::Ui, agent: &AgentConfig, msg: &ChatMessage) 
                 ui.horizontal(|ui| {
                     paint_agent_avatar(
                         ui,
-                        agent.avatar_shape,
-                        theme::rgb(agent.avatar_color),
+                        agent,
                         if msg.streaming {
                             pal.color_thinking
                         } else {
@@ -2733,6 +2736,7 @@ fn show_config_tab(
         win_state.config_baseline = Some(agent.clone());
         win_state.custom_model_input = agent.model.clone().unwrap_or_default();
     }
+    let mut open_avatar_picker = false;
     let draft = win_state.config_draft.get_or_insert_with(|| agent.clone());
 
     let spacing_y = ui.spacing().item_spacing.y;
@@ -2800,35 +2804,37 @@ fn show_config_tab(
                         }
                         ui.end_row();
 
+                        ui.label("Avatar Image:");
+                        avatar_editor::show_avatar_image_row(
+                            ui,
+                            &mut draft.avatar_image,
+                            &mut open_avatar_picker,
+                        );
+                        ui.end_row();
+
+                        let has_image = draft.avatar_image.is_some();
+
                         ui.label("Avatar Shape:");
-                        ui.horizontal_wrapped(|ui| {
-                            for shape in AvatarShape::ALL {
-                                ui.selectable_value(&mut draft.avatar_shape, shape, shape.label());
-                            }
+                        ui.add_enabled_ui(!has_image, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                for shape in AvatarShape::ALL {
+                                    ui.selectable_value(
+                                        &mut draft.avatar_shape,
+                                        shape,
+                                        shape.label(),
+                                    );
+                                }
+                            });
                         });
                         ui.end_row();
 
                         ui.label("Avatar Color:");
-                        ui.horizontal_wrapped(|ui| {
-                            for c in theme::AVATAR_COLOR_PALETTE {
-                                let col = theme::rgb(c);
-                                let selected = draft.avatar_color == c;
-                                let (r, resp) = ui.allocate_exact_size(
-                                    egui::vec2(18.0, 18.0),
-                                    egui::Sense::click(),
-                                );
-                                ui.painter().circle_filled(r.center(), 7.5, col);
-                                if selected {
-                                    ui.painter().circle_stroke(
-                                        r.center(),
-                                        8.5,
-                                        Stroke::new(1.5_f32, pal.text_primary),
-                                    );
-                                }
-                                if resp.clicked() {
-                                    draft.avatar_color = c;
-                                }
-                            }
+                        ui.add_enabled_ui(!has_image, |ui| {
+                            avatar_editor::show_avatar_color_row(
+                                ui,
+                                ("cfg_avatar_color", agent.id),
+                                &mut draft.avatar_color,
+                            );
                         });
                         ui.end_row();
                     });
@@ -3057,6 +3063,10 @@ fn show_config_tab(
 
     let baseline = win_state.config_baseline.as_ref().unwrap_or(agent);
     let is_dirty = is_config_dirty(baseline, draft);
+    let draft_for_save = draft.clone();
+    if open_avatar_picker {
+        win_state.avatar_picker = Some(ImagePickerState::new());
+    }
     ui.horizontal(|ui| {
         let save_btn = egui::Button::new(
             RichText::new("Save Changes")
@@ -3088,7 +3098,9 @@ fn show_config_tab(
             },
         ));
         if ui.add(save_btn).clicked() {
-            actions.push(AgentWindowAction::SaveConfig(Box::new(draft.clone())));
+            actions.push(AgentWindowAction::SaveConfig(Box::new(
+                draft_for_save.clone(),
+            )));
         }
 
         if is_dirty {
@@ -3472,7 +3484,7 @@ fn config_section(ui: &mut egui::Ui, title: &str, add_contents: impl FnOnce(&mut
         });
 }
 
-fn is_config_dirty(live: &AgentConfig, draft: &AgentConfig) -> bool {
+pub fn is_config_dirty(live: &AgentConfig, draft: &AgentConfig) -> bool {
     live.name != draft.name
         || live.role != draft.role
         || live.role_id != draft.role_id
@@ -3484,6 +3496,7 @@ fn is_config_dirty(live: &AgentConfig, draft: &AgentConfig) -> bool {
         || live.effort != draft.effort
         || live.avatar_shape != draft.avatar_shape
         || live.avatar_color != draft.avatar_color
+        || live.avatar_image != draft.avatar_image
         || live.system_prompt != draft.system_prompt
         || live.extra_dirs != draft.extra_dirs
         || live.memory_auto_prune != draft.memory_auto_prune
@@ -3550,8 +3563,7 @@ fn paint_chevron(ui: &mut egui::Ui, open: bool, color: Color32) {
 
 fn paint_agent_avatar(
     ui: &mut egui::Ui,
-    shape: AvatarShape,
-    body_col: Color32,
+    agent: &AgentConfig,
     ring_col: Color32,
     is_overseer: bool,
     size: f32,
@@ -3559,42 +3571,54 @@ fn paint_agent_avatar(
     let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
     let center = rect.center();
     let radius = (size * 0.36).max(4.0);
+    let image_tex = agent
+        .avatar_image
+        .as_ref()
+        .and_then(|img| avatar_editor::avatar_texture(ui.ctx(), img));
     let p = ui.painter();
     let stroke = Stroke::new(1.4_f32, ring_col);
-    let fill = Color32::from_rgba_unmultiplied(body_col.r(), body_col.g(), body_col.b(), 210);
 
-    match shape {
-        AvatarShape::Circle => {
-            p.circle_filled(center, radius, fill);
-            p.circle_stroke(center, radius, stroke);
-        }
-        AvatarShape::RoundedSquare => {
-            let r = Rect::from_center_size(center, Vec2::splat(radius * 1.8));
-            let cr = CornerRadius::same((radius * 0.4).clamp(2.0, 6.0) as u8);
-            p.rect_filled(r, cr, fill);
-            p.rect_stroke(r, cr, stroke, egui::StrokeKind::Inside);
-        }
-        AvatarShape::Hexagon => {
-            let pts: Vec<Pos2> = (0..6)
-                .map(|i| {
-                    let a = (i as f32) * std::f32::consts::TAU / 6.0 - std::f32::consts::FRAC_PI_6;
-                    Pos2::new(
-                        center.x + a.cos() * radius * 1.08,
-                        center.y + a.sin() * radius * 1.08,
-                    )
-                })
-                .collect();
-            p.add(egui::Shape::convex_polygon(pts, fill, stroke));
-        }
-        AvatarShape::Diamond => {
-            let r = radius * 1.15;
-            let pts = vec![
-                Pos2::new(center.x, center.y - r),
-                Pos2::new(center.x + r, center.y),
-                Pos2::new(center.x, center.y + r),
-                Pos2::new(center.x - r, center.y),
-            ];
-            p.add(egui::Shape::convex_polygon(pts, fill, stroke));
+    if let Some(tex) = image_tex {
+        avatar_editor::paint_circular_avatar_image(p, center, radius, &tex);
+        p.circle_stroke(center, radius, stroke);
+    } else {
+        let body_col = theme::rgb(agent.avatar_color);
+        let fill = Color32::from_rgba_unmultiplied(body_col.r(), body_col.g(), body_col.b(), 210);
+
+        match agent.avatar_shape {
+            AvatarShape::Circle => {
+                p.circle_filled(center, radius, fill);
+                p.circle_stroke(center, radius, stroke);
+            }
+            AvatarShape::RoundedSquare => {
+                let r = Rect::from_center_size(center, Vec2::splat(radius * 1.8));
+                let cr = CornerRadius::same((radius * 0.4).clamp(2.0, 6.0) as u8);
+                p.rect_filled(r, cr, fill);
+                p.rect_stroke(r, cr, stroke, egui::StrokeKind::Inside);
+            }
+            AvatarShape::Hexagon => {
+                let pts: Vec<Pos2> = (0..6)
+                    .map(|i| {
+                        let a =
+                            (i as f32) * std::f32::consts::TAU / 6.0 - std::f32::consts::FRAC_PI_6;
+                        Pos2::new(
+                            center.x + a.cos() * radius * 1.08,
+                            center.y + a.sin() * radius * 1.08,
+                        )
+                    })
+                    .collect();
+                p.add(egui::Shape::convex_polygon(pts, fill, stroke));
+            }
+            AvatarShape::Diamond => {
+                let r = radius * 1.15;
+                let pts = vec![
+                    Pos2::new(center.x, center.y - r),
+                    Pos2::new(center.x + r, center.y),
+                    Pos2::new(center.x, center.y + r),
+                    Pos2::new(center.x - r, center.y),
+                ];
+                p.add(egui::Shape::convex_polygon(pts, fill, stroke));
+            }
         }
     }
 
