@@ -1,5 +1,6 @@
 use agent_lab::app::AgentLabApp;
 use agent_lab::db::Store;
+use agent_lab::runtime::scheduler::resync_cron_next_runs;
 use agent_lab::runtime::spawn_runtime;
 use directories::ProjectDirs;
 use eframe::egui;
@@ -45,6 +46,7 @@ fn main() -> eframe::Result<()> {
         .map(|v| v == "true")
         .unwrap_or(false);
 
+    resync_cron_next_runs(&store, chrono::Utc::now());
     let runtime = spawn_runtime(store.clone(), scheduler_enabled);
 
     let native_options = eframe::NativeOptions {

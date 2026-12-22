@@ -1295,10 +1295,15 @@ fn show_msg_copy_and_time(ui: &mut egui::Ui, msg: &ChatMessage, mono_meta: f32) 
     }
 
     ui.label(
-        RichText::new(msg.timestamp.format("%H:%M:%S").to_string())
-            .monospace()
-            .size((mono_meta * 0.92).clamp(8.5, 13.0))
-            .color(pal.text_muted),
+        RichText::new(
+            msg.timestamp
+                .with_timezone(&Local)
+                .format("%H:%M:%S")
+                .to_string(),
+        )
+        .monospace()
+        .size((mono_meta * 0.92).clamp(8.5, 13.0))
+        .color(pal.text_muted),
     );
 }
 
@@ -2271,10 +2276,16 @@ fn show_status_tab(
                     p.circle_filled(Pos2::new(cx, cy), 2.3, pal.color_thinking);
 
                     ui.label(
-                        RichText::new(entry.timestamp.format("%H:%M:%S").to_string())
-                            .monospace()
-                            .size(typo.scaled_mono(10.0))
-                            .color(pal.text_muted),
+                        RichText::new(
+                            entry
+                                .timestamp
+                                .with_timezone(&Local)
+                                .format("%H:%M:%S")
+                                .to_string(),
+                        )
+                        .monospace()
+                        .size(typo.scaled_mono(10.0))
+                        .color(pal.text_muted),
                     );
                     ui.label(
                         RichText::new(&entry.kind)
@@ -2460,7 +2471,7 @@ fn show_usage_tab(
                             );
                             let last = stats
                                 .last_active
-                                .map(|dt| dt.format("%Y-%m-%d %H:%M UTC").to_string())
+                                .map(|dt| dt.with_timezone(&Local).format("%Y-%m-%d %H:%M").to_string())
                                 .unwrap_or_else(|| "Never".to_string());
                             ui.label(
                                 RichText::new(last)

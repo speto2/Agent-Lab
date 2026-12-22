@@ -3,7 +3,7 @@ type: object
 cluster: runtime
 universe: live
 status: verified
-verified_date: 2026-12-14
+verified_date: 2026-12-22
 verified_ref: working-tree
 description: Multi-step Workflow definitions, cron/interval triggers, WorkflowRun history, and execution engine
 entity: src/model/workflow.rs
@@ -15,17 +15,20 @@ Chained multi-agent automation definitions (`Workflow`, `WorkflowStep`, `Workflo
 
 ## Why this shape
 
-Abstracting step execution behind the `StepExecutor` trait (`src/runtime/scheduler.rs:174-179`) lets `execute_workflow()` run end-to-end against real `TurnRunner` in production and a `MockExecutor` in integration tests, while persisting `WorkflowRun` after every step so crashes or Night Shift runs remain inspectable on disk.
+Abstracting step execution behind the `StepExecutor` trait (`src/runtime/scheduler.rs:200-205`) lets `execute_workflow()` run end-to-end against real `TurnRunner` in production and a `MockExecutor` in integration tests, while persisting `WorkflowRun` after every step so crashes or Night Shift runs remain inspectable on disk.
 
 ## Shape
 
-- `WorkflowTrigger` (`src/model/workflow.rs:8-22`): `Manual | Interval { minutes } | Cron { expression }`. `parse_cron_schedule()` (`src/runtime/scheduler.rs:76-100`) normalizes standard 5-field cron by prepending `"0 "` for the `cron` crate's seconds field, and translates its day-of-week field from Unix numbering (0-6, 0 or 7 = Sunday; names and mixed lists/ranges allowed) to the `cron` crate's 1-7 via `unix_weekday_field` (`src/runtime/scheduler.rs:107`). 6/7-field expressions go to the crate as written (1 = Sunday).
+- `WorkflowTrigger` (`src/model/workflow.rs:8-22`): `Manual | Interval { minutes } | Cron { expression }`. `parse_cron_schedule()` (`src/runtime/scheduler.rs:77-101`) normalizes standard 5-field cron by prepending `"0 "` for the `cron` crate's seconds field, and translates its day-of-week field from Unix numbering (0-6, 0 or 7 = Sunday; names and mixed lists/ranges allowed) to the `cron` crate's 1-7 via `unix_weekday_field` (`src/runtime/scheduler.rs:108`). 6/7-field expressions go to the crate as written (1 = Sunday).
+- Time zone: cron expressions match the machine's local wall clock; `next_run_at` is stored in UTC. `compute_next_run()` and `preview_cron_runs()` (`src/runtime/scheduler.rs:175-198`) take and return UTC and go through `next_cron`/`resolve_local`. Never pass `chrono::Local` to the `cron` crate: it gives wrong results at 02:00 on daylight saving change days.
+- Daylight saving: a time that does not exist in spring is skipped that day; a time that occurs twice in fall runs once, at the first occurrence, so sub-hourly schedules pause for the repeated hour.
+- `resync_cron_next_runs()` (`src/runtime/scheduler.rs:466-495`): at startup, recomputes the future `next_run_at` of enabled cron workflows. Overdue, disabled and interval workflows are left alone.
 - `WorkflowStep` (`src/model/workflow.rs:25-47`): `id`, `order`, `agent_id`, `prompt_template`, `permission_override`, `timeout_secs` (default 300, clamped >=15s at runtime), `continue_on_error`.
 - `Workflow` (`src/model/workflow.rs:50-82`): `id`, `name`, `description`, `lab_id: Option<Uuid>` (owning Lab; `None` = unassigned, `#[serde(default)]`), `enabled`, `trigger`, `steps`, `last_run_at`, `next_run_at`, `created_at`.
 - `WorkflowRun` & `StepRun` (`src/model/workflow.rs:83-136`): `RunStatus` (`Queued | Running | Succeeded | Failed | Cancelled`), per-step rendered prompt, output, error, token count, timestamps.
-- Template engine `render_prompt_template` (`src/runtime/scheduler.rs:23-68`): single pass (substituted text is never re-scanned; unknown or out-of-range tokens stay literal), substitutes `{{input}}`, `{{workflow.input}}`, `{{prev.output}}` (falls back to initial input on step 1), and 1-indexed `{{step.N.output}}`.
-- `recommended_workflow_permission()` (`src/runtime/scheduler.rs:415-420`): upgrades `AcceptEdits` to `Auto` for unattended runs.
-- `claim_due_workflows()` (`src/runtime/scheduler.rs:390-412`): one Night Shift tick; returns due enabled workflows after advancing and persisting their `next_run_at`.
+- Template engine `render_prompt_template` (`src/runtime/scheduler.rs:24-69`): single pass (substituted text is never re-scanned; unknown or out-of-range tokens stay literal), substitutes `{{input}}`, `{{workflow.input}}`, `{{prev.output}}` (falls back to initial input on step 1), and 1-indexed `{{step.N.output}}`.
+- `recommended_workflow_permission()` (`src/runtime/scheduler.rs:498-503`): upgrades `AcceptEdits` to `Auto` for unattended runs.
+- `claim_due_workflows()` (`src/runtime/scheduler.rs:442-464`): one Night Shift tick; returns due enabled workflows after advancing and persisting their `next_run_at`.
 - Overlap: a trigger for a workflow already running is skipped by `RunningWorkflowGuard` in [runtime-manager.md](runtime-manager.md); a skipped scheduled tick is dropped (its `next_run_at` was already advanced).
 - Run end state: steps never reached after an aborting failure are `Cancelled`; `last_run_at`/`next_run_at` are written onto a fresh copy of the workflow from SQLite, never the run's starting snapshot.
 
@@ -52,5 +55,6 @@ Abstracting step execution behind the `StepExecutor` trait (`src/runtime/schedul
 ## See
 
 - Source: [src/model/workflow.rs](../../../src/model/workflow.rs), [src/runtime/scheduler.rs](../../../src/runtime/scheduler.rs)
+- Decision: [ADR 0007](../../../docs/adr/0007-local-time-cron-and-startup-resync.md)
 - Process: [execute-workflow.md](../../processes/execute-workflow.md)
-- Tests: [tests/workflow_engine.rs](../../../tests/workflow_engine.rs)
+- Tests: [tests/workflow_engine.rs](../../../tests/workflow_engine.rs), [tests/timezone.rs](../../../tests/timezone.rs)

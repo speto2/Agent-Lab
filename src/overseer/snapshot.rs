@@ -1,5 +1,6 @@
 //! Compact text snapshots of the environment, prepended to overseer turns.
 
+use chrono::Local;
 use std::collections::HashMap;
 use std::fmt::Write;
 use uuid::Uuid;
@@ -223,7 +224,7 @@ pub fn build_env_snapshot(input: &SnapshotInput<'_>) -> String {
             wf.trigger.label(),
             wf.steps.len(),
             wf.last_run_at
-                .map(|t| t.to_rfc3339())
+                .map(|t| t.with_timezone(&Local).to_rfc3339())
                 .unwrap_or_else(|| "never".to_string())
         );
     }

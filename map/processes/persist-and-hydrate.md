@@ -1,7 +1,7 @@
 ---
 type: process
 status: verified
-verified_date: 2026-12-14
+verified_date: 2026-12-22
 verified_ref: working-tree
 description: Startup SQLite schema/bootstrap/hydration and write-through persistence from UI and Tokio threads
 consumes: [../objects/runtime/sqlite-store.md]
@@ -26,7 +26,7 @@ Write-through persistence on every mutation eliminates "unsaved changes" state a
 2. `Store::init_schema` enables `PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;` and ensures all 8 tables and 2 indexes exist, then applies pending `MIGRATIONS` tracked by `PRAGMA user_version` (`src/db/store.rs:51-154`, `841-870`).
 3. `Store::bootstrap_if_empty(cwd)` checks `labs`; if empty, creates `"Main Lab"` plus `Nova` (`Agy`) and `Forge` (`Claude`) (`src/main.rs:22-27`, `src/db/store.rs:162-183`).
 3b. `Store::ensure_overseers(data_local_dir()/overseer)` makes sure the Command Lab, its Environment Overseer and (once, while the v5 backfill key is set) every Lab's Lab Overseer exist (`src/main.rs:36`, `src/db/store.rs:924`).
-4. `main()` reads `app_settings["scheduler_enabled"]`, clones `Store` into `spawn_runtime`, and passes `Store` into `AgentLabApp::new` (`src/main.rs:29-56`).
+4. `main()` reads `app_settings["scheduler_enabled"]`, calls `resync_cron_next_runs` so saved future cron runs follow the current local time zone (before the runtime, whose first scheduler tick is immediate), clones `Store` into `spawn_runtime`, and passes `Store` into `AgentLabApp::new` (`src/main.rs:42-74`).
 5. `AgentLabApp::new` hydrates all labs, links, agents, workflows, usage stats, last 40 workflow runs, last 100 messages per agent, and unexpired `app_settings["claude_rate_limits_json"]` (`src/app.rs:233-324`).
 6. During execution, **UI thread** writes labs (including drag/resize release), links, agent configs/deletes, user & finalized assistant messages, workflows, `scheduler_enabled`, and `claude_rate_limits_json` (`src/app.rs:265`, `290-294`, `329`, `442`, `551`, `635`, `707-885`), while **Tokio thread** writes `session_id`, `usage_stats`, `workflows` (`last_run_at`/`next_run_at`), and `workflow_runs` (`src/runtime/manager.rs:114`, `152`, `164`; `src/runtime/scheduler.rs:144`, `172`, `245`, `253`, `270`, `287`, `307`, `313`).
 
