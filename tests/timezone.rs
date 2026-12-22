@@ -12,6 +12,8 @@ fn times_follow_the_local_time_zone() {
     cron_uses_local_offset_in_winter_and_summer();
     cron_skips_times_missing_in_spring();
     cron_fires_once_when_clocks_fall_back();
+    cron_at_two_is_skipped_in_spring();
+    cron_at_two_fires_once_in_fall();
     memory_dates_are_local();
     resync_recomputes_only_future_enabled_cron_runs();
 }
@@ -54,6 +56,18 @@ fn cron_fires_once_when_clocks_fall_back() {
         "2027-11-07T05:45:00Z",
         "2027-11-07T07:00:00Z",
     );
+}
+
+fn cron_at_two_is_skipped_in_spring() {
+    assert_next("0 2 * * *", "2027-03-13T06:59:59Z", "2027-03-13T07:00:00Z");
+    assert_next("0 2 * * *", "2027-03-13T07:00:00Z", "2027-03-15T06:00:00Z");
+    assert_next("0 2 * * *", "2027-03-14T06:59:59Z", "2027-03-15T06:00:00Z");
+}
+
+fn cron_at_two_fires_once_in_fall() {
+    assert_next("0 2 * * *", "2027-11-07T05:59:59Z", "2027-11-07T07:00:00Z");
+    assert_next("0 2 * * *", "2027-11-07T06:59:59Z", "2027-11-07T07:00:00Z");
+    assert_next("0 2 * * *", "2027-11-07T07:00:00Z", "2027-11-08T07:00:00Z");
 }
 
 fn memory_dates_are_local() {
