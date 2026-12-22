@@ -1,7 +1,7 @@
 //! Overseer memory policy: pure functions for normalization, deduplication,
 //! caps, expiry and snapshot/worker rendering.
 
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, Local, NaiveDate, Utc};
 use std::fmt::Write;
 
 use crate::model::MemoryEntry;
@@ -209,7 +209,7 @@ pub fn render_for_snapshot(entries: &[MemoryEntry], auto_prune: bool) -> String 
     let omitted_marker = "  (older notes omitted)\n";
     let mut omitted = false;
     for entry in entries {
-        let date = entry.updated_at.format("%Y-%m-%d");
+        let date = entry.updated_at.with_timezone(&Local).format("%Y-%m-%d");
         let lock_tag = if entry.locked { " [locked]" } else { "" };
         let line = format!("  #{} {date}{lock_tag} {}\n", entry.id, entry.note);
         if out.len() + line.len() + omitted_marker.len() > SNAPSHOT_MEMORY_MAX_BYTES {

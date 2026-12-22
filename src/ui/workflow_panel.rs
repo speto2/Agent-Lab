@@ -1,3 +1,4 @@
+use chrono::Local;
 use eframe::egui::{self, CornerRadius, RichText, Stroke};
 use uuid::Uuid;
 
@@ -215,7 +216,7 @@ fn show_editor_view(
                                     ui.label(
                                         RichText::new(format!(
                                             "Next: {}",
-                                            next_at.format("%Y-%m-%d %H:%M UTC")
+                                            next_at.with_timezone(&Local).format("%Y-%m-%d %H:%M")
                                         ))
                                         .size(10.0)
                                         .color(pal.color_running),
@@ -309,7 +310,7 @@ fn show_editor_view(
                     }
                     WorkflowTrigger::Cron { expression } => {
                         ui.horizontal(|ui| {
-                            ui.label("Cron (UTC):");
+                            ui.label("Cron (local time):");
                             ui.add(
                                 egui::TextEdit::singleline(expression)
                                     .desired_width(150.0)
@@ -321,7 +322,7 @@ fn show_editor_view(
                             Ok(times) => {
                                 let txt = times
                                     .iter()
-                                    .map(|t| t.format("%m-%d %H:%M UTC").to_string())
+                                    .map(|t| t.with_timezone(&Local).format("%m-%d %H:%M").to_string())
                                     .collect::<Vec<_>>()
                                     .join("  |  ");
                                 ui.label(
@@ -565,7 +566,9 @@ fn show_history_view(
                             RichText::new(format!(
                                 "({}) · {}",
                                 run.trigger_source,
-                                run.started_at.format("%Y-%m-%d %H:%M:%S UTC")
+                                run.started_at
+                                    .with_timezone(&Local)
+                                    .format("%Y-%m-%d %H:%M:%S")
                             ))
                             .size(11.0)
                             .color(pal.text_muted),

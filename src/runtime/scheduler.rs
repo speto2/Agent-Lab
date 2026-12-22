@@ -1,4 +1,4 @@
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Duration, Local, LocalResult, NaiveDateTime, TimeZone, Utc};
 use cron::Schedule;
 use std::collections::HashMap;
 use std::future::Future;
@@ -68,7 +68,7 @@ pub fn render_prompt_template(
     out
 }
 
-/// Accepts both standard 5-field cron (`min hr dom mon dow`) and 6/7-field cron.
+/// Accepts 5-field (`min hr dom mon dow`) and 6/7-field cron, in local time.
 ///
 /// Weekday numbering differs: 5-field expressions use Unix numbering (0-6 with
 /// 0 or 7 = Sunday, 1 = Monday) and are translated here. 6/7-field expressions
@@ -150,6 +150,28 @@ fn unix_weekday_field(field: &str) -> Result<String, String> {
     Ok(list.join(","))
 }
 
+fn resolve_local(wall: NaiveDateTime) -> Option<DateTime<Utc>> {
+    let (a, b) = match Local.from_local_datetime(&wall) {
+        LocalResult::Single(t) => (Some(t), None),
+        LocalResult::Ambiguous(a, b) => (Some(a), Some(b)),
+        LocalResult::None => (None, None),
+    };
+    [a, b]
+        .into_iter()
+        .flatten()
+        .map(|t| t.with_timezone(&Utc))
+        .filter(|t| t.with_timezone(&Local).naive_local() == wall)
+        .min()
+}
+
+fn next_cron(sched: &Schedule, from: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    let wall = from.with_timezone(&Local).naive_local().and_utc();
+    sched
+        .after(&wall)
+        .filter_map(|w| resolve_local(w.naive_utc()))
+        .find(|t| *t > from)
+}
+
 pub fn compute_next_run(
     trigger: &WorkflowTrigger,
     from: DateTime<Utc>,
@@ -162,14 +184,17 @@ pub fn compute_next_run(
         }
         WorkflowTrigger::Cron { expression } => {
             let sched = parse_cron_schedule(expression)?;
-            Ok(sched.after(&from).next())
+            Ok(next_cron(&sched, from))
         }
     }
 }
 
 pub fn preview_cron_runs(expression: &str, count: usize) -> Result<Vec<DateTime<Utc>>, String> {
     let sched = parse_cron_schedule(expression)?;
-    Ok(sched.upcoming(Utc).take(count).collect())
+    let first = next_cron(&sched, Utc::now());
+    Ok(std::iter::successors(first, |t| next_cron(&sched, *t))
+        .take(count)
+        .collect())
 }
 
 pub trait StepExecutor: Send + Sync {
@@ -436,6 +461,37 @@ pub fn claim_due_workflows(store: &Store, now: DateTime<Utc>) -> Vec<Workflow> {
         }
     }
     due
+}
+
+pub fn resync_cron_next_runs(store: &Store, now: DateTime<Utc>) {
+    let workflows = match store.load_all_workflows() {
+        Ok(workflows) => workflows,
+        Err(e) => {
+            tracing::error!("Failed to load workflows to resync cron schedules: {e}");
+            return;
+        }
+    };
+    for mut wf in workflows {
+        let is_cron = matches!(wf.trigger, WorkflowTrigger::Cron { .. });
+        let is_future = wf.next_run_at.is_some_and(|t| t > now);
+        if !wf.enabled || !is_cron || !is_future {
+            continue;
+        }
+        let next = match compute_next_run(&wf.trigger, now) {
+            Ok(next) => next,
+            Err(e) => {
+                tracing::error!("Failed to resync the schedule of '{}': {e}", wf.name);
+                continue;
+            }
+        };
+        if next == wf.next_run_at {
+            continue;
+        }
+        wf.next_run_at = next;
+        if let Err(e) = store.upsert_workflow(&wf) {
+            tracing::error!("Failed to save the resynced schedule of '{}': {e}", wf.name);
+        }
+    }
 }
 
 /// Helper to suggest a safe default permission mode for unattended workflow steps.

@@ -394,13 +394,13 @@ fn night_shift_tick_claims_due_workflows_exactly_once() {
 
 #[test]
 fn five_field_cron_day_of_week_uses_unix_numbering() {
-    use chrono::{Datelike, Weekday};
+    use chrono::{Datelike, Local, Weekday};
     // Standard cron: 0 and 7 are Sunday, 1 is Monday ... 6 is Saturday.
     let days = |expr: &str| -> Vec<Weekday> {
         let mut out: Vec<Weekday> = preview_cron_runs(expr, 14)
             .unwrap_or_else(|e| panic!("{expr}: {e}"))
             .iter()
-            .map(|d| d.weekday())
+            .map(|d| d.with_timezone(&Local).weekday())
             .collect();
         out.sort_by_key(|d| d.num_days_from_monday());
         out.dedup();

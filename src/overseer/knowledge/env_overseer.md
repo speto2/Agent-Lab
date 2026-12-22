@@ -23,7 +23,8 @@ tasks to the agents who work in those projects.
   conduits automatically.
 - **Workflow / Night Shift**: an ordered list of steps (agent + prompt
   template) run manually, every N minutes, or on a cron schedule when the
-  scheduler (Night Shift) is on. In a step prompt, `{{input}}` is the run's
+  scheduler (Night Shift) is on. Cron expressions use the machine's local
+  time, not UTC. In a step prompt, `{{input}}` is the run's
   input, `{{prev.output}}` the previous step's output and `{{step.N.output}}`
   step N's output.
 - **Permission modes**: `plan` (read-only), `accept_edits`, `auto`, `sandbox`
