@@ -362,7 +362,6 @@ impl ThemeConfig {
 
         // Chat message card tints derived from pane_bg + semantic hue
         let msg_user_bg = blend(pane, color_agy, 0.08);
-        let msg_assistant_bg = lift_surface(pane, grid, 7, 0.04);
         let msg_handoff_bg = blend(pane, color_handoff, 0.09);
         let msg_system_bg = blend(pane, color_error, 0.09);
 
@@ -395,7 +394,6 @@ impl ThemeConfig {
             color_error,
             color_handoff,
             msg_user_bg,
-            msg_assistant_bg,
             msg_handoff_bg,
             msg_system_bg,
             show_grid_reticles: self.show_grid_reticles,
@@ -433,7 +431,6 @@ pub struct ThemePalette {
     pub color_error: Color32,
     pub color_handoff: Color32,
     pub msg_user_bg: Color32,
-    pub msg_assistant_bg: Color32,
     pub msg_handoff_bg: Color32,
     pub msg_system_bg: Color32,
     pub show_grid_reticles: bool,
@@ -460,13 +457,8 @@ pub const AVATAR_COLOR_PALETTE: [[u8; 3]; 8] = [
     [136, 152, 144],
 ];
 
-static ACTIVE_CONFIG: OnceLock<RwLock<ThemeConfig>> = OnceLock::new();
 static ACTIVE_PALETTE: OnceLock<RwLock<ThemePalette>> = OnceLock::new();
 static ACTIVE_SETTINGS: OnceLock<RwLock<AppSettings>> = OnceLock::new();
-
-fn config_lock() -> &'static RwLock<ThemeConfig> {
-    ACTIVE_CONFIG.get_or_init(|| RwLock::new(ThemeConfig::default()))
-}
 
 fn palette_lock() -> &'static RwLock<ThemePalette> {
     ACTIVE_PALETTE.get_or_init(|| RwLock::new(ThemeConfig::default().to_palette()))
@@ -480,13 +472,6 @@ pub fn palette() -> ThemePalette {
     *palette_lock().read().unwrap_or_else(|e| e.into_inner())
 }
 
-pub fn active_config() -> ThemeConfig {
-    config_lock()
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone()
-}
-
 pub fn app_settings() -> AppSettings {
     settings_lock()
         .read()
@@ -494,16 +479,18 @@ pub fn app_settings() -> AppSettings {
         .clone()
 }
 
-pub fn typography() -> TypographyConfig {
-    app_settings().typography
+pub fn quota_bar_color(rem_pct: f32, pal: &ThemePalette) -> Color32 {
+    if rem_pct > 35.0 {
+        pal.color_running
+    } else if rem_pct > 15.0 {
+        pal.color_warn
+    } else {
+        pal.color_error
+    }
 }
 
-pub fn apply_app_settings(ctx: &egui::Context, settings: &AppSettings) {
-    if let Ok(mut guard) = settings_lock().write() {
-        *guard = settings.clone();
-    }
-    let theme_cfg = active_config();
-    apply_all(ctx, &theme_cfg, settings);
+pub fn typography() -> TypographyConfig {
+    app_settings().typography
 }
 
 pub fn apply_theme(ctx: &egui::Context, config: &ThemeConfig) {
@@ -513,9 +500,6 @@ pub fn apply_theme(ctx: &egui::Context, config: &ThemeConfig) {
 
 pub fn apply_all(ctx: &egui::Context, config: &ThemeConfig, settings: &AppSettings) {
     let p = config.to_palette();
-    if let Ok(mut guard) = config_lock().write() {
-        *guard = config.clone();
-    }
     if let Ok(mut guard) = palette_lock().write() {
         *guard = p;
     }

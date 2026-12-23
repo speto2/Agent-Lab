@@ -15,6 +15,7 @@ use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use uuid::Uuid;
 
 use crate::runtime::browser::{validate_loopback_host, DEFAULT_CDP_HOST, DEFAULT_CDP_PORT};
@@ -37,6 +38,9 @@ pub const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
 pub const MAX_BACKOFF: Duration = Duration::from_secs(15);
 const HTTP_IO_TIMEOUT: Duration = Duration::from_secs(2);
 const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const DISCOVER_TARGETS_CMD_ID: u64 = 1;
+
+type CdpSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 #[derive(Debug, Clone)]
 pub struct BrowserFramePacket {
@@ -624,6 +628,23 @@ fn upsert_target(targets: &mut Vec<BrowserTarget>, target: BrowserTarget) {
     }
 }
 
+async fn connect_cdp(host: &str, port: u16, endpoint: &str) -> Result<CdpSocket, String> {
+    let ws_url = fetch_cdp_ws_url(host, port).await?;
+    let request = build_ws_request_no_origin(&ws_url)?;
+    let connect =
+        tokio_tungstenite::connect_async_with_config(request, Some(cdp_ws_config()), false);
+    let (mut stream, _resp) = timeout(WS_CONNECT_TIMEOUT, connect)
+        .await
+        .map_err(|_| format!("CDP WebSocket connect timed out at {endpoint}"))?
+        .map_err(|e| format!("CDP WebSocket handshake failed at {endpoint}: {e}"))?;
+    let discover = cdp_discover_targets_cmd(DISCOVER_TARGETS_CMD_ID);
+    stream
+        .send(Message::Text(discover.into()))
+        .await
+        .map_err(|e| format!("WebSocket write failed: {e}"))?;
+    Ok(stream)
+}
+
 pub async fn run_cdp_watcher(
     cmd_rx: mpsc::UnboundedReceiver<CdpWatcherCmd>,
     event_tx: mpsc::UnboundedSender<RuntimeEvent>,
@@ -745,8 +766,8 @@ pub async fn run_cdp_watcher_with_intervals(
             }),
         );
 
-        let ws_url = match fetch_cdp_ws_url(&valid_host, port).await {
-            Ok(url) => url,
+        let ws_stream = match connect_cdp(&valid_host, port, &endpoint).await {
+            Ok(stream) => stream,
             Err(reason) => {
                 frame_slot.clear();
                 emit_event(
@@ -773,130 +794,8 @@ pub async fn run_cdp_watcher_with_intervals(
                 continue;
             }
         };
-
-        let request = match build_ws_request_no_origin(&ws_url) {
-            Ok(req) => req,
-            Err(reason) => {
-                frame_slot.clear();
-                emit_event(
-                    &event_tx,
-                    &repaint_ctx,
-                    RuntimeEvent::BrowserStatus(BrowserConnectionStatus::Disconnected { reason }),
-                );
-                if !wait_backoff(
-                    backoff,
-                    &mut backoff,
-                    initial_backoff,
-                    max_backoff,
-                    &mut cmd_rx,
-                    &mut host,
-                    &mut port,
-                    &mut subscribed,
-                    &mut desired_target_id,
-                    &mut paused,
-                )
-                .await
-                {
-                    return;
-                }
-                continue;
-            }
-        };
-
-        let ws_stream = match timeout(
-            WS_CONNECT_TIMEOUT,
-            tokio_tungstenite::connect_async_with_config(request, Some(cdp_ws_config()), false),
-        )
-        .await
-        {
-            Ok(Ok((stream, _resp))) => stream,
-            Ok(Err(e)) => {
-                frame_slot.clear();
-                emit_event(
-                    &event_tx,
-                    &repaint_ctx,
-                    RuntimeEvent::BrowserStatus(BrowserConnectionStatus::Disconnected {
-                        reason: format!("CDP WebSocket handshake failed at {endpoint}: {e}"),
-                    }),
-                );
-                if !wait_backoff(
-                    backoff,
-                    &mut backoff,
-                    initial_backoff,
-                    max_backoff,
-                    &mut cmd_rx,
-                    &mut host,
-                    &mut port,
-                    &mut subscribed,
-                    &mut desired_target_id,
-                    &mut paused,
-                )
-                .await
-                {
-                    return;
-                }
-                continue;
-            }
-            Err(_) => {
-                frame_slot.clear();
-                emit_event(
-                    &event_tx,
-                    &repaint_ctx,
-                    RuntimeEvent::BrowserStatus(BrowserConnectionStatus::Disconnected {
-                        reason: format!("CDP WebSocket connect timed out at {endpoint}"),
-                    }),
-                );
-                if !wait_backoff(
-                    backoff,
-                    &mut backoff,
-                    initial_backoff,
-                    max_backoff,
-                    &mut cmd_rx,
-                    &mut host,
-                    &mut port,
-                    &mut subscribed,
-                    &mut desired_target_id,
-                    &mut paused,
-                )
-                .await
-                {
-                    return;
-                }
-                continue;
-            }
-        };
-
         let (mut writer, mut reader) = ws_stream.split();
-        let mut next_id: u64 = 1;
-        let discover_cmd = cdp_discover_targets_cmd(next_id);
-        next_id += 1;
-        if let Err(e) = writer.send(Message::Text(discover_cmd.into())).await {
-            frame_slot.clear();
-            emit_event(
-                &event_tx,
-                &repaint_ctx,
-                RuntimeEvent::BrowserStatus(BrowserConnectionStatus::Disconnected {
-                    reason: format!("WebSocket write failed: {e}"),
-                }),
-            );
-            if !wait_backoff(
-                backoff,
-                &mut backoff,
-                initial_backoff,
-                max_backoff,
-                &mut cmd_rx,
-                &mut host,
-                &mut port,
-                &mut subscribed,
-                &mut desired_target_id,
-                &mut paused,
-            )
-            .await
-            {
-                return;
-            }
-            continue;
-        }
+        let mut next_id = DISCOVER_TARGETS_CMD_ID + 1;
 
         emit_event(
             &event_tx,

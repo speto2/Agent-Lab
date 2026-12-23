@@ -53,6 +53,89 @@ pub enum PersonaDialogAction {
     Close,
 }
 
+enum PresetPick<'a> {
+    Cleared,
+    Preset(&'a BehaviorPreset),
+}
+
+struct PresetComboOutcome<'a> {
+    picked: Option<PresetPick<'a>>,
+    open_manager: bool,
+}
+
+fn show_preset_combo<'a>(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash,
+    kind_plural: &str,
+    presets: &'a [BehaviorPreset],
+    selected_text: String,
+    selected_id: Option<&str>,
+    none_selected: bool,
+) -> PresetComboOutcome<'a> {
+    let mut picked = None;
+    let mut open_manager = false;
+    ui.horizontal(|ui| {
+        egui::ComboBox::from_id_salt(id_salt)
+            .selected_text(selected_text)
+            .width(180.0)
+            .show_ui(ui, |ui| {
+                if ui.selectable_label(none_selected, "None").clicked() {
+                    picked = Some(PresetPick::Cleared);
+                }
+                ui.separator();
+                let mut showed_custom_sep = false;
+                for preset in presets {
+                    if !preset.builtin && !showed_custom_sep {
+                        ui.separator();
+                        showed_custom_sep = true;
+                    }
+                    let label = if preset.builtin {
+                        preset.name.clone()
+                    } else {
+                        format!("{} (Custom)", preset.name)
+                    };
+                    let is_selected = selected_id == Some(preset.id.as_str());
+                    let mut resp = ui.selectable_label(is_selected, label);
+                    if !preset.summary.trim().is_empty() {
+                        resp = resp.on_hover_text(&preset.summary);
+                    }
+                    if resp.clicked() {
+                        picked = Some(PresetPick::Preset(preset));
+                    }
+                }
+            });
+        open_manager = ui
+            .small_button("+ / Edit")
+            .on_hover_text(format!("Create or manage custom {kind_plural}"))
+            .clicked();
+    });
+    PresetComboOutcome {
+        picked,
+        open_manager,
+    }
+}
+
+fn show_preset_list_row(
+    ui: &mut egui::Ui,
+    state: &mut PersonaDialogState,
+    agents: &[AgentConfig],
+    preset: &BehaviorPreset,
+) {
+    let selected = state.selected_id.as_deref() == Some(preset.id.as_str()) && !state.is_new_draft;
+    let used = count_usage(agents, preset);
+    let label = if used > 0 {
+        format!("{} ({used})", preset.name)
+    } else {
+        preset.name.clone()
+    };
+    if ui.selectable_label(selected, label).clicked() {
+        state.selected_id = Some(preset.id.clone());
+        state.editing = (!preset.builtin).then(|| preset.clone());
+        state.is_new_draft = false;
+        state.error = None;
+    }
+}
+
 /// Reusable Role ComboBox picker + "Manage" button.
 /// Returns `true` if the user clicked "Manage".
 pub fn show_role_picker(
@@ -62,7 +145,6 @@ pub fn show_role_picker(
     role_label: &mut String,
     custom_presets: &[BehaviorPreset],
 ) -> bool {
-    let mut open_manager = false;
     let all_roles = presets_for_kind(PresetKind::Role, custom_presets);
     let selected_text = role_id
         .as_deref()
@@ -78,52 +160,28 @@ pub fn show_role_picker(
         })
         .unwrap_or_else(|| "None".to_string());
 
-    ui.horizontal(|ui| {
-        egui::ComboBox::from_id_salt(id_salt)
-            .selected_text(selected_text)
-            .width(180.0)
-            .show_ui(ui, |ui| {
-                if ui
-                    .selectable_label(role_id.is_none() && role_label.trim().is_empty(), "None")
-                    .clicked()
-                {
-                    *role_id = None;
-                    role_label.clear();
-                }
-                ui.separator();
-                let mut showed_custom_sep = false;
-                for preset in &all_roles {
-                    if !preset.builtin && !showed_custom_sep {
-                        ui.separator();
-                        showed_custom_sep = true;
-                    }
-                    let is_sel = role_id.as_deref() == Some(preset.id.as_str());
-                    let label = if preset.builtin {
-                        preset.name.clone()
-                    } else {
-                        format!("{} (Custom)", preset.name)
-                    };
-                    let resp = ui.selectable_label(is_sel, label);
-                    let resp = if !preset.summary.trim().is_empty() {
-                        resp.on_hover_text(&preset.summary)
-                    } else {
-                        resp
-                    };
-                    if resp.clicked() {
-                        *role_id = Some(preset.id.clone());
-                        *role_label = preset.name.clone();
-                    }
-                }
-            });
-        if ui
-            .small_button("+ / Edit")
-            .on_hover_text("Create or manage custom Roles")
-            .clicked()
-        {
-            open_manager = true;
+    let none_selected = role_id.is_none() && role_label.trim().is_empty();
+    let outcome = show_preset_combo(
+        ui,
+        id_salt,
+        "Roles",
+        &all_roles,
+        selected_text,
+        role_id.as_deref(),
+        none_selected,
+    );
+    match outcome.picked {
+        Some(PresetPick::Cleared) => {
+            *role_id = None;
+            role_label.clear();
         }
-    });
-    open_manager
+        Some(PresetPick::Preset(preset)) => {
+            *role_id = Some(preset.id.clone());
+            *role_label = preset.name.clone();
+        }
+        None => {}
+    }
+    outcome.open_manager
 }
 
 /// Reusable Personality ComboBox picker + "Manage" button.
@@ -134,7 +192,6 @@ pub fn show_personality_picker(
     personality_id: &mut Option<String>,
     custom_presets: &[BehaviorPreset],
 ) -> bool {
-    let mut open_manager = false;
     let all_personalities = presets_for_kind(PresetKind::Personality, custom_presets);
     let selected_text = personality_id
         .as_deref()
@@ -142,50 +199,21 @@ pub fn show_personality_picker(
         .map(|p| p.name.clone())
         .unwrap_or_else(|| "None".to_string());
 
-    ui.horizontal(|ui| {
-        egui::ComboBox::from_id_salt(id_salt)
-            .selected_text(selected_text)
-            .width(180.0)
-            .show_ui(ui, |ui| {
-                if ui
-                    .selectable_label(personality_id.is_none(), "None")
-                    .clicked()
-                {
-                    *personality_id = None;
-                }
-                ui.separator();
-                let mut showed_custom_sep = false;
-                for preset in &all_personalities {
-                    if !preset.builtin && !showed_custom_sep {
-                        ui.separator();
-                        showed_custom_sep = true;
-                    }
-                    let is_sel = personality_id.as_deref() == Some(preset.id.as_str());
-                    let label = if preset.builtin {
-                        preset.name.clone()
-                    } else {
-                        format!("{} (Custom)", preset.name)
-                    };
-                    let resp = ui.selectable_label(is_sel, label);
-                    let resp = if !preset.summary.trim().is_empty() {
-                        resp.on_hover_text(&preset.summary)
-                    } else {
-                        resp
-                    };
-                    if resp.clicked() {
-                        *personality_id = Some(preset.id.clone());
-                    }
-                }
-            });
-        if ui
-            .small_button("+ / Edit")
-            .on_hover_text("Create or manage custom Personalities")
-            .clicked()
-        {
-            open_manager = true;
-        }
-    });
-    open_manager
+    let outcome = show_preset_combo(
+        ui,
+        id_salt,
+        "Personalities",
+        &all_personalities,
+        selected_text,
+        personality_id.as_deref(),
+        personality_id.is_none(),
+    );
+    match outcome.picked {
+        Some(PresetPick::Cleared) => *personality_id = None,
+        Some(PresetPick::Preset(preset)) => *personality_id = Some(preset.id.clone()),
+        None => {}
+    }
+    outcome.open_manager
 }
 
 /// Floating manager modal for viewing built-in Roles & Personalities and
@@ -262,21 +290,7 @@ pub fn show_persona_dialog(
                                 );
                                 ui.add_space(2.0);
                                 for preset in presets.iter().filter(|p| p.builtin) {
-                                    let sel = state.selected_id.as_deref()
-                                        == Some(preset.id.as_str())
-                                        && !state.is_new_draft;
-                                    let used = count_usage(agents, preset);
-                                    let label = if used > 0 {
-                                        format!("{} ({used})", preset.name)
-                                    } else {
-                                        preset.name.clone()
-                                    };
-                                    if ui.selectable_label(sel, label).clicked() {
-                                        state.selected_id = Some(preset.id.clone());
-                                        state.editing = None;
-                                        state.is_new_draft = false;
-                                        state.error = None;
-                                    }
+                                    show_preset_list_row(ui, state, agents, preset);
                                 }
 
                                 ui.add_space(8.0);
@@ -297,21 +311,7 @@ pub fn show_persona_dialog(
                                     );
                                 }
                                 for preset in custom_list {
-                                    let sel = state.selected_id.as_deref()
-                                        == Some(preset.id.as_str())
-                                        && !state.is_new_draft;
-                                    let used = count_usage(agents, preset);
-                                    let label = if used > 0 {
-                                        format!("{} ({used})", preset.name)
-                                    } else {
-                                        preset.name.clone()
-                                    };
-                                    if ui.selectable_label(sel, label).clicked() {
-                                        state.selected_id = Some(preset.id.clone());
-                                        state.editing = Some(preset.clone());
-                                        state.is_new_draft = false;
-                                        state.error = None;
-                                    }
+                                    show_preset_list_row(ui, state, agents, preset);
                                 }
                             });
                     },

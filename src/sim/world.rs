@@ -475,27 +475,6 @@ pub fn resolve_station<'a>(
     }
 }
 
-pub fn find_station_anchor(
-    stations: &[StationLayout],
-    target: &StationKind,
-    lab_size: [f32; 2],
-) -> [f32; 2] {
-    if let Some(st) = resolve_station(stations, target) {
-        return st.center();
-    }
-    let same_family = |s: &&StationLayout| match target {
-        StationKind::Mcp(_) => matches!(s.kind, StationKind::Mcp(_)),
-        StationKind::Skill(_) => matches!(s.kind, StationKind::Skill(_)),
-        StationKind::Folder(_) => matches!(s.kind, StationKind::Folder(_)),
-        _ => false,
-    };
-    stations
-        .iter()
-        .find(same_family)
-        .map(|s| s.center())
-        .unwrap_or([lab_size[0] * 0.5, lab_size[1] * 0.5])
-}
-
 #[derive(Debug, Clone, PartialEq)]
 pub struct LiveEdge {
     pub anchor: [f32; 2],
@@ -542,6 +521,11 @@ pub fn agent_live_edges(
 
 pub const CHIP_FADE_SECS: f32 = 12.0;
 
+const COL_MARGIN: f32 = 12.0;
+const LEFT_COL_MAX_WIDTH: f32 = 122.0;
+const RIGHT_COL_MAX_WIDTH: f32 = 128.0;
+const LAB_HEADER_HEIGHT: f32 = 62.0;
+
 const RING_SPACING: f32 = 60.0;
 const RING_MIN_RADIUS: f32 = 56.0;
 const RING_GAP: f32 = 48.0;
@@ -560,11 +544,19 @@ fn notes_offset_for(lab: &Lab) -> f32 {
     }
 }
 
+fn left_col_width(lab_width: f32) -> f32 {
+    LEFT_COL_MAX_WIDTH.min(lab_width * 0.27)
+}
+
+fn right_col_width(lab_width: f32) -> f32 {
+    RIGHT_COL_MAX_WIDTH.min(lab_width * 0.28)
+}
+
 pub fn ring_center(lab_size: [f32; 2], notes_offset: f32) -> ([f32; 2], f32) {
     let [w, h] = lab_size;
-    let left = 12.0 + 122.0_f32.min(w * 0.27) + RING_SIDE_PAD;
-    let right = w - 12.0 - 128.0_f32.min(w * 0.28) - RING_SIDE_PAD;
-    let top = 62.0 + notes_offset + RING_TOP_PAD;
+    let left = COL_MARGIN + left_col_width(w) + RING_SIDE_PAD;
+    let right = w - COL_MARGIN - right_col_width(w) - RING_SIDE_PAD;
+    let top = LAB_HEADER_HEIGHT + notes_offset + RING_TOP_PAD;
     let bottom = h - STRIP_TOP_FROM_BOTTOM - RING_BOTTOM_PAD;
     let center = [(left + right) * 0.5, (top + bottom) * 0.5];
     let max_radius = ((right - left) * 0.5).min((bottom - top) * 0.5).max(0.0);
@@ -592,8 +584,18 @@ fn required_ring_radius(n: usize) -> f32 {
 
 pub fn ring_min_lab_size(ring_agents: usize, notes_offset: f32) -> [f32; 2] {
     let r = required_ring_radius(ring_agents);
-    let w = 12.0 + 122.0 + 12.0 + 128.0 + RING_SIDE_PAD * 2.0 + r * 2.0;
-    let h = 62.0 + notes_offset + RING_TOP_PAD + RING_BOTTOM_PAD + STRIP_TOP_FROM_BOTTOM + r * 2.0;
+    let w = COL_MARGIN
+        + LEFT_COL_MAX_WIDTH
+        + COL_MARGIN
+        + RIGHT_COL_MAX_WIDTH
+        + RING_SIDE_PAD * 2.0
+        + r * 2.0;
+    let h = LAB_HEADER_HEIGHT
+        + notes_offset
+        + RING_TOP_PAD
+        + RING_BOTTOM_PAD
+        + STRIP_TOP_FROM_BOTTOM
+        + r * 2.0;
     [w, h]
 }
 
@@ -711,13 +713,13 @@ pub fn compute_lab_auto_fit_size(
     let skill_count = active_skills.len().min(3);
     let notes_offset = notes_offset_for(lab);
 
-    let left_h = 62.0 + notes_offset + (folder_count as f32) * 34.0 + 78.0;
+    let left_h = LAB_HEADER_HEIGHT + notes_offset + (folder_count as f32) * 34.0 + 78.0;
     let skill_block = if skill_count > 0 {
         18.0 + (skill_count as f32) * 28.0
     } else {
         0.0
     };
-    let right_h = 62.0 + notes_offset + (mcp_count as f32) * 32.0 + skill_block + 78.0;
+    let right_h = LAB_HEADER_HEIGHT + notes_offset + (mcp_count as f32) * 32.0 + skill_block + 78.0;
     let ring = ring_min_lab_size(ring_agent_count(lab, lab_agents), notes_offset);
     let raw_h = left_h.max(right_h).max(ring[1]).max(340.0);
 
@@ -770,7 +772,7 @@ pub fn compute_lab_stations(
     let w = lab.canvas_size[0];
     let h = lab.canvas_size[1];
     let notes_offset = notes_offset_for(lab);
-    let col_top_y = 62.0 + notes_offset;
+    let col_top_y = LAB_HEADER_HEIGHT + notes_offset;
     let col_avail_h = (h - 72.0 - col_top_y).max(34.0);
 
     let mut folders = lab.all_folders();
@@ -779,7 +781,7 @@ pub fn compute_lab_stations(
             folders.push(d.clone());
         }
     }
-    let col_w = 122.0_f32.min(w * 0.27);
+    let col_w = left_col_width(w);
     let max_folders = ((col_avail_h / 34.0).floor() as usize).clamp(1, 6);
     for (i, folder) in folders.iter().take(max_folders).enumerate() {
         let name = folder
@@ -797,7 +799,7 @@ pub fn compute_lab_stations(
             kind: StationKind::Folder(folder.clone()),
             label: name,
             sublabel: sub,
-            local_min: [12.0, col_top_y + (i as f32) * 34.0],
+            local_min: [COL_MARGIN, col_top_y + (i as f32) * 34.0],
             local_size: [col_w, 28.0],
             status_dot: None,
         });
@@ -842,7 +844,7 @@ pub fn compute_lab_stations(
         }
     }
 
-    let right_w = 128.0_f32.min(w * 0.28);
+    let right_w = right_col_width(w);
     let skill_count = active_skills.len().min(3);
     let skill_block_h = if skill_count > 0 {
         18.0 + (skill_count as f32) * 28.0
@@ -868,7 +870,7 @@ pub fn compute_lab_stations(
             kind: StationKind::Mcp(mcp.name.clone()),
             label: short_name,
             sublabel: mcp.provider.short_badge().to_string(),
-            local_min: [w - right_w - 12.0, col_top_y + (i as f32) * 32.0],
+            local_min: [w - right_w - COL_MARGIN, col_top_y + (i as f32) * 32.0],
             local_size: [right_w, 26.0],
             status_dot: Some(mcp.status),
         });
@@ -883,7 +885,7 @@ pub fn compute_lab_stations(
                 kind: StationKind::Skill(skill.clone()),
                 label: skill.clone(),
                 sublabel: "skill".to_string(),
-                local_min: [w - right_w - 12.0, skills_start_y + (i as f32) * 28.0],
+                local_min: [w - right_w - COL_MARGIN, skills_start_y + (i as f32) * 28.0],
                 local_size: [right_w, 24.0],
                 status_dot: None,
             });

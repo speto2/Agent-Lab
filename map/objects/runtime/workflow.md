@@ -27,7 +27,6 @@ Abstracting step execution behind the `StepExecutor` trait (`src/runtime/schedul
 - `Workflow` (`src/model/workflow.rs:50-82`): `id`, `name`, `description`, `lab_id: Option<Uuid>` (owning Lab; `None` = unassigned, `#[serde(default)]`), `enabled`, `trigger`, `steps`, `last_run_at`, `next_run_at`, `created_at`.
 - `WorkflowRun` & `StepRun` (`src/model/workflow.rs:83-136`): `RunStatus` (`Queued | Running | Succeeded | Failed | Cancelled`), per-step rendered prompt, output, error, token count, timestamps.
 - Template engine `render_prompt_template` (`src/runtime/scheduler.rs:24-69`): single pass (substituted text is never re-scanned; unknown or out-of-range tokens stay literal), substitutes `{{input}}`, `{{workflow.input}}`, `{{prev.output}}` (falls back to initial input on step 1), and 1-indexed `{{step.N.output}}`.
-- `recommended_workflow_permission()` (`src/runtime/scheduler.rs:498-503`): upgrades `AcceptEdits` to `Auto` for unattended runs.
 - `claim_due_workflows()` (`src/runtime/scheduler.rs:442-464`): one Night Shift tick; returns due enabled workflows after advancing and persisting their `next_run_at`.
 - Overlap: a trigger for a workflow already running is skipped by `RunningWorkflowGuard` in [runtime-manager.md](runtime-manager.md); a skipped scheduled tick is dropped (its `next_run_at` was already advanced).
 - Run end state: steps never reached after an aborting failure are `Cancelled`; `last_run_at`/`next_run_at` are written onto a fresh copy of the workflow from SQLite, never the run's starting snapshot.

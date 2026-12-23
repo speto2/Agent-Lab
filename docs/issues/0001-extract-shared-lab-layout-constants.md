@@ -1,6 +1,7 @@
 # Issue 0001: Extract shared Lab column and header geometry constants
 
 - **Source:** `src/sim/world.rs` (deleted Excuse comment at `ring_min_lab_size`: `// Side columns at full width: 12 + 122 + pad on the left, 12 + 128 + pad on the right.`)
+- **Status:** Resolved (`COL_MARGIN`, `LEFT_COL_MAX_WIDTH`, `RIGHT_COL_MAX_WIDTH`, `LAB_HEADER_HEIGHT` in `src/sim/world.rs`)
 - **Category:** Excuse (magic-number duplication)
 
 ## Problem

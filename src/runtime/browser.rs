@@ -88,20 +88,6 @@ impl BrowserMcp {
             profile_dir,
         }
     }
-
-    pub fn browser_url(&self) -> Result<String, String> {
-        let host = validate_loopback_host(&self.host)?;
-        let port = if self.port == 0 {
-            DEFAULT_CDP_PORT
-        } else {
-            self.port
-        };
-        Ok(format!("http://{}:{}", format_url_host(&host), port))
-    }
-
-    pub fn addr_string(&self) -> String {
-        format!("{}:{}", format_url_host(&self.host), self.port)
-    }
 }
 
 pub fn default_browser_profile_dir() -> PathBuf {

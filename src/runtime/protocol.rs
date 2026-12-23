@@ -1535,10 +1535,6 @@ pub fn parse_claude_mcp_list(raw: &str) -> Vec<DiscoveredMcp> {
     mcps
 }
 
-pub fn parse_claude_stats_json(raw: &str) -> Result<ClaudeUsageSnapshot, String> {
-    parse_claude_stats_json_as_of(raw, Local::now().date_naive())
-}
-
 pub fn parse_claude_stats_json_as_of(
     raw: &str,
     today: NaiveDate,

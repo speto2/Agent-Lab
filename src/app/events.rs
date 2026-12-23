@@ -1,0 +1,592 @@
+use chrono::Utc;
+use uuid::Uuid;
+
+use super::{runtime_event_agent, upsert_tool_call, AgentLabApp};
+use crate::model::{
+    ActivityEntry, AgentStatus, AgentUsageStats, ChatMessage, MessageRole, StationKind,
+    ToolCallRecord, ToolCallStatus,
+};
+use crate::runtime::cdp;
+use crate::runtime::{RuntimeCommand, RuntimeEvent};
+use crate::ui::agent_window::AgentTab;
+
+impl AgentLabApp {
+    pub(super) fn drain_runtime_events(&mut self) {
+        while let Some(ev) = self.runtime.try_recv_event() {
+            // Late events from a turn of an agent deleted meanwhile (e.g. the
+            // cancellation result) must not resurrect its in-memory state.
+            if let Some(agent_id) = runtime_event_agent(&ev) {
+                if !self.agents.iter().any(|a| a.id == agent_id) {
+                    continue;
+                }
+            }
+            match ev {
+                RuntimeEvent::SessionBound {
+                    agent_id,
+                    session_id,
+                } => {
+                    if let Some(a) = self.agents.iter_mut().find(|a| a.id == agent_id) {
+                        a.session_id = Some(session_id);
+                    }
+                }
+                RuntimeEvent::SessionReset {
+                    agent_id,
+                    idle_secs,
+                } => {
+                    if let Some(a) = self.agents.iter_mut().find(|a| a.id == agent_id) {
+                        a.session_id = None;
+                    }
+                    self.set_agy_persona_pending(agent_id, false);
+                    let mins = (idle_secs / 60).max(1);
+                    let note = format!("Session auto-reset after {mins} min idle");
+                    self.push_system_message(agent_id, note.clone());
+                    self.push_activity(agent_id, "RESET", note, None);
+                }
+                RuntimeEvent::SessionCompacted {
+                    agent_id,
+                    before,
+                    after,
+                } => {
+                    if let Some(st) = self.usage_stats.get_mut(&agent_id) {
+                        st.last_context_tokens = after.unwrap_or(0);
+                    }
+                    let fmt_k = |n: u64| {
+                        if n >= 1_000 {
+                            format!("{}K", n / 1_000)
+                        } else {
+                            n.to_string()
+                        }
+                    };
+                    let note = match after {
+                        Some(after) => format!(
+                            "Session auto-compacted ({} → {} tokens)",
+                            fmt_k(before),
+                            fmt_k(after)
+                        ),
+                        None => format!("Session auto-compacted (was {} tokens)", fmt_k(before)),
+                    };
+                    self.push_system_message(agent_id, note.clone());
+                    self.push_activity(agent_id, "COMPACT", note, None);
+                }
+                RuntimeEvent::StatusChanged { agent_id, status } => {
+                    self.note_entering_approval(agent_id, &status);
+                    self.sim.record_status_changed(agent_id, &status);
+                    self.push_activity(
+                        agent_id,
+                        "STATUS",
+                        status.short_text(),
+                        Some(status.target_station()),
+                    );
+                    self.statuses.insert(agent_id, status);
+                }
+                RuntimeEvent::TextDelta { agent_id, delta } => {
+                    let msg = self.ensure_streaming_assistant_message(agent_id);
+                    msg.content.push_str(&delta);
+                }
+                RuntimeEvent::ToolStarted {
+                    agent_id,
+                    call_id,
+                    tool_name,
+                    summary,
+                    station,
+                } => {
+                    if let Some(lab_id) = self
+                        .agents
+                        .iter()
+                        .find(|a| a.id == agent_id)
+                        .map(|a| a.lab_id)
+                    {
+                        self.sim.record_tool_started(
+                            lab_id, agent_id, &call_id, &tool_name, &summary, &station,
+                        );
+                    }
+                    if station == StationKind::ToolBrowser {
+                        self.in_flight_browser_tools
+                            .entry(agent_id)
+                            .or_default()
+                            .insert(call_id.clone());
+                    }
+                    let detail = format!("{} -> {}", summary, station.short_label());
+                    let reply_len = self
+                        .ensure_streaming_assistant_message(agent_id)
+                        .content
+                        .len();
+                    self.reply_offsets.insert(agent_id, reply_len);
+                    let msg = self.ensure_streaming_assistant_message(agent_id);
+                    // The runtime may re-report a call id with richer input; update
+                    // the existing record instead of listing the tool twice.
+                    let previous = upsert_tool_call(
+                        &mut msg.tool_calls,
+                        ToolCallRecord {
+                            id: call_id,
+                            name: tool_name,
+                            summary: summary.clone(),
+                            station: station.clone(),
+                            status: ToolCallStatus::Running,
+                            started_at: Utc::now(),
+                            finished_at: None,
+                        },
+                    );
+                    match previous {
+                        Some(old) => {
+                            let old_detail =
+                                format!("{} -> {}", old.summary, old.station.short_label());
+                            let log = self.activities.entry(agent_id).or_default();
+                            if let Some(entry) = log
+                                .iter_mut()
+                                .rev()
+                                .find(|e| e.kind == "TOOL" && e.detail == old_detail)
+                            {
+                                entry.detail = detail;
+                                entry.station = Some(station);
+                            } else {
+                                self.push_activity(agent_id, "TOOL", detail, Some(station));
+                            }
+                        }
+                        None => self.push_activity(agent_id, "TOOL", detail, Some(station)),
+                    }
+                }
+                RuntimeEvent::ToolFinished {
+                    agent_id,
+                    call_id,
+                    ok,
+                    summary,
+                } => {
+                    self.sim.record_tool_finished(agent_id, &call_id);
+                    if let Some(calls) = self.in_flight_browser_tools.get_mut(&agent_id) {
+                        calls.remove(&call_id);
+                        if calls.is_empty() {
+                            self.in_flight_browser_tools.remove(&agent_id);
+                        }
+                    }
+                    if let Some(msgs) = self.messages.get_mut(&agent_id) {
+                        if let Some(last) = msgs.iter_mut().rev().find(|m| m.streaming) {
+                            if let Some(tc) =
+                                last.tool_calls.iter_mut().rev().find(|t| t.id == call_id)
+                            {
+                                tc.status = if ok {
+                                    ToolCallStatus::Completed
+                                } else {
+                                    ToolCallStatus::Failed
+                                };
+                                tc.finished_at = Some(Utc::now());
+                            }
+                        }
+                    }
+                    self.push_activity(
+                        agent_id,
+                        if ok { "TOOL OK" } else { "TOOL ERR" },
+                        summary,
+                        None,
+                    );
+                }
+                RuntimeEvent::SubAgentSpawned {
+                    agent_id,
+                    key,
+                    label,
+                    kind,
+                    background,
+                } => match self.sim.record_subagent_spawned(
+                    agent_id,
+                    key,
+                    label.clone(),
+                    kind,
+                    background,
+                ) {
+                    None => self.push_activity(agent_id, "SUBAGENT", label, None),
+                    Some(old_label) => {
+                        if old_label != label {
+                            let log = self.activities.entry(agent_id).or_default();
+                            if let Some(entry) = log
+                                .iter_mut()
+                                .rev()
+                                .find(|e| e.kind == "SUBAGENT" && e.detail == old_label)
+                            {
+                                entry.detail = label;
+                            }
+                        }
+                    }
+                },
+                RuntimeEvent::PermissionBlocked {
+                    agent_id,
+                    reason,
+                    pending_prompt,
+                } => {
+                    self.sim.record_status_changed(agent_id, &AgentStatus::Idle);
+                    if let Some(msgs) = self.messages.get_mut(&agent_id) {
+                        if let Some(last) = msgs.iter_mut().rev().find(|m| m.streaming) {
+                            if let Some(tc) = last.tool_calls.last_mut() {
+                                tc.status = ToolCallStatus::Blocked;
+                            }
+                        }
+                    }
+                    self.push_activity(agent_id, "APPROVAL", reason.clone(), None);
+                    let status = AgentStatus::NeedsApproval {
+                        reason,
+                        pending_prompt,
+                    };
+                    self.note_entering_approval(agent_id, &status);
+                    self.statuses.insert(agent_id, status);
+                }
+                RuntimeEvent::TurnCompleted {
+                    agent_id,
+                    final_text,
+                    usage,
+                    duration_secs,
+                    is_workflow,
+                } => {
+                    self.in_flight_browser_tools.remove(&agent_id);
+                    self.sim.record_status_changed(agent_id, &AgentStatus::Idle);
+                    let msg = self.ensure_streaming_assistant_message(agent_id);
+                    if msg.content.trim().is_empty() {
+                        msg.content = final_text;
+                    }
+                    msg.streaming = false;
+                    for tc in &mut msg.tool_calls {
+                        if tc.status == ToolCallStatus::Running {
+                            tc.status = ToolCallStatus::Completed;
+                            tc.finished_at = Some(Utc::now());
+                        }
+                    }
+                    let msg_clone = msg.clone();
+                    let _ = self.store.upsert_message(&msg_clone);
+
+                    // Actions (overseers) and reports (workers): only from the
+                    // text after the last tool call, and never from
+                    // workflow-step turns. The executor enforces each kind's scope.
+                    let offset = self.reply_offsets.remove(&agent_id).unwrap_or(0);
+                    if !is_workflow {
+                        let reply =
+                            crate::overseer::actions::final_reply(&msg_clone.content, offset);
+                        self.handle_overseer_reply(agent_id, reply);
+                    }
+                    let origin = self.dispatch_guard.take_origin(agent_id);
+                    // A worker finished a task its Lab Overseer sent: tell the LO.
+                    if let Some(origin) = origin {
+                        let sender_is_lab_lo = origin.sender.is_some_and(|s| {
+                            self.agents.iter().any(|a| {
+                                a.id == s
+                                    && a.kind == crate::model::AgentKind::LabOverseer
+                                    && self
+                                        .agents
+                                        .iter()
+                                        .any(|w| w.id == agent_id && w.lab_id == a.lab_id)
+                            })
+                        });
+                        if sender_is_lab_lo {
+                            self.note_watch_event(
+                                agent_id,
+                                crate::overseer::watch::WatchKind::TaskDone(
+                                    msg_clone.content.clone(),
+                                ),
+                                origin.depth,
+                            );
+                        }
+                    }
+
+                    let stats = self
+                        .usage_stats
+                        .entry(agent_id)
+                        .or_insert_with(|| AgentUsageStats::empty(agent_id));
+                    stats.record_turn(&usage, duration_secs);
+
+                    self.push_activity(
+                        agent_id,
+                        "DONE",
+                        format!(
+                            "Completed in {:.1}s ({} tok, {} tools)",
+                            duration_secs,
+                            usage.effective_total(),
+                            usage.tool_calls
+                        ),
+                        None,
+                    );
+                }
+                RuntimeEvent::TurnFailed { agent_id, error } => {
+                    self.in_flight_browser_tools.remove(&agent_id);
+                    self.reply_offsets.remove(&agent_id);
+                    let origin = self.dispatch_guard.take_origin(agent_id);
+                    if let Some(kind) = crate::overseer::watch::WatchKind::from_turn_error(&error) {
+                        self.note_watch_event(agent_id, kind, origin.map_or(0, |o| o.depth));
+                    }
+                    self.sim.record_status_changed(agent_id, &AgentStatus::Idle);
+                    // Close any open streaming message first
+                    if let Some(msgs) = self.messages.get_mut(&agent_id) {
+                        if let Some(last) = msgs.iter_mut().rev().find(|m| m.streaming) {
+                            last.streaming = false;
+                            let _ = self.store.upsert_message(last);
+                        }
+                    }
+                    let err_msg = ChatMessage::new(agent_id, MessageRole::System, error.clone());
+                    let _ = self.store.upsert_message(&err_msg);
+                    self.messages.entry(agent_id).or_default().push(err_msg);
+                    self.push_activity(agent_id, "ERROR", error, None);
+                }
+                RuntimeEvent::DiscoveryUpdated {
+                    agy_quota,
+                    agy_models,
+                    mcps,
+                    claude_stats,
+                } => {
+                    if agy_quota.is_some() {
+                        self.agy_quota = agy_quota;
+                    }
+                    if !agy_models.is_empty() {
+                        self.agy_models = agy_models;
+                    }
+                    if !mcps.is_empty() {
+                        self.mcps = mcps;
+                    }
+                    if let Some(mut cs) = claude_stats {
+                        let now = Utc::now();
+                        self.claude_rate_limits.retain(|rl| !rl.is_expired(now));
+                        cs.rate_limits = self.claude_rate_limits.clone();
+                        self.claude_stats = Some(cs);
+                    }
+                }
+                RuntimeEvent::ClaudeRateLimitUpdated(rl) => {
+                    let now = Utc::now();
+                    self.claude_rate_limits.retain(|existing| {
+                        existing.window != rl.window && !existing.is_expired(now)
+                    });
+                    if !rl.is_expired(now) {
+                        self.claude_rate_limits.push(rl);
+                    }
+                    if let Ok(json) = serde_json::to_string(&self.claude_rate_limits) {
+                        let _ = self.store.set_setting("claude_rate_limits_json", &json);
+                    }
+                    if let Some(ref mut cs) = self.claude_stats {
+                        cs.rate_limits = self.claude_rate_limits.clone();
+                    }
+                }
+                RuntimeEvent::WorkflowRunUpdated(run) => {
+                    let finished = run.status.is_terminal();
+                    if let Some(existing) = self.runs.iter_mut().find(|r| r.id == run.id) {
+                        *existing = run;
+                    } else {
+                        self.runs.insert(0, run);
+                        self.runs.truncate(60);
+                    }
+                    if finished {
+                        self.workflows = self.store.load_all_workflows().unwrap_or_default();
+                    }
+                }
+                RuntimeEvent::HandoffPacketFired {
+                    from_lab,
+                    to_lab,
+                    from_agent,
+                    to_agent,
+                    label,
+                } => {
+                    self.sim
+                        .fire_packet(from_lab, to_lab, from_agent, to_agent, label);
+                }
+                RuntimeEvent::WorkflowTriggeredMessage {
+                    agent_id,
+                    prompt,
+                    workflow_name,
+                } => {
+                    let msg = ChatMessage::new(
+                        agent_id,
+                        MessageRole::WorkflowHandoff,
+                        format!("[Workflow: {}]\n{}", workflow_name, prompt),
+                    );
+                    let _ = self.store.upsert_message(&msg);
+                    self.messages.entry(agent_id).or_default().push(msg);
+                }
+                RuntimeEvent::LabGitStatusesUpdated(map) => {
+                    self.git_statuses = map;
+                }
+                RuntimeEvent::SlashCommandsDiscovered {
+                    agent_id,
+                    provider,
+                    commands,
+                    from_cli,
+                    scan_id,
+                } => {
+                    // Drop results for deleted agents, provider switches, and
+                    // folder scans made stale by a lab/provider change meanwhile
+                    // (even when a newer scan is already running).
+                    let provider_matches = self
+                        .agents
+                        .iter()
+                        .any(|a| a.id == agent_id && a.provider == provider);
+                    let scan_current = match scan_id {
+                        None => from_cli,
+                        Some(id) => self.slash_scans.get(&agent_id) == Some(&id),
+                    };
+                    if !provider_matches || !scan_current {
+                        continue;
+                    }
+                    let merged = self
+                        .slash_catalogs
+                        .get(&agent_id)
+                        .cloned()
+                        .unwrap_or_default()
+                        .merged(&commands, from_cli);
+                    self.slash_catalogs.insert(agent_id, merged);
+                    // The CLI list has no descriptions; the folder scan has them.
+                    if from_cli {
+                        self.request_slash_scan(agent_id);
+                    }
+                }
+                RuntimeEvent::AgyBrowserRegistered(res) => {
+                    self.settings_panel_state.browser_register_in_flight = false;
+                    let ok = res.is_ok();
+                    self.settings_panel_state.browser_register_status = Some(res);
+                    if ok {
+                        self.runtime.send(RuntimeCommand::RefreshDiscovery);
+                    }
+                }
+                RuntimeEvent::BrowserStatus(status) => {
+                    self.browser_status = status;
+                }
+                RuntimeEvent::BrowserTargets(next_targets) => {
+                    let newly_attributed = cdp::attribute_browser_targets(
+                        &self.browser_targets,
+                        &next_targets,
+                        &self.in_flight_browser_tools,
+                        &mut self.browser_target_owners,
+                    );
+                    self.browser_targets = next_targets;
+                    for &agent_id in &self.open_agent_windows {
+                        if let Some(win_state) = self.agent_window_states.get_mut(&agent_id) {
+                            if !win_state.browser.follow_agent {
+                                continue;
+                            }
+                            if let Some((owner_id, ref changed_tid)) = newly_attributed {
+                                if owner_id == agent_id {
+                                    win_state.browser.selected_target_id =
+                                        Some(changed_tid.clone());
+                                    win_state.browser.last_error = None;
+                                    continue;
+                                }
+                            }
+                            if win_state.browser.selected_target_id.is_none() {
+                                if let Some(owned) = self.browser_targets.iter().rev().find(|t| {
+                                    self.browser_target_owners.get(&t.target_id) == Some(&agent_id)
+                                }) {
+                                    win_state.browser.selected_target_id =
+                                        Some(owned.target_id.clone());
+                                    win_state.browser.last_error = None;
+                                }
+                            }
+                        }
+                    }
+                    self.reconcile_browser_watcher();
+                }
+                RuntimeEvent::BrowserTargetClosed { target_id } => {
+                    self.browser_target_owners.remove(&target_id);
+                    for win_state in self.agent_window_states.values_mut() {
+                        let matched_selected = win_state.browser.selected_target_id.as_deref()
+                            == Some(target_id.as_str());
+                        let matched_auto = win_state.active_tab == AgentTab::Browser
+                            && win_state.browser.selected_target_id.is_none();
+                        if matched_selected || matched_auto {
+                            if matched_selected {
+                                win_state.browser.selected_target_id = None;
+                            }
+                            win_state.browser.drop_texture();
+                            win_state.browser.last_error = Some(
+                                "Watched tab was closed. Pick another tab or wait for the agent to open one."
+                                    .to_string(),
+                            );
+                        }
+                    }
+                    self.reconcile_browser_watcher();
+                }
+                RuntimeEvent::BrowserDecodeError { target_id, message } => {
+                    if let Some(active_agent_id) = self.active_browser_watcher_agent {
+                        if let Some(win_state) = self.agent_window_states.get_mut(&active_agent_id)
+                        {
+                            let matches_target = win_state.browser.selected_target_id.is_none()
+                                || win_state.browser.selected_target_id.as_deref()
+                                    == Some(target_id.as_str());
+                            if matches_target {
+                                win_state.browser.last_error = Some(message);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(frame) = self.runtime.take_latest_browser_frame() {
+            if let Some(active_agent_id) = self.active_browser_watcher_agent {
+                if self.open_agent_windows.contains(&active_agent_id) {
+                    if let Some(win_state) = self.agent_window_states.get_mut(&active_agent_id) {
+                        if win_state.active_tab == AgentTab::Browser {
+                            let matches_target = win_state.browser.selected_target_id.is_none()
+                                || win_state.browser.selected_target_id.as_deref()
+                                    == Some(frame.target_id.as_str());
+                            if matches_target {
+                                win_state.browser.pending_image = Some(frame.image);
+                                win_state.browser.last_url = frame.url;
+                                win_state.browser.last_title = frame.title;
+                                win_state.browser.last_error = None;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn ensure_streaming_assistant_message(&mut self, agent_id: Uuid) -> &mut ChatMessage {
+        let list = self.messages.entry(agent_id).or_default();
+        let needs_new = list
+            .last()
+            .map(|m| !(m.role == MessageRole::Assistant && m.streaming))
+            .unwrap_or(true);
+        if needs_new {
+            let mut msg = ChatMessage::new(agent_id, MessageRole::Assistant, "");
+            msg.streaming = true;
+            list.push(msg);
+        }
+        list.last_mut().expect("message pushed")
+    }
+
+    pub(super) fn push_activity(
+        &mut self,
+        agent_id: Uuid,
+        kind: &str,
+        detail: String,
+        station: Option<crate::model::StationKind>,
+    ) {
+        let log = self.activities.entry(agent_id).or_default();
+        log.push(ActivityEntry {
+            timestamp: Utc::now(),
+            kind: kind.to_string(),
+            detail,
+            station,
+        });
+        if log.len() > 150 {
+            log.drain(0..(log.len() - 150));
+        }
+    }
+
+    /// Queues an auto-watch event when a worker starts waiting for approval
+    /// (not again while it already waits).
+    fn note_entering_approval(&mut self, agent_id: Uuid, status: &AgentStatus) {
+        let AgentStatus::NeedsApproval { reason, .. } = status else {
+            return;
+        };
+        let already = matches!(
+            self.statuses.get(&agent_id),
+            Some(AgentStatus::NeedsApproval { .. })
+        );
+        if !already {
+            let depth = self.dispatch_guard.depth(agent_id);
+            self.note_watch_event(
+                agent_id,
+                crate::overseer::watch::WatchKind::NeedsApproval(reason.clone()),
+                depth,
+            );
+        }
+    }
+
+    pub(super) fn push_system_message(&mut self, agent_id: Uuid, text: String) {
+        let msg = ChatMessage::new(agent_id, MessageRole::System, text);
+        let _ = self.store.upsert_message(&msg);
+        self.messages.entry(agent_id).or_default().push(msg);
+    }
+}

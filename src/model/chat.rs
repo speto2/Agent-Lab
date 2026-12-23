@@ -12,17 +12,6 @@ pub enum MessageRole {
     WorkflowHandoff,
 }
 
-impl MessageRole {
-    pub fn label(&self) -> &'static str {
-        match self {
-            MessageRole::User => "You",
-            MessageRole::Assistant => "Agent",
-            MessageRole::System => "System",
-            MessageRole::WorkflowHandoff => "Workflow Handoff",
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub enum ToolCallStatus {
     Running,

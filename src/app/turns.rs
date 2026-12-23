@@ -1,0 +1,181 @@
+use std::collections::HashMap;
+use uuid::Uuid;
+
+use super::{agy_persona_step, log_db, sends_prompt_unchanged, AgentLabApp};
+use crate::model::{BrowserAccess, ChatMessage, Lab, MessageRole, PermissionMode};
+use crate::runtime::scheduler::resolve_linked_dirs;
+use crate::runtime::{RuntimeCommand, TurnRequest};
+
+impl AgentLabApp {
+    /// A user prompt from the chat: a fresh chain (depth 0, no sender).
+    pub(super) fn send_prompt_to_agent(
+        &mut self,
+        agent_id: Uuid,
+        prompt: String,
+        permission_override: Option<PermissionMode>,
+    ) {
+        self.start_turn(
+            agent_id,
+            prompt,
+            permission_override,
+            crate::overseer::guard::TaskOrigin {
+                sender: None,
+                depth: 0,
+            },
+        );
+    }
+
+    /// Records the user message and sends a headless turn. `origin` says who
+    /// started it (user, overseer dispatch, auto-watch) for the loop guard.
+    pub(super) fn start_turn(
+        &mut self,
+        agent_id: Uuid,
+        prompt: String,
+        permission_override: Option<PermissionMode>,
+        origin: crate::overseer::guard::TaskOrigin,
+    ) {
+        let Some(agent) = self.agents.iter().find(|a| a.id == agent_id).cloned() else {
+            return;
+        };
+        let Some(lab) = self.labs.iter().find(|l| l.id == agent.lab_id).cloned() else {
+            return;
+        };
+        if self.terminal_live(agent_id) {
+            self.push_system_message(
+                agent_id,
+                "Not sent: this agent has an interactive terminal session open. \
+                 Stop the terminal first."
+                    .to_string(),
+            );
+            return;
+        }
+
+        let user_msg = ChatMessage::new(agent_id, MessageRole::User, prompt.clone());
+        let _ = self.store.upsert_message(&user_msg);
+        self.messages.entry(agent_id).or_default().push(user_msg);
+        self.dispatch_guard.set_origin(agent_id, origin);
+
+        let labs_map: HashMap<Uuid, Lab> = self.labs.iter().map(|l| (l.id, l.clone())).collect();
+        let linked_dirs = resolve_linked_dirs(lab.id, &labs_map, &self.links);
+
+        // Overseers see feedback on their last actions and a fresh snapshot
+        // before the request; the stored chat message keeps the raw prompt.
+        // The knowledge pack rides on a per-turn copy of the system prompt.
+        let mut agent = agent;
+        // A slash command must reach the CLI first in the prompt or it is not
+        // expanded, so it goes out unchanged; pending feedback waits for the
+        // next normal turn, and `agy` skips its persona/reminder prefix too.
+        let catalog = self.slash_catalogs.get(&agent_id);
+        let raw_prompt = sends_prompt_unchanged(&agent, &prompt, catalog);
+        let prompt = if raw_prompt {
+            prompt
+        } else if agent.is_overseer() {
+            let feedback = self
+                .pending_feedback
+                .remove(&agent_id)
+                .unwrap_or_default()
+                .join("\n");
+            let snapshot = self.overseer_snapshot(&agent);
+            crate::overseer::knowledge::compose_overseer_prompt(&feedback, &snapshot, &prompt)
+        } else {
+            // A worker sees the result of its last report (e.g. rejected
+            // because its Lab has no overseer) before the request.
+            let feedback = self
+                .pending_feedback
+                .remove(&agent_id)
+                .unwrap_or_default()
+                .join("\n");
+            if feedback.trim().is_empty() {
+                prompt
+            } else {
+                format!("[Agent Lab feedback]\n{}\n\n{prompt}", feedback.trim())
+            }
+        };
+        let worker_ctx =
+            crate::overseer::knowledge::WorkerContext::for_agent(&agent, &self.labs, &self.agents);
+        let worker_reminder = worker_ctx
+            .as_ref()
+            .map(crate::overseer::knowledge::worker_reminder);
+        let memories = self.memories_for(agent_id);
+        agent.system_prompt = crate::overseer::knowledge::effective_system_prompt(
+            &agent,
+            &self.custom_presets,
+            worker_ctx.as_ref(),
+            memories,
+        );
+        let behavior_reminder =
+            crate::overseer::knowledge::active_behavior_reminder(&agent, &self.custom_presets);
+        let has_session = agent.session_id.as_deref().is_some_and(|s| !s.is_empty());
+        let force_system_prompt = if agent.provider == crate::model::Provider::Agy {
+            let was_pending = self.agy_persona_pending.contains(&agent_id);
+            let (force, pending) = agy_persona_step(
+                raw_prompt,
+                has_session,
+                !agent.system_prompt.trim().is_empty(),
+                was_pending,
+            );
+            if pending != was_pending {
+                self.set_agy_persona_pending(agent_id, pending);
+            }
+            force
+        } else {
+            false
+        };
+
+        let browser_mcp = (agent.browser_access == BrowserAccess::Attach)
+            .then(|| self.app_settings.browser_mcp_raw());
+
+        self.runtime.send(RuntimeCommand::SendPrompt {
+            req: Box::new(TurnRequest {
+                agent,
+                lab,
+                linked_dirs,
+                prompt,
+                permission_override,
+                timeout_secs: None,
+                is_workflow: false,
+                behavior_reminder,
+                worker_reminder,
+                raw_prompt,
+                force_system_prompt,
+                auto_compact_window: None,
+                browser_mcp,
+            }),
+        });
+    }
+
+    /// Starts one folder scan of an agent's skills and commands.
+    pub(super) fn request_slash_scan(&mut self, agent_id: Uuid) {
+        if self.slash_scans.contains_key(&agent_id) {
+            return;
+        }
+        let Some(agent) = self.agents.iter().find(|a| a.id == agent_id) else {
+            return;
+        };
+        let Some(lab) = self.labs.iter().find(|l| l.id == agent.lab_id) else {
+            return;
+        };
+        self.last_slash_scan_id += 1;
+        let scan_id = self.last_slash_scan_id;
+        self.slash_scans.insert(agent_id, scan_id);
+        self.runtime.send(RuntimeCommand::ScanSlashCommands {
+            agent_id,
+            provider: agent.provider,
+            lab_root: lab.root_path.clone(),
+            scan_id,
+        });
+    }
+
+    /// Updates the persona-owed flag in memory and in the store.
+    pub(super) fn set_agy_persona_pending(&mut self, agent_id: Uuid, pending: bool) {
+        if pending {
+            self.agy_persona_pending.insert(agent_id);
+        } else {
+            self.agy_persona_pending.remove(&agent_id);
+        }
+        log_db(
+            "save agy persona flag",
+            self.store.set_agy_persona_pending(agent_id, pending),
+        );
+    }
+}

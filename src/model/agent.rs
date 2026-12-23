@@ -163,10 +163,6 @@ impl BrowserAccess {
             _ => BrowserAccess::Off,
         }
     }
-
-    pub fn is_attached(&self) -> bool {
-        matches!(self, BrowserAccess::Attach)
-    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
