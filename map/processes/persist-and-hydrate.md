@@ -22,13 +22,13 @@ Write-through persistence on every mutation eliminates "unsaved changes" state a
 
 ## Steps
 
-1. `main()` resolves DB path via `ProjectDirs::from("dev", "agent-lab", "AgentLab")` -> `data_local_dir()/agent_lab.db` (fallback `.agent_lab.db`) and calls `Store::open(&db_path)` (`src/main.rs:16-20`).
-2. `Store::init_schema` enables `PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;` and ensures all 8 tables and 2 indexes exist, then applies pending `MIGRATIONS` tracked by `PRAGMA user_version` (`src/db/store.rs:51-154`, `841-870`).
-3. `Store::bootstrap_if_empty(cwd)` checks `labs`; if empty, creates `"Main Lab"` plus `Nova` (`Agy`) and `Forge` (`Claude`) (`src/main.rs:22-27`, `src/db/store.rs:162-183`).
-3b. `Store::ensure_overseers(data_local_dir()/overseer)` makes sure the Command Lab, its Environment Overseer and (once, while the v5 backfill key is set) every Lab's Lab Overseer exist (`src/main.rs:36`, `src/db/store.rs:924`).
-4. `main()` reads `app_settings["scheduler_enabled"]`, calls `resync_cron_next_runs` so saved future cron runs follow the current local time zone (before the runtime, whose first scheduler tick is immediate), clones `Store` into `spawn_runtime`, and passes `Store` into `AgentLabApp::new` (`src/main.rs:42-74`).
+1. `main()` resolves DB path via `ProjectDirs::from("dev", "agent-lab", "AgentLab")` -> `data_local_dir()/agent_lab.db` (fallback `.agent_lab.db`) and calls `Store::open(&db_path)` (`src/main.rs`).
+2. `Store::init_schema` enables `PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;` and ensures all 10 tables and 3 indexes exist, then applies pending `MIGRATIONS` tracked by `PRAGMA user_version` (`src/db/store.rs`).
+3. `Store::bootstrap_if_empty(cwd)` checks `labs`; if empty, creates `"Main Lab"` plus `Nova` (`Agy`) and `Forge` (`Claude`) (`src/main.rs`, `src/db/store.rs`).
+3b. `Store::ensure_overseers(data_local_dir()/overseer)` makes sure the Command Lab, its Environment Overseer and (once, while the v5 backfill key is set) every Lab's Lab Overseer exist (`src/main.rs`, `src/db/store.rs`).
+4. `main()` reads `app_settings["scheduler_enabled"]`, calls `resync_cron_next_runs` so saved future cron runs follow the current local time zone (before the runtime, whose first scheduler tick is immediate), clones `Store` into `spawn_runtime`, and passes `Store` into `AgentLabApp::new` (`src/main.rs`).
 5. `AgentLabApp::new` hydrates all labs, links, agents, workflows, usage stats, last 40 workflow runs, last 100 messages per agent, and unexpired `app_settings["claude_rate_limits_json"]` (`src/app.rs`).
-6. During execution, **UI thread** writes labs (including drag/resize release), links, agent configs/deletes, user & finalized assistant messages, workflows, `scheduler_enabled`, and `claude_rate_limits_json` (`src/app.rs` and its child modules), while **Tokio thread** writes `session_id`, `usage_stats`, `workflows` (`last_run_at`/`next_run_at`), and `workflow_runs` (`src/runtime/manager.rs:114`, `152`, `164`; `src/runtime/scheduler.rs:144`, `172`, `245`, `253`, `270`, `287`, `307`, `313`).
+6. During execution, **UI thread** writes labs (including drag/resize release), links, agent configs/deletes, user & finalized assistant messages, workflows, `scheduler_enabled`, and `claude_rate_limits_json` (`src/app.rs` and its child modules), while **Tokio thread** writes `session_id`, `usage_stats`, `workflows` (`last_run_at`/`next_run_at`), and `workflow_runs` (`TurnRunner::run_turn` in `src/runtime/manager.rs`; `execute_workflow`, `claim_due_workflows` and `resync_cron_next_runs` in `src/runtime/scheduler.rs`).
 
 ## If you change this
 

@@ -10,6 +10,7 @@ Walkable edit graph of the `agent-lab` Rust codebase: what the nouns are, how th
 | [objects/CONTEXT.md](objects/CONTEXT.md) | Noun cards grouped by edit domain (`workspace/`, `agents/`, `runtime/`, `ui/`) |
 | [processes/_index.md](processes/_index.md) | Verb cards for end-to-end runtime movements |
 | [effects/CONTEXT.md](effects/CONTEXT.md) | Change-impact index: which cards to open before an edit |
+| [effects/invariants.md](effects/invariants.md) | Cross-cutting rules that break silently, and outside boundaries |
 | [_meta/schema.md](_meta/schema.md) | Closed node types (`object`, `process`) and frontmatter contract |
 | `_templates/` | Blank starters (`object.md`, `process.md`) |
 | `_tools/` | `index.py` (rebuilds `_index.md`), `links.py` (verifies all relative links) |

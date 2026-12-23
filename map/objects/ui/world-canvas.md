@@ -33,7 +33,7 @@ Custom painting via `egui::Painter` over world-to-screen camera math (`CanvasCam
 
 - **owns:** `CanvasCamera`, `CanvasInteraction`, custom `Painter` geometry
 - **owned-by:** [app-shell.md](app-shell.md) (`CentralPanel` in `AgentLabApp::update`)
-- **joins:** [station-and-world-sim.md](../workspace/station-and-world-sim.md) (`compute_lab_stations`, `WorldSim`), [lab-link-and-conduit.md](../workspace/lab-link-and-conduit.md) (`derive_effective_conduits`, `HandoffPacket`), [panels-and-windows.md](panels-and-windows.md) (`theme.rs` colors)
+- **joins:** [station-and-world-sim.md](../workspace/station-and-world-sim.md) (`compute_lab_stations`, `WorldSim`), [lab-link-and-conduit.md](../workspace/lab-link-and-conduit.md) (`derive_effective_conduits`, `HandoffPacket`), [theme-and-settings.md](theme-and-settings.md) (`theme.rs` colors)
 - **looks-like-but-is-not:** Station layout coordinates are computed in `src/sim/world.rs`, not here; `canvas.rs` only transforms them through `CanvasCamera`.
 
 ## If you change this

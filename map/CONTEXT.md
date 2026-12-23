@@ -20,8 +20,8 @@ How to read, use, and keep the Agent Lab system map truthful.
 
 ## Source of truth & verification
 
-- `src/` and `tests/` are always the source of truth; the map cites them (`path:line`) and never duplicates implementation essays.
-- `status: verified` requires `verified_date` and source citations. `verified_ref` records the commit SHA the card was checked against, or `working-tree` when it was checked against uncommitted changes. Line citations were last re-verified against source on 2026-12-14.
+- `src/` and `tests/` are always the source of truth; the map cites them (symbol + file) and never duplicates implementation essays.
+- `status: verified` requires `verified_date` and source citations. `verified_ref` records the commit SHA the card was checked against, or `working-tree` when it was checked against uncommitted changes. Citations were last checked against source on 2026-12-23.
 - Never hand-edit `_index.md` files. Rebuild with:
   `python3 -I map/_tools/index.py map/objects/workspace map/objects/agents map/objects/runtime map/objects/ui map/processes`
 - Verify all links from the repository root with:
