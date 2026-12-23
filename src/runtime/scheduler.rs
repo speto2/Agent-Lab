@@ -11,8 +11,8 @@ use uuid::Uuid;
 
 use crate::db::Store;
 use crate::model::{
-    AgentConfig, BrowserAccess, Lab, LabLink, PermissionMode, RunStatus, StepRun, Workflow,
-    WorkflowRun, WorkflowTrigger,
+    AgentConfig, BrowserAccess, Lab, LabLink, RunStatus, StepRun, Workflow, WorkflowRun,
+    WorkflowTrigger,
 };
 use crate::runtime::protocol::{RuntimeEvent, TurnOutcome, TurnRequest};
 use crate::ui::theme::{AppSettings, APP_SETTINGS_KEY};
@@ -491,13 +491,5 @@ pub fn resync_cron_next_runs(store: &Store, now: DateTime<Utc>) {
         if let Err(e) = store.upsert_workflow(&wf) {
             tracing::error!("Failed to save the resynced schedule of '{}': {e}", wf.name);
         }
-    }
-}
-
-/// Helper to suggest a safe default permission mode for unattended workflow steps.
-pub fn recommended_workflow_permission(mode: PermissionMode) -> PermissionMode {
-    match mode {
-        PermissionMode::AcceptEdits => PermissionMode::Auto,
-        other => other,
     }
 }

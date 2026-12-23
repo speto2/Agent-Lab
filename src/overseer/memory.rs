@@ -1,7 +1,7 @@
 //! Overseer memory policy: pure functions for normalization, deduplication,
 //! caps, expiry and snapshot/worker rendering.
 
-use chrono::{DateTime, Local, NaiveDate, Utc};
+use chrono::{Local, NaiveDate};
 use std::fmt::Write;
 
 use crate::model::MemoryEntry;
@@ -153,11 +153,6 @@ pub fn check_replace(
     Ok(note)
 }
 
-/// True if `entry` is unlocked and older than `ttl_days` relative to `now`.
-pub fn expired(entry: &MemoryEntry, now: DateTime<Utc>, ttl_days: i64) -> bool {
-    !entry.locked && (now - entry.updated_at) > chrono::Duration::days(ttl_days)
-}
-
 /// Renders the structured Memory section for an overseer snapshot, capped at
 /// [`SNAPSHOT_MEMORY_MAX_BYTES`].
 pub fn render_for_snapshot(entries: &[MemoryEntry], auto_prune: bool) -> String {
@@ -263,7 +258,7 @@ pub fn format_worker_notes(entries: &[MemoryEntry]) -> Option<String> {
 mod tests {
     use super::*;
     use crate::model::MemorySource;
-    use chrono::Duration;
+    use chrono::{Duration, Utc};
     use uuid::Uuid;
 
     fn entry(id: i64, note: &str, locked: bool, days_ago: i64) -> MemoryEntry {
@@ -383,26 +378,6 @@ mod tests {
         // 167 bytes -> total 2561 (over budget, rejected).
         let err = check_replace(&near_cap, 50, &format!("t-{}", "c".repeat(165))).unwrap_err();
         assert!(err.contains("budget full"), "{err}");
-    }
-
-    #[test]
-    fn expired_respects_lock_and_ttl() {
-        let now = Utc::now();
-        assert!(expired(
-            &entry(1, "old", false, MEMORY_TTL_DAYS + 1),
-            now,
-            MEMORY_TTL_DAYS
-        ));
-        assert!(!expired(
-            &entry(2, "locked old", true, MEMORY_TTL_DAYS + 10),
-            now,
-            MEMORY_TTL_DAYS
-        ));
-        assert!(!expired(
-            &entry(3, "fresh", false, MEMORY_TTL_DAYS - 1),
-            now,
-            MEMORY_TTL_DAYS
-        ));
     }
 
     #[test]

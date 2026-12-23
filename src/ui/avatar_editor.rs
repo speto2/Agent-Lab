@@ -5,7 +5,7 @@ use eframe::egui::{
 use std::collections::HashMap;
 use std::hash::Hash;
 
-use crate::model::AvatarImage;
+use crate::model::{AvatarImage, AvatarShape};
 use crate::ui::{color_wheel, theme};
 
 const TEXTURE_CACHE_ID: &str = "agent_lab_avatar_textures";
@@ -74,6 +74,52 @@ pub fn paint_circular_avatar_image(
         egui::epaint::RectShape::filled(rect, radius, Color32::WHITE)
             .with_texture(tex.id(), full_uv),
     );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn paint_avatar_shape(
+    painter: &egui::Painter,
+    shape: AvatarShape,
+    center: Pos2,
+    radius: f32,
+    square_side: f32,
+    square_corner: CornerRadius,
+    fill: Color32,
+    stroke: Stroke,
+) {
+    match shape {
+        AvatarShape::Circle => {
+            painter.circle_filled(center, radius, fill);
+            painter.circle_stroke(center, radius, stroke);
+        }
+        AvatarShape::RoundedSquare => {
+            let r = Rect::from_center_size(center, Vec2::splat(square_side));
+            painter.rect_filled(r, square_corner, fill);
+            painter.rect_stroke(r, square_corner, stroke, egui::StrokeKind::Inside);
+        }
+        AvatarShape::Hexagon => {
+            let pts: Vec<Pos2> = (0..6)
+                .map(|i| {
+                    let a = (i as f32) * std::f32::consts::TAU / 6.0 - std::f32::consts::FRAC_PI_6;
+                    Pos2::new(
+                        center.x + a.cos() * radius * 1.08,
+                        center.y + a.sin() * radius * 1.08,
+                    )
+                })
+                .collect();
+            painter.add(egui::Shape::convex_polygon(pts, fill, stroke));
+        }
+        AvatarShape::Diamond => {
+            let r = radius * 1.15;
+            let pts = vec![
+                Pos2::new(center.x, center.y - r),
+                Pos2::new(center.x + r, center.y),
+                Pos2::new(center.x, center.y + r),
+                Pos2::new(center.x - r, center.y),
+            ];
+            painter.add(egui::Shape::convex_polygon(pts, fill, stroke));
+        }
+    }
 }
 
 pub fn show_avatar_color_row(ui: &mut egui::Ui, id_salt: impl Hash, color: &mut [u8; 3]) -> bool {

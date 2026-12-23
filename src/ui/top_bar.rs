@@ -208,13 +208,7 @@ pub fn show_top_bar(
                                 for rl in &active_rls {
                                     let rem = rl.remaining_percent();
                                     let used = rl.used_percent();
-                                    let col = if rem > 35.0 {
-                                        pal.color_running
-                                    } else if rem > 15.0 {
-                                        pal.color_warn
-                                    } else {
-                                        pal.color_error
-                                    };
+                                    let col = theme::quota_bar_color(rem, &pal);
                                     ui.horizontal(|ui| {
                                         ui.label(
                                             RichText::new(format!("{:.0}% used", used))
@@ -285,13 +279,7 @@ pub fn show_top_bar(
                                 for b in &g.buckets {
                                     let rem = b.remaining_percent();
                                     let used = b.used_percent();
-                                    let col = if rem > 35.0 {
-                                        pal.color_running
-                                    } else if rem > 15.0 {
-                                        pal.color_warn
-                                    } else {
-                                        pal.color_error
-                                    };
+                                    let col = theme::quota_bar_color(rem, &pal);
                                     ui.horizontal(|ui| {
                                         ui.label(
                                             RichText::new(format!("{:.0}% used", used))

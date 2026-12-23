@@ -393,7 +393,6 @@ impl Fx {
                 auto_watch_default: &mut self.auto_watch,
                 theme: &mut self.theme,
                 custom_presets: &[],
-                command_root: &self.root,
             },
             &mut self.guard,
         )

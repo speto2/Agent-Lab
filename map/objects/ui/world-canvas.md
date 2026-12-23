@@ -19,10 +19,11 @@ Custom painting via `egui::Painter` over world-to-screen camera math (`CanvasCam
 
 ## Shape
 
-- `CanvasCamera` (`src/ui/canvas.rs:14-82`): `pan: Vec2`, `zoom: f32`; `world_to_screen`, `screen_to_world`, `fit_labs` (`zoom.clamp(0.45, 1.35)`), `focus_lab` (`zoom = 1.05`).
-- `CanvasInteraction` (`src/ui/canvas.rs:94-98`): tracks `dragging_lab`, `resizing_lab`, and `last_viewport: Option<Rect>` (used by `Fit View` and `FocusLab`).
-- `CanvasAction` (`src/ui/canvas.rs:85-91`): `OpenAgent`, `OpenAddAgent`, `OpenEditLab`, `LabMovedOrResized`, `OpenConnectLabs` (note: `OpenConnectLabs` is declared in the enum and handled in `src/app.rs:1534`, though currently only triggered from the top bar).
-- Paint pipeline in `show_world_canvas` (`src/ui/canvas.rs:101-625`): (1) void-black background & calibrated terminal-green grid (`32px` minor, 4x major, optional `+` major-intersection reticles) + scroll zoom -> (2) `derive_effective_conduits` bezier cables with directional pulse on `WorkflowHandoff` -> (3) Lab rooms (header `+ Agent`/`Edit` buttons, corner registration brackets, stations including the 5-slot tool bay with `ToolBrowser` tooltip `"Live Browser (Chrome CDP)"`, faint ring guide circle, live usage edges, sub-agent orbit satellites via `src/ui/sub_agents.rs` `draw_sub_agent_orbits`, geometric avatars at fixed ring/center slots with status halos & pills, resize enforcing a minimum of `380x290` or `ring_min_lab_size` for the Lab's ring, whichever is larger) -> (4) `HandoffPacket` glowing orbs along cubic beziers -> (5) clickable bottom-right `172x112` minimap -> (6) bottom-left HUD plate & pointer tooltips.
+- `CanvasCamera` (`src/ui/canvas.rs`): `pan: Vec2`, `zoom: f32`; `world_to_screen`, `screen_to_world`, `fit_labs` (`zoom.clamp(0.45, 1.35)`), `focus_lab` (`zoom = 1.05`).
+- `CanvasInteraction` (`src/ui/canvas.rs`): tracks `dragging_lab`, `resizing_lab`, and `last_viewport: Option<Rect>` (used by `Fit View` and `FocusLab`).
+- `CanvasAction` (`src/ui/canvas.rs`): `OpenAgent`, `OpenAddAgent`, `OpenEditLab`, `LabMovedOrResized`, `ToggleLabCollapsed`. The Connect Labs dialog opens from the top bar (`TopBarAction`), not from the canvas.
+- Modules: `src/ui/canvas.rs` holds the camera, hit testing and `show_world_canvas`. Child modules draw the parts: `station.rs`, `avatar.rs`, `conduit.rs`, `hud.rs` (grid, minimap, HUD) and `lab_card.rs` (pills, activity strip, collapsed body), all in `src/ui/canvas/`.
+- Paint pipeline in `show_world_canvas` (`src/ui/canvas.rs`): (1) void-black background & calibrated terminal-green grid (`32px` minor, 4x major, optional `+` major-intersection reticles) + scroll zoom -> (2) `derive_effective_conduits` bezier cables with directional pulse on `WorkflowHandoff` -> (3) Lab rooms (header `+ Agent`/`Edit` buttons, corner registration brackets, stations including the 5-slot tool bay with `ToolBrowser` tooltip `"Live Browser (Chrome CDP)"`, faint ring guide circle, live usage edges, sub-agent orbit satellites via `src/ui/sub_agents.rs` `draw_sub_agent_orbits`, geometric avatars at fixed ring/center slots with status halos & pills, resize enforcing a minimum of `380x290` or `ring_min_lab_size` for the Lab's ring, whichever is larger) -> (4) `HandoffPacket` glowing orbs along cubic beziers -> (5) clickable bottom-right `172x112` minimap -> (6) bottom-left HUD plate & pointer tooltips.
 - Command Lab: accent-coloured frame, `COMMAND` header pill, `N to approve` pill (`CanvasTelemetry::pending_approvals`, click opens the Environment Overseer). There is no console station; the EO sits at the ring center. `draw_conduit` takes `in_flight` (a packet on that Lab pair) to dim or pulse Overseer conduits.
 - Overseers & custom avatars: `draw_agent_avatar` paints a circular textured avatar image via `avatar_editor::avatar_texture` when `AgentConfig.avatar_image` is set (replacing body color, shape, and eyes; falling back to the geometric shape if decoding fails), and uses `avatar_editor::avatar_eye_color` for legible eyes on dark custom colors when no image is set. Overseer amber rings, crown outlines, provider mini-badges, status outlines, halos, selection rings, nameplates, and pills always remain drawn on top (`src/ui/canvas.rs`). While `Lab::effective_auto_watch(CanvasTelemetry::auto_watch_default)` is on, faint dashed watch lines run from the LO to each busy worker (`src/ui/canvas.rs`). Same-Lab packets (LO -> worker `SendTask`) take the arc path from avatar to avatar.
 - Attention pills & halos: `show_world_canvas` aggregates per-actor pending counts once per frame from `CanvasTelemetry::action_log` and passes `AgentStatus::attention(pending)` into `draw_agent_avatar`. Agents needing user attention (`NeedsApproval`, `Error`, or an `Idle` overseer with pending actions) render a red pulsing halo (`pal.color_error`) and a red tinted floating pill (`Needs Approval`, `Error`, or `N to approve`) with a thicker `1.5px` border; red pills remain visible below `0.55` zoom at a smaller font size, while busy agents keep their normal busy pill.
@@ -32,7 +33,7 @@ Custom painting via `egui::Painter` over world-to-screen camera math (`CanvasCam
 
 - **owns:** `CanvasCamera`, `CanvasInteraction`, custom `Painter` geometry
 - **owned-by:** [app-shell.md](app-shell.md) (`CentralPanel` in `AgentLabApp::update`)
-- **joins:** [station-and-world-sim.md](../workspace/station-and-world-sim.md) (`compute_lab_stations`, `find_station_anchor`, `WorldSim`), [lab-link-and-conduit.md](../workspace/lab-link-and-conduit.md) (`derive_effective_conduits`, `HandoffPacket`), [panels-and-windows.md](panels-and-windows.md) (`theme.rs` colors)
+- **joins:** [station-and-world-sim.md](../workspace/station-and-world-sim.md) (`compute_lab_stations`, `WorldSim`), [lab-link-and-conduit.md](../workspace/lab-link-and-conduit.md) (`derive_effective_conduits`, `HandoffPacket`), [panels-and-windows.md](panels-and-windows.md) (`theme.rs` colors)
 - **looks-like-but-is-not:** Station layout coordinates are computed in `src/sim/world.rs`, not here; `canvas.rs` only transforms them through `CanvasCamera`.
 
 ## If you change this
@@ -44,7 +45,7 @@ Custom painting via `egui::Painter` over world-to-screen camera math (`CanvasCam
 
 | Surface | Role |
 |---|---|
-| `AgentLabApp::update` (`src/app.rs:1321-1888`) | invokes `show_world_canvas` and persists `LabMovedOrResized` |
+| `AgentLabApp::update` (`src/app.rs`) | invokes `show_world_canvas` and persists `LabMovedOrResized` |
 | `sim/world.rs` | supplies `StationLayout`, `EffectiveConduit`, `AgentSimState`, `HandoffPacket` |
 
 ## See

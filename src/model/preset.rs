@@ -29,13 +29,6 @@ impl PresetKind {
             PresetKind::Personality => "Personality",
         }
     }
-
-    pub fn plural_label(&self) -> &'static str {
-        match self {
-            PresetKind::Role => "Roles",
-            PresetKind::Personality => "Personalities",
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

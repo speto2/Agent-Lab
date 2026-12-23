@@ -7,7 +7,6 @@
 //! single-owner rule holds: background tasks never run it.
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
 use std::time::Instant;
 use uuid::Uuid;
 
@@ -42,8 +41,6 @@ pub struct OverseerWorld<'a> {
     pub theme: &'a mut ThemeConfig,
     /// User-created Role & Personality presets (built-ins are always available).
     pub custom_presets: &'a [BehaviorPreset],
-    /// Command Lab folder (memory files).
-    pub command_root: &'a Path,
 }
 
 /// What happened to one action.

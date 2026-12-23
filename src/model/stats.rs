@@ -76,12 +76,6 @@ impl AgentUsageStats {
             self.last_context_tokens = usage.context_tokens;
         }
     }
-
-    pub fn total_tokens(&self) -> u64 {
-        self.input_tokens
-            .saturating_add(self.output_tokens)
-            .saturating_add(self.thinking_tokens)
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

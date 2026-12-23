@@ -28,7 +28,7 @@ The CLIs (`claude -p`, `agy`) have no IPC back into the app. Their final text is
     - Workers get Role/Personality + custom instructions, then `worker_pack(WorkerContext)` when `worker` is `Some`, then `## Notes from the user (keep in mind)` from `memories` (capped at `WORKER_NOTES_MAX_BYTES` = 2 KB, newest kept). `WorkerContext::for_agent(agent, labs, agents)` builds it; only headless chat turns (`start_turn`) pass it. Workflow steps and `start_terminal` pass `None`, because the app does not parse those replies; workflow steps load `memories` from `Store`.
     - `worker_reminder(ctx)` is a one-line version that `start_turn` prepends as `[Agent Lab]` to resumed `agy` worker turns (agy sees the system prompt only on a conversation's first turn).
   - `compose_overseer_prompt` prefixes `[Agent Lab feedback]` (if any) and `[Agent Lab snapshot]` to `[Request]`.
-- **Memory policy** (`src/overseer/memory.rs`): pure functions for `normalize_note` (collapse whitespace, strip leading `YYYY-MM-DD` date prefixes), `is_duplicate`, `check_remember`, `check_replace`, `expired`, `render_for_snapshot`, and `format_worker_notes`. Limits: `MAX_NOTE_CHARS` = 300 (`MAX_USER_NOTE_CHARS` = 2000 for user edits), `SOFT_NOTES` = 15, `HARD_NOTES` = 25, `UNLOCKED_BUDGET_BYTES` = 2560, `LOCKED_WARN_BYTES` = 1536, `MEMORY_TTL_DAYS` = 45, `MAX_REMEMBER_PER_REPLY` = 2, `SNAPSHOT_MEMORY_MAX_BYTES` = 4096, `WORKER_NOTES_MAX_BYTES` = 2048. Caps count unlocked notes only; locked notes belong to the user and are immune to overseer edits/deletes and TTL expiry.
+- **Memory policy** (`src/overseer/memory.rs`): pure functions for `normalize_note` (collapse whitespace, strip leading `YYYY-MM-DD` date prefixes), `is_duplicate`, `check_remember`, `check_replace`, `render_for_snapshot`, and `format_worker_notes`. Limits: `MAX_NOTE_CHARS` = 300 (`MAX_USER_NOTE_CHARS` = 2000 for user edits), `SOFT_NOTES` = 15, `HARD_NOTES` = 25, `UNLOCKED_BUDGET_BYTES` = 2560, `LOCKED_WARN_BYTES` = 1536, `MEMORY_TTL_DAYS` = 45, `MAX_REMEMBER_PER_REPLY` = 2, `SNAPSHOT_MEMORY_MAX_BYTES` = 4096, `WORKER_NOTES_MAX_BYTES` = 2048. Caps count unlocked notes only; locked notes belong to the user and are immune to overseer edits/deletes and TTL expiry.
 - **Snapshots** (`src/overseer/snapshot.rs`):
   - `build_env_snapshot` emits the structured Memory section first (so `cap_snapshot` never truncates it in large environments), then every Lab, agent (kind, provider, permission, status, last message), link, workflow, scheduler, theme, and auto-watch default.
   - `build_lab_snapshot` covers one Lab header, then the structured Memory section, then that Lab's agents.
@@ -36,7 +36,7 @@ The CLIs (`claude -p`, `agy`) have no IPC back into the app. Their final text is
 - **Protocol** (`src/overseer/actions.rs`):
   - `OverseerAction` is a `#[serde(tag = "action")]` enum with `CreateLab`, `EditLab`, `DeleteLab`, `CreateAgent`, `EditAgent`, `DeleteAgent`, `LinkLabs`, `UnlinkLabs`, `SendTask`, `CreateWorkflow`, `TriggerWorkflow`, `SetScheduler`, `SetTheme`, `SetAutoWatch`, `Remember`, `ForgetMemory`, `ReplaceMemory`, and `ReportToOverseer`.
   - `parse_actions` (`:206`) reads every block, whether it holds one object or an array. Bad JSON, unknown actions, missing fields and unclosed fences become error strings. It skips other fences and never panics.
-  - `final_reply` (`:194`) slices the text after the byte offset where the last tool call started. The app records that offset in `reply_offsets` on `ToolStarted` (`src/app.rs:598`), so blocks quoted earlier in a turn never run.
+  - `final_reply` (`:194`) slices the text after the byte offset where the last tool call started. The app records that offset in `reply_offsets` on `ToolStarted` (`src/app/events.rs`), so blocks quoted earlier in a turn never run.
 - **Executor** (`src/overseer/executor.rs`): `process_reply` parses replies of any known agent; unknown agents are ignored. `execute_action` (`:155`) checks scope, then resolves names, then validates, then checks for destructive actions, then applies them.
   - **Scope:**
     - The EO can do everything except change the Command Lab or itself, and it cannot use `ReportToOverseer`.
@@ -51,17 +51,17 @@ The CLIs (`claude -p`, `agy`) have no IPC back into the app. Their final text is
   - A user turn is depth 0. Each dispatch is the sender's depth + 1.
   - A dispatch is rejected when the depth would exceed `guard.max_depth()` (default 10), or after `MAX_TASKS_PER_MINUTE` (10) tasks per overseer.
   - A task is never sent back to its sender, or to a busy, approval-waiting or terminal-open target.
-  - The origin is taken on `TurnCompleted` / `TurnFailed` (`src/app.rs:716`, `760`).
-- **App side** (`src/app.rs`):
-  - `handle_overseer_reply` runs `process_reply` for every non-workflow `TurnCompleted` (overseers and workers), posts one `System` summary message (`Overseer actions:` or, for workers, `Agent Lab actions:`), appends the feedback lines to `pending_feedback` (prepended to the next turn), logs the entries, and calls `apply_overseer_effects` (`:424`).
-  - A `Dispatch` becomes `start_turn` (`:1041`) with the prompt `[Task from <overseer>]` and the origin set.
+  - The origin is taken on `TurnCompleted` / `TurnFailed` (`src/app/events.rs`).
+- **App side** (`src/app/overseer.rs`, `src/app/events.rs`, `src/app/turns.rs`):
+  - `handle_overseer_reply` runs `process_reply` for every non-workflow `TurnCompleted` (overseers and workers), posts one `System` summary message (`Overseer actions:` or, for workers, `Agent Lab actions:`), appends the feedback lines to `pending_feedback` (prepended to the next turn), logs the entries, and calls `apply_overseer_effects`.
+  - A `Dispatch` becomes `start_turn` with the prompt `[Task from <overseer>]` and the origin set.
   - A `Report` posts to the receiver's transcript and feedback. It does **not** start an EO turn. A report to an LO also calls `note_watch_event(.., WatchKind::WorkerReport(summary), depth)`, so an LO with auto-watch on wakes for it.
   - Workers also read their `pending_feedback` (e.g. a rejected report) as an `[Agent Lab feedback]` prefix on their next chat turn.
   - `SetTheme` sets `theme_dirty` and `theme_reapply`, which `update()` applies with `ctx`.
   - `forget_agent` clears the guard, feedback, offsets and log entries of a deleted agent.
 - **Action log** (`src/overseer/log.rs`): `ActionLogEntry` (`:40`, with `ActionStatus` and `LogTarget`) lives in memory only (`push_entries` keeps pending entries and caps the log at 300). Pending items do not survive a restart.
-- **Approval** (`AgentLabApp::resolve_pending_action`, `src/app.rs:365`): **Approve** calls `execute_action(.., approved = true)`, which re-resolves the action, so a target deleted meanwhile is rejected and never applied. **Reject** marks the entry rejected. Both post a `System` line and feed it back to the overseer's next turn. The pending count shows on the top bar (`N to approve`) and on the Command Lab header pill (`CanvasTelemetry::pending_approvals`). The global auto-watch default is toggled in the Command Lab's Lab dialog, and per-Lab overrides in each Standard Lab's dialog.
-- **Auto-watch** (`src/overseer/watch.rs`, app side `note_watch_event` `src/app.rs:945`, `poll_auto_watch` `src/app.rs:973`):
+- **Approval** (`AgentLabApp::resolve_pending_action`, `src/app/overseer.rs`): **Approve** calls `execute_action(.., approved = true)`, which re-resolves the action, so a target deleted meanwhile is rejected and never applied. **Reject** marks the entry rejected. Both post a `System` line and feed it back to the overseer's next turn. The pending count shows on the top bar (`N to approve`) and on the Command Lab header pill (`CanvasTelemetry::pending_approvals`). The global auto-watch default is toggled in the Command Lab's Lab dialog, and per-Lab overrides in each Standard Lab's dialog.
+- **Auto-watch** (`src/overseer/watch.rs`, app side `note_watch_event` `src/app/overseer.rs`, `poll_auto_watch` `src/app/overseer.rs`):
   - **Triggers.** An event is queued for a Lab's overseer in four cases:
     - a worker's turn fails (`TurnFailed`, except `Turn cancelled by user`);
     - a worker starts waiting for approval (the first move into `NeedsApproval`, not repeats);
@@ -78,7 +78,7 @@ The CLIs (`claude -p`, `agy`) have no IPC back into the app. Their final text is
 ## Connected
 
 - **owns:** `src/overseer/*`, the Command Lab folder files (`CLAUDE.md`, `SKILL.md`)
-- **owned-by:** `AgentLabApp` (fields `pending_feedback`, `dispatch_guard`, `reply_offsets`, `action_log`, `agent_memories`, `last_memory_prune`, `overseer_root`, `auto_watch_default`)
+- **owned-by:** `AgentLabApp` (fields `pending_feedback`, `dispatch_guard`, `reply_offsets`, `action_log`, `agent_memories`, `last_memory_prune`, `auto_watch_default`)
 - **joins:** [agent.md](../agents/agent.md) (`AgentKind`), [lab.md](../workspace/lab.md) (`LabKind`, Command Lab), [sqlite-store.md](sqlite-store.md) (`ensure_overseers`, protected deletes), [app-shell.md](../ui/app-shell.md) (event drain), [workflow.md](workflow.md) (`CreateWorkflow`/`TriggerWorkflow`)
 - **looks-like-but-is-not:** not an MCP server or tool. Overseers have no tools beyond their CLI's own; action blocks are plain text that the app interprets after the turn.
 

@@ -11,9 +11,9 @@
    - Outer radius is capped at `RING_MAX_RADIUS` (170.0) in large Labs so usage lines to side columns stay short, but never below `required_ring_radius(n)` so avatars maintain `RING_SPACING` clearance.
 2. **Live usage edges (`agent_live_edges`, `CHIP_FADE_SECS`):**
    - Activity chips emit live usage edges to laid-out stations with `glow = 1.0` while active, fading linearly to `0.0` over `CHIP_FADE_SECS` (12s) before pruning. Chips whose station is not laid out (e.g., skills past the 3-tile rack or folders past the column limit) are skipped.
-3. **Station resolution (`resolve_station`, `find_station_anchor`):**
+3. **Station resolution (`resolve_station`):**
    - Matches exact `StationKind` first, then case-insensitive partial MCP name match (either direction) or exact case-insensitive skill name match.
-   - `find_station_anchor` falls back to the first station of the same family, then to the Lab center.
+   - A target with no laid-out station resolves to `None` and draws no edge.
 
 ## Consequences
 
