@@ -4,7 +4,7 @@ mod remote;
 mod terminals;
 mod turns;
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use eframe::egui;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -265,6 +265,7 @@ pub struct AgentLabApp {
     statuses: HashMap<Uuid, AgentStatus>,
     messages: HashMap<Uuid, Vec<ChatMessage>>,
     activities: HashMap<Uuid, Vec<ActivityEntry>>,
+    status_times: HashMap<Uuid, DateTime<Utc>>,
     usage_stats: HashMap<Uuid, AgentUsageStats>,
     workflows: Vec<Workflow>,
     runs: Vec<WorkflowRun>,
@@ -443,6 +444,7 @@ impl AgentLabApp {
             statuses,
             messages,
             activities: HashMap::new(),
+            status_times: HashMap::new(),
             usage_stats,
             workflows,
             runs,
@@ -536,6 +538,7 @@ impl AgentLabApp {
         self.messages.remove(&agent_id);
         self.statuses.remove(&agent_id);
         self.activities.remove(&agent_id);
+        self.status_times.remove(&agent_id);
         self.usage_stats.remove(&agent_id);
         self.sim.agents.remove(&agent_id);
         self.sim.agent_chips.remove(&agent_id);

@@ -5,23 +5,37 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use agent_lab::remote::auth::Secret;
+use agent_lab::remote::auth::{PairedDevice, Secret};
 use agent_lab::remote::server::{router, RemoteServer, MAX_BODY_BYTES};
 use agent_lab::remote::view::Overview;
 use agent_lab::remote::{
     PermissionChoice, Refusal, RemoteAction, RemoteBridge, RemoteCommand, RemoteError, RemoteInbox,
-    RemoteReply, REPLY_TIMEOUT, REQUEST_QUEUE,
+    RemoteReply, REPLY_TIMEOUT, REQUEST_QUEUE, STRANGER_QUEUE,
 };
 use axum::body::Body;
 use axum::http::{header, Request, StatusCode};
 use axum::response::Response;
+use tokio::sync::watch;
 use tower::ServiceExt;
 use uuid::Uuid;
 
 const SHORT_TIMEOUT: Duration = Duration::from_millis(50);
 
 fn bridge(timeout: Duration) -> (RemoteBridge, RemoteInbox) {
-    RemoteBridge::new(timeout, || {})
+    RemoteBridge::new(timeout, watch::channel(Vec::new()).1, || {})
+}
+
+fn bridge_with_a_paired_device(timeout: Duration) -> (RemoteBridge, RemoteInbox, RemoteCommand) {
+    let (device, token) = PairedDevice::pair("Phone", chrono::Utc::now());
+    let (bridge, inbox) = RemoteBridge::new(timeout, watch::channel(vec![device]).1, || {});
+    (bridge, inbox, overview_as(token))
+}
+
+fn overview_as(token: Secret) -> RemoteCommand {
+    RemoteCommand::Authorized {
+        token,
+        action: RemoteAction::Overview { seen: None },
+    }
 }
 
 fn answer_next(inbox: RemoteInbox) -> JoinHandle<RemoteCommand> {
@@ -112,14 +126,57 @@ async fn abandoned_requests_do_not_hide_one_that_still_waits() {
 
 #[tokio::test]
 async fn full_queue_times_out_instead_of_growing() {
-    let (bridge, inbox) = bridge(Duration::from_millis(1));
-    for _ in 0..REQUEST_QUEUE {
+    let (bridge, inbox, overview) = bridge_with_a_paired_device(Duration::from_millis(1));
+    for _ in 0..=STRANGER_QUEUE {
         assert!(bridge.call(RemoteCommand::Ping).await.is_err());
     }
-    assert_eq!(inbox.queued(), REQUEST_QUEUE);
+    assert_eq!(inbox.queued(), STRANGER_QUEUE);
 
-    assert!(bridge.call(RemoteCommand::Ping).await.is_err());
-    assert_eq!(inbox.queued(), REQUEST_QUEUE);
+    for _ in 0..=REQUEST_QUEUE {
+        assert!(bridge.call(overview.clone()).await.is_err());
+    }
+    assert_eq!(inbox.queued(), STRANGER_QUEUE + REQUEST_QUEUE);
+}
+
+async fn wait_for_queued(inbox: &RemoteInbox, count: usize) {
+    let reached = async {
+        while inbox.queued() < count {
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), reached)
+        .await
+        .expect("the requests must be queued");
+}
+
+#[tokio::test]
+async fn strangers_cannot_hold_up_a_paired_device() {
+    let strangers = [
+        RemoteCommand::Ping,
+        RemoteCommand::Pair {
+            code: Secret::new("GUESS"),
+            device: "Stranger".to_string(),
+        },
+        overview_as(Secret::new("made up")),
+    ];
+    for stranger in strangers {
+        let (bridge, mut inbox, overview) = bridge_with_a_paired_device(Duration::from_secs(60));
+        let spawn_call = |command: RemoteCommand| {
+            let bridge = bridge.clone();
+            tokio::spawn(async move { bridge.call(command).await })
+        };
+        for _ in 0..2 * REQUEST_QUEUE {
+            spawn_call(stranger.clone());
+        }
+        wait_for_queued(&inbox, STRANGER_QUEUE).await;
+        let phone = spawn_call(overview.clone());
+        wait_for_queued(&inbox, STRANGER_QUEUE + 1).await;
+
+        let first = inbox.next_waiting().expect("something is queued");
+        assert_eq!(first.command, overview, "behind {stranger:?}");
+        first.answer(RemoteReply::Unchanged);
+        assert_eq!(phone.await.unwrap().unwrap(), RemoteReply::Unchanged);
+    }
 }
 
 #[tokio::test]
@@ -137,9 +194,10 @@ async fn closed_app_side_answers_504_without_waiting() {
 async fn app_is_woken_once_per_queued_request() {
     let wakes = Arc::new(AtomicUsize::new(0));
     let counter = wakes.clone();
-    let (bridge, _inbox) = RemoteBridge::new(SHORT_TIMEOUT, move || {
-        counter.fetch_add(1, Ordering::SeqCst);
-    });
+    let (bridge, _inbox) =
+        RemoteBridge::new(SHORT_TIMEOUT, watch::channel(Vec::new()).1, move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        });
 
     let _ = bridge.call(RemoteCommand::Ping).await;
     let _ = bridge.call(RemoteCommand::Ping).await;

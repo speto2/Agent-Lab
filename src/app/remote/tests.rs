@@ -105,7 +105,11 @@ fn applying_a_port_marks_the_settings_for_saving() {
 fn drain_answers_every_waiting_ping() {
     let mut app = app();
     enable(&mut app, 0);
-    let (bridge, inbox) = RemoteBridge::new(Duration::from_secs(5), || {});
+    let (bridge, inbox) = RemoteBridge::new(
+        Duration::from_secs(5),
+        app.remote.devices.subscribe(),
+        || {},
+    );
     app.remote.session.as_mut().unwrap().inbox = inbox;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -331,7 +335,7 @@ fn unknown_token_gets_nothing_and_changes_nothing() {
 fn removed_device_is_cut_off_and_the_others_keep_working() {
     let mut b = bench();
     let laptop = pair(&mut b.app, "Laptop");
-    let phone_id = b.app.remote.devices[0].id;
+    let phone_id = b.app.remote.devices.borrow()[0].id;
 
     b.app.remove_remote_device(phone_id);
 
@@ -356,7 +360,7 @@ fn paired_devices_survive_a_restart_without_storing_the_token() {
     assert!(!raw.contains(b.token.expose()));
 
     let reloaded = RemoteAccess::load(&b.app.store);
-    assert_eq!(reloaded.devices, b.app.remote.devices);
+    assert_eq!(*reloaded.devices.borrow(), *b.app.remote.devices.borrow());
     assert!(reloaded.device_error.is_none());
 }
 
@@ -366,7 +370,7 @@ fn unreadable_device_list_is_reported() {
     store.set_setting(DEVICE_TOKENS_KEY, "not json").unwrap();
 
     let loaded = RemoteAccess::load(&store);
-    assert!(loaded.devices.is_empty());
+    assert!(loaded.devices.borrow().is_empty());
     assert!(loaded.device_error.is_some());
 }
 
@@ -384,7 +388,7 @@ fn pairing_code_works_once() {
         refused(try_pair(&mut b.app, code, "Again")),
         Refusal::WrongCode
     );
-    assert_eq!(b.app.remote.devices.len(), 2);
+    assert_eq!(b.app.remote.devices.borrow().len(), 2);
 }
 
 #[test]
@@ -433,7 +437,7 @@ fn switching_remote_access_off_voids_the_code_but_keeps_the_devices() {
     b.app.sync_remote_access(&egui::Context::default());
 
     assert!(b.app.remote.pairing.is_none());
-    assert_eq!(b.app.remote.devices.len(), 1);
+    assert_eq!(b.app.remote.devices.borrow().len(), 1);
 }
 
 #[test]
@@ -554,7 +558,12 @@ fn message_version_follows_text_and_tool_changes() {
         })
         .unwrap();
     b.app.drain_runtime_events();
-    assert_ne!(b.message_version(), finished);
+    let written = b.message_version();
+    assert_ne!(written, finished);
+
+    let last = b.app.messages.get_mut(&agent_id).unwrap().last_mut();
+    last.unwrap().content = "Gone".to_string();
+    assert_ne!(b.message_version(), written);
 }
 
 #[test]
@@ -969,6 +978,32 @@ fn old_screen_cannot_approve_the_same_request_blocked_again() {
         Refusal::StaleRequest
     );
     assert!(b.sent_prompts().is_empty());
+}
+
+#[test]
+fn a_busy_activity_log_does_not_change_the_block_on_screen() {
+    let mut b = bench();
+    b.events
+        .send(RuntimeEvent::PermissionBlocked {
+            agent_id: b.agent_id,
+            reason: "needs shell".to_string(),
+            pending_prompt: "run it".to_string(),
+        })
+        .unwrap();
+    b.app.drain_runtime_events();
+    let before = b.overview().stalls;
+    let shown = b.block("needs shell", "run it");
+
+    for n in 0..200 {
+        b.app
+            .push_activity(b.agent_id, "REMOTE", format!("entry {n}"), None);
+    }
+
+    assert_eq!(b.overview().stalls, before);
+    assert!(matches!(
+        b.permission(PermissionChoice::Once, &shown),
+        RemoteReply::Done(_)
+    ));
 }
 
 fn http(port: u16, request: String) -> String {

@@ -36,13 +36,13 @@ impl AgentLabApp {
             CodeCheck::TooManyAttempts => return Err(Refusal::TooManyAttempts),
         }
         let (device, token) = PairedDevice::pair(name, now);
-        let mut devices = self.remote.devices.clone();
+        let mut devices = self.remote.devices.borrow().clone();
         devices.push(device);
         if let Err(e) = save_devices(&self.store, &devices) {
             tracing::error!("Failed to save a paired device: {e}");
             return Err(Refusal::DeviceNotSaved);
         }
-        self.remote.devices = devices;
+        self.remote.devices.send_replace(devices);
         self.remote.pairing = None;
         self.remote.device_error = None;
         tracing::info!("A remote device was paired");
@@ -54,7 +54,7 @@ impl AgentLabApp {
         token: &Secret,
         action: &RemoteAction,
     ) -> Result<RemoteReply, Refusal> {
-        let device = find_device(&self.remote.devices, token)
+        let device = find_device(&self.remote.devices.borrow(), token)
             .map(|d| d.name.clone())
             .ok_or(Refusal::NotPaired)?;
         match action {

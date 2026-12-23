@@ -5,6 +5,7 @@ mod tests;
 
 use chrono::Utc;
 use eframe::egui;
+use tokio::sync::watch;
 use uuid::Uuid;
 
 use super::AgentLabApp;
@@ -13,13 +14,14 @@ use crate::remote::auth::{PairedDevice, PairingCode, DEVICE_TOKENS_KEY};
 use crate::remote::server::RemoteServer;
 use crate::remote::{
     RemoteBridge, RemoteError, RemoteInbox, RemoteStatus, REPLY_TIMEOUT, REQUEST_QUEUE,
+    STRANGER_QUEUE,
 };
 
 #[derive(Default)]
 pub(super) struct RemoteAccess {
     requested_port: Option<u16>,
     session: Option<RemoteSession>,
-    devices: Vec<PairedDevice>,
+    devices: watch::Sender<Vec<PairedDevice>>,
     pairing: Option<PairingCode>,
     device_error: Option<String>,
 }
@@ -46,7 +48,7 @@ impl RemoteAccess {
             }
         };
         Self {
-            devices,
+            devices: watch::Sender::new(devices),
             device_error,
             ..Self::default()
         }
@@ -65,9 +67,14 @@ struct RemoteSession {
 }
 
 impl RemoteSession {
-    fn start(port: u16, ctx: &egui::Context) -> Result<Self, RemoteError> {
+    fn start(
+        port: u16,
+        devices: watch::Receiver<Vec<PairedDevice>>,
+        ctx: &egui::Context,
+    ) -> Result<Self, RemoteError> {
         let ctx = ctx.clone();
-        let (bridge, inbox) = RemoteBridge::new(REPLY_TIMEOUT, move || ctx.request_repaint());
+        let (bridge, inbox) =
+            RemoteBridge::new(REPLY_TIMEOUT, devices, move || ctx.request_repaint());
         let server = RemoteServer::start(port, bridge)?;
         Ok(Self { server, inbox })
     }
@@ -94,7 +101,7 @@ impl AgentLabApp {
     }
 
     fn start_remote_session(&mut self, port: u16, ctx: &egui::Context) -> RemoteStatus {
-        match RemoteSession::start(port, ctx) {
+        match RemoteSession::start(port, self.remote.devices.subscribe(), ctx) {
             Ok(session) => {
                 let port = session.server.local_addr().port();
                 tracing::info!(port, "Remote access is on");
@@ -116,7 +123,7 @@ impl AgentLabApp {
     }
 
     pub(super) fn drain_remote_requests(&mut self) {
-        for _ in 0..REQUEST_QUEUE {
+        for _ in 0..REQUEST_QUEUE + STRANGER_QUEUE {
             let Some(request) = self
                 .remote
                 .session
@@ -135,8 +142,11 @@ impl AgentLabApp {
     }
 
     pub(super) fn remove_remote_device(&mut self, id: Uuid) {
-        self.remote.devices.retain(|d| d.id != id);
-        self.remote.device_error = match save_devices(&self.store, &self.remote.devices) {
+        self.remote
+            .devices
+            .send_modify(|devices| devices.retain(|d| d.id != id));
+        let saved = save_devices(&self.store, &self.remote.devices.borrow());
+        self.remote.device_error = match saved {
             Ok(()) => None,
             Err(e) => {
                 tracing::error!("Failed to save paired devices after a removal: {e}");
@@ -147,7 +157,7 @@ impl AgentLabApp {
 
     pub(super) fn refresh_remote_panel(&mut self) {
         let panel = &mut self.settings_panel_state;
-        panel.remote_devices = self.remote.devices.clone();
+        panel.remote_devices = self.remote.devices.borrow().clone();
         panel.remote_device_error = self.remote.device_error.clone();
         panel.remote_pairing = self
             .remote

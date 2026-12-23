@@ -552,9 +552,13 @@ impl AgentLabApp {
         detail: String,
         station: Option<crate::model::StationKind>,
     ) {
+        let now = Utc::now();
+        if matches!(kind, "STATUS" | "APPROVAL") {
+            self.status_times.insert(agent_id, now);
+        }
         let log = self.activities.entry(agent_id).or_default();
         log.push(ActivityEntry {
-            timestamp: Utc::now(),
+            timestamp: now,
             kind: kind.to_string(),
             detail,
             station,

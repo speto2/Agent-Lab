@@ -112,8 +112,11 @@ impl PairingCode {
         if self.is_locked() {
             return CodeCheck::TooManyAttempts;
         }
+        if !self.is_live(now) {
+            return CodeCheck::Wrong;
+        }
         let given = given.expose().trim().to_ascii_uppercase();
-        if self.is_live(now) && sha256_hex(&[&given]) == sha256_hex(&[self.code.expose()]) {
+        if sha256_hex(&[&given]) == sha256_hex(&[self.code.expose()]) {
             return CodeCheck::Accepted;
         }
         self.wrong_codes += 1;
@@ -216,6 +219,18 @@ mod tests {
 
         assert!(pairing.is_locked());
         assert_eq!(pairing.check(&code, now), CodeCheck::TooManyAttempts);
+    }
+
+    #[test]
+    fn tries_on_an_expired_code_do_not_lock_it() {
+        let now = Utc::now();
+        let mut pairing = PairingCode::generate(now);
+        let code = pairing.code().clone();
+        let late = pairing.expires_at();
+        for _ in 0..=MAX_WRONG_CODES {
+            assert_eq!(pairing.check(&code, late), CodeCheck::Wrong);
+        }
+        assert_eq!(pairing.status(late), PairingStatus::Expired);
     }
 
     #[test]

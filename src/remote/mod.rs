@@ -6,15 +6,16 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use serde::Deserialize;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::timeout;
 use uuid::Uuid;
 
-use auth::Secret;
+use auth::{find_device, PairedDevice, Secret};
 use view::{MessageView, Overview};
 
 pub const DEFAULT_REMOTE_PORT: u16 = 47_600;
 pub const REQUEST_QUEUE: usize = 64;
+pub const STRANGER_QUEUE: usize = 8;
 pub const REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, thiserror::Error)]
@@ -155,7 +156,9 @@ impl RemoteRequest {
 
 #[derive(Clone)]
 pub struct RemoteBridge {
-    requests: mpsc::Sender<RemoteRequest>,
+    paired: mpsc::Sender<RemoteRequest>,
+    strangers: mpsc::Sender<RemoteRequest>,
+    devices: watch::Receiver<Vec<PairedDevice>>,
     reply_timeout: Duration,
     wake_app: Arc<dyn Fn() + Send + Sync>,
 }
@@ -163,26 +166,43 @@ pub struct RemoteBridge {
 impl RemoteBridge {
     pub fn new(
         reply_timeout: Duration,
+        devices: watch::Receiver<Vec<PairedDevice>>,
         wake_app: impl Fn() + Send + Sync + 'static,
     ) -> (Self, RemoteInbox) {
-        let (requests, receiver) = mpsc::channel(REQUEST_QUEUE);
+        let (paired, paired_inbox) = mpsc::channel(REQUEST_QUEUE);
+        let (strangers, stranger_inbox) = mpsc::channel(STRANGER_QUEUE);
         let bridge = Self {
-            requests,
+            paired,
+            strangers,
+            devices,
             reply_timeout,
             wake_app: Arc::new(wake_app),
         };
         let inbox = RemoteInbox {
-            receiver,
+            paired: paired_inbox,
+            strangers: stranger_inbox,
             reply_timeout,
         };
         (bridge, inbox)
     }
 
+    fn queue_for(&self, command: &RemoteCommand) -> &mpsc::Sender<RemoteRequest> {
+        match command {
+            RemoteCommand::Authorized { token, .. }
+                if find_device(&self.devices.borrow(), token).is_some() =>
+            {
+                &self.paired
+            }
+            _ => &self.strangers,
+        }
+    }
+
     pub async fn call(&self, command: RemoteCommand) -> Result<RemoteReply, NoAnswer> {
         let queued_at = SystemTime::now();
+        let queue = self.queue_for(&command);
         let round_trip = async {
             let (reply, answer) = oneshot::channel();
-            self.requests
+            queue
                 .send(RemoteRequest {
                     command,
                     queued_at,
@@ -200,22 +220,25 @@ impl RemoteBridge {
 }
 
 pub struct RemoteInbox {
-    receiver: mpsc::Receiver<RemoteRequest>,
+    paired: mpsc::Receiver<RemoteRequest>,
+    strangers: mpsc::Receiver<RemoteRequest>,
     reply_timeout: Duration,
 }
 
 impl RemoteInbox {
     pub fn next_waiting(&mut self) -> Option<RemoteRequest> {
-        while let Ok(request) = self.receiver.try_recv() {
-            if request.is_waiting(self.reply_timeout) {
-                return Some(request);
+        for queue in [&mut self.paired, &mut self.strangers] {
+            while let Ok(request) = queue.try_recv() {
+                if request.is_waiting(self.reply_timeout) {
+                    return Some(request);
+                }
             }
         }
         None
     }
 
     pub fn queued(&self) -> usize {
-        self.receiver.len()
+        self.paired.len() + self.strangers.len()
     }
 }
 
@@ -226,7 +249,7 @@ mod tests {
     fn queue_at(bridge: &RemoteBridge, queued_at: SystemTime) -> oneshot::Receiver<RemoteReply> {
         let (reply, answer) = oneshot::channel();
         bridge
-            .requests
+            .strangers
             .try_send(RemoteRequest {
                 command: RemoteCommand::Ping,
                 queued_at,
@@ -238,7 +261,8 @@ mod tests {
 
     #[test]
     fn request_queued_before_a_suspend_is_dropped_after_resume() {
-        let (bridge, mut inbox) = RemoteBridge::new(REPLY_TIMEOUT, || {});
+        let (bridge, mut inbox) =
+            RemoteBridge::new(REPLY_TIMEOUT, watch::channel(Vec::new()).1, || {});
         let before_suspend = SystemTime::now() - Duration::from_secs(3600);
         let _still_open = queue_at(&bridge, before_suspend);
         assert!(inbox.next_waiting().is_none());

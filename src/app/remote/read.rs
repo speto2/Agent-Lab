@@ -25,12 +25,7 @@ impl AgentLabApp {
     }
 
     fn status_changed_at(&self, agent_id: Uuid) -> Option<DateTime<Utc>> {
-        self.activities
-            .get(&agent_id)?
-            .iter()
-            .rev()
-            .find(|e| e.kind == "STATUS" || e.kind == "APPROVAL")
-            .map(|e| e.timestamp)
+        self.status_times.get(&agent_id).copied()
     }
 
     pub(super) fn remote_overview(&self, seen: Option<&str>) -> RemoteReply {

@@ -118,10 +118,11 @@ pub fn messages_version(messages: &[ChatMessage]) -> String {
     messages.len().hash(&mut hasher);
     for message in last_messages(messages) {
         message.id.hash(&mut hasher);
-        message.content.len().hash(&mut hasher);
+        message.content.hash(&mut hasher);
         message.streaming.hash(&mut hasher);
         for call in &message.tool_calls {
             call.id.hash(&mut hasher);
+            call.name.hash(&mut hasher);
             call.summary.hash(&mut hasher);
             std::mem::discriminant(&call.status).hash(&mut hasher);
         }
