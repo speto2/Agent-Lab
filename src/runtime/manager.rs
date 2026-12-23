@@ -127,7 +127,17 @@ pub struct RuntimeHandle {
 impl RuntimeHandle {
     #[cfg(test)]
     pub fn for_test() -> (Self, mpsc::UnboundedSender<RuntimeEvent>) {
-        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let (handle, event_tx, _commands) = Self::for_test_with_commands();
+        (handle, event_tx)
+    }
+
+    #[cfg(test)]
+    pub fn for_test_with_commands() -> (
+        Self,
+        mpsc::UnboundedSender<RuntimeEvent>,
+        mpsc::UnboundedReceiver<RuntimeCommand>,
+    ) {
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         (
             Self {
@@ -137,6 +147,7 @@ impl RuntimeHandle {
                 browser_frame_slot: crate::runtime::cdp::LatestBrowserFrameSlot::new(),
             },
             event_tx,
+            cmd_rx,
         )
     }
 

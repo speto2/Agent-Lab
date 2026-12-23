@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="dark">
+  <title>Agent Lab</title>
+  <link rel="stylesheet" href="/app.css">
+  <script src="/app.js" type="module"></script>
+</head>
+<body>
+  <header class="bar">
+    <a id="back" class="button" href="#/" hidden>Back</a>
+    <h1 id="title">Agent Lab</h1>
+    <a id="approvals-link" class="button" href="#/approvals" hidden>Approvals</a>
+  </header>
+  <p id="connection" role="status" hidden></p>
+  <p id="notice" role="status" hidden></p>
+
+  <main>
+    <section id="pair-view" hidden>
+      <form id="pair-form">
+        <p>On the PC, open Settings, then Remote, and create a pairing code.</p>
+        <label for="pair-code">Pairing code</label>
+        <input id="pair-code" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" maxlength="12" required>
+        <label for="pair-device">Name of this device</label>
+        <input id="pair-device" autocomplete="off" maxlength="40" required>
+        <button class="primary">Pair</button>
+      </form>
+    </section>
+
+    <section id="list-view" hidden>
+      <div id="stalls"></div>
+      <div id="agents"></div>
+    </section>
+
+    <section id="approvals-view" hidden>
+      <div id="approvals"></div>
+    </section>
+
+    <section id="chat-view" hidden>
+      <p id="chat-status" role="status"></p>
+      <div id="chat-stalls"></div>
+      <div id="messages"></div>
+    </section>
+  </main>
+
+  <form id="composer" hidden>
+    <label class="visually-hidden" for="message">Message</label>
+    <textarea id="message" rows="2" placeholder="Message"></textarea>
+    <button id="send" class="primary">Send</button>
+    <button id="stop" type="button" class="danger" hidden>Stop</button>
+  </form>
+</body>
+</html>

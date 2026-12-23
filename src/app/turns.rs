@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use uuid::Uuid;
 
 use super::{agy_persona_step, log_db, sends_prompt_unchanged, AgentLabApp};
-use crate::model::{BrowserAccess, ChatMessage, Lab, MessageRole, PermissionMode};
+use crate::model::{AgentStatus, BrowserAccess, ChatMessage, Lab, MessageRole, PermissionMode};
 use crate::runtime::scheduler::resolve_linked_dirs;
 use crate::runtime::{RuntimeCommand, TurnRequest};
 
@@ -142,6 +142,18 @@ impl AgentLabApp {
                 browser_mcp,
             }),
         });
+    }
+
+    pub(super) fn switch_permission_mode(&mut self, agent_id: Uuid, mode: PermissionMode) {
+        if let Some(a) = self.agents.iter_mut().find(|a| a.id == agent_id) {
+            a.permission_mode = mode;
+            log_db("save agent", self.store.upsert_agent(a));
+        }
+        self.dismiss_approval(agent_id);
+    }
+
+    pub(super) fn dismiss_approval(&mut self, agent_id: Uuid) {
+        self.statuses.insert(agent_id, AgentStatus::Idle);
     }
 
     /// Starts one folder scan of an agent's skills and commands.

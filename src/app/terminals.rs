@@ -17,6 +17,10 @@ impl AgentLabApp {
             .is_some_and(|t| !t.has_exited())
     }
 
+    pub(super) fn terminal_blocks_turns(&self, agent_id: Uuid) -> bool {
+        self.terminals.contains_key(&agent_id) && !self.terminal_exit_seen.contains(&agent_id)
+    }
+
     /// Starts the agent's interactive CLI in a PTY, resuming its stored session.
     pub(super) fn start_terminal(&mut self, agent_id: Uuid, ctx: &egui::Context) {
         if self.terminals.contains_key(&agent_id) {

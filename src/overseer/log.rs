@@ -12,6 +12,8 @@ use crate::overseer::executor::{ActionOutcome, Effect};
 /// Most entries kept; the oldest non-pending ones are dropped first.
 pub const ACTION_LOG_CAP: usize = 300;
 
+pub const REJECTED_BY_USER: &str = "rejected by the user";
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum ActionStatus {
     Applied(String),

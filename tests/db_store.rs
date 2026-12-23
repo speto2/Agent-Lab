@@ -1115,6 +1115,8 @@ fn app_settings_old_json_loads_with_session_defaults() {
     assert_eq!(cfg.browser_cdp_host, "127.0.0.1");
     assert_eq!(cfg.browser_cdp_port, 4444);
     assert_eq!(cfg.browser_profile_dir, None);
+    assert!(!cfg.remote_enabled);
+    assert_eq!(cfg.remote_port, 47600);
 
     let mut disabled = cfg.clone();
     disabled.session_idle_reset_enabled = false;

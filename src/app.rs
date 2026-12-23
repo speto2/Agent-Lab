@@ -1,5 +1,6 @@
 mod events;
 mod overseer;
+mod remote;
 mod terminals;
 mod turns;
 
@@ -349,6 +350,7 @@ pub struct AgentLabApp {
     browser_watcher_paused: bool,
     in_flight_browser_tools: HashMap<Uuid, HashSet<String>>,
     browser_target_owners: HashMap<String, Uuid>,
+    remote: remote::RemoteAccess,
 }
 
 impl AgentLabApp {
@@ -429,6 +431,7 @@ impl AgentLabApp {
         });
         let mut dispatch_guard = crate::overseer::guard::DispatchGuard::default();
         dispatch_guard.set_max_depth(app_settings.max_chain_depth);
+        let remote = remote::RemoteAccess::load(&store);
 
         Self {
             store,
@@ -496,6 +499,7 @@ impl AgentLabApp {
             browser_watcher_paused: false,
             in_flight_browser_tools: HashMap::new(),
             browser_target_owners: HashMap::new(),
+            remote,
         }
     }
 
@@ -722,6 +726,8 @@ impl eframe::App for AgentLabApp {
         // 1. Drain background CLI / workflow / discovery events
         self.drain_runtime_events();
         self.poll_terminal_exits();
+        self.sync_remote_access(ctx);
+        self.drain_remote_requests();
         if self.theme_reapply {
             // Set by an overseer SetTheme action (no egui context in the drain).
             self.theme_reapply = false;
@@ -879,6 +885,7 @@ impl eframe::App for AgentLabApp {
 
         // 4b. Collapsible Right Settings Panel (must be added before CentralPanel)
         if self.settings_open {
+            self.refresh_remote_panel();
             let settings_actions = show_settings_panel(
                 ctx,
                 &mut self.settings_panel_state,
@@ -929,6 +936,9 @@ impl eframe::App for AgentLabApp {
                             self.store.set_auto_watch_default(on),
                         );
                     }
+                    SettingsPanelAction::ApplyRemotePort(port) => self.apply_remote_port(port),
+                    SettingsPanelAction::CreatePairingCode => self.create_pairing_code(),
+                    SettingsPanelAction::RemoveRemoteDevice(id) => self.remove_remote_device(id),
                     SettingsPanelAction::RegisterBrowserWithAgy => {
                         match self.app_settings.try_browser_mcp() {
                             Ok(mcp) => {
@@ -1151,14 +1161,10 @@ impl eframe::App for AgentLabApp {
                     self.request_slash_scan(agent_id);
                 }
                 AgentWindowAction::SwitchPermissionMode { agent_id, mode } => {
-                    if let Some(a) = self.agents.iter_mut().find(|a| a.id == agent_id) {
-                        a.permission_mode = mode;
-                        log_db("save agent", self.store.upsert_agent(a));
-                    }
-                    self.statuses.insert(agent_id, AgentStatus::Idle);
+                    self.switch_permission_mode(agent_id, mode);
                 }
                 AgentWindowAction::DismissApproval(agent_id) => {
-                    self.statuses.insert(agent_id, AgentStatus::Idle);
+                    self.dismiss_approval(agent_id);
                 }
                 AgentWindowAction::DeleteAgent(agent_id) => {
                     // A refused delete (e.g. the Environment Overseer) must not

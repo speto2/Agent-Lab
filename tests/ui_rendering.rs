@@ -3,6 +3,8 @@ use agent_lab::model::{
     AgentConfig, AgentStatus, AgentUsageStats, AgyQuotaSnapshot, ClaudeDailyActivity,
     ClaudeRateLimitWindow, ClaudeUsageSnapshot, Lab, Provider, QuotaBucket, QuotaGroup,
 };
+use agent_lab::remote::auth::{PairedDevice, PairingCode, PairingStatus};
+use agent_lab::remote::RemoteStatus;
 use agent_lab::sim::WorldSim;
 use agent_lab::ui::agent_window::{show_agent_window, AgentTab, AgentWindowState};
 use agent_lab::ui::canvas::{
@@ -3839,4 +3841,159 @@ fn image_picker_window_resizes_vertically_from_top_and_bottom_edges_without_drif
     }
 
     let _ = std::fs::remove_dir_all(&root);
+}
+
+fn remote_tab_texts(status: RemoteStatus, app_cfg: &mut AppSettings) -> String {
+    let panel_state = SettingsPanelState {
+        remote_status: status,
+        ..Default::default()
+    };
+    remote_panel_texts(panel_state, app_cfg)
+}
+
+fn remote_panel_texts(mut panel_state: SettingsPanelState, app_cfg: &mut AppSettings) -> String {
+    let ctx = egui::Context::default();
+    let mut theme_cfg = ThemeConfig::default();
+    theme::apply_all(&ctx, &theme_cfg, app_cfg);
+    panel_state.tab = SettingsTab::Remote;
+    let output = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 900.0),
+            )),
+            ..Default::default()
+        },
+        |ctx| {
+            let actions =
+                show_settings_panel(ctx, &mut panel_state, &mut theme_cfg, app_cfg, false, false);
+            assert!(actions.is_empty(), "got: {actions:?}");
+        },
+    );
+    rendered_texts(&output.shapes).join("\n")
+}
+
+#[test]
+fn remote_settings_tab_shows_switch_port_and_server_status() {
+    let _theme = theme_guard();
+    let mut app_cfg = AppSettings::default();
+
+    let off = remote_tab_texts(RemoteStatus::Off, &mut app_cfg);
+    assert!(off.contains("REMOTE ACCESS"), "got: {off}");
+    assert!(off.contains("47600"), "got: {off}");
+    assert!(off.contains("Apply"), "got: {off}");
+    assert!(off.contains("Off. No port is open."), "got: {off}");
+
+    app_cfg.remote_enabled = true;
+    let running = remote_tab_texts(RemoteStatus::Running(47600), &mut app_cfg);
+    assert!(
+        running.contains("Running on http://127.0.0.1:47600"),
+        "got: {running}"
+    );
+
+    let failed = remote_tab_texts(
+        RemoteStatus::Failed("Port 47600 is already in use".to_string()),
+        &mut app_cfg,
+    );
+    assert!(
+        failed.contains("Port 47600 is already in use"),
+        "got: {failed}"
+    );
+}
+
+#[test]
+fn unapplied_remote_port_is_forgotten_on_reset_and_close() {
+    let _theme = theme_guard();
+    for button in ["Reset All Defaults", "Done"] {
+        let ctx = egui::Context::default();
+        let mut theme_cfg = ThemeConfig::default();
+        let mut app_cfg = AppSettings::default();
+        theme::apply_all(&ctx, &theme_cfg, &app_cfg);
+        let mut panel_state = SettingsPanelState {
+            tab: SettingsTab::Remote,
+            remote_port_draft: Some(50_000),
+            ..Default::default()
+        };
+        let mut frame = |events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 900.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            ctx.run(input, |ctx| {
+                let _ = show_settings_panel(
+                    ctx,
+                    &mut panel_state,
+                    &mut theme_cfg,
+                    &mut app_cfg,
+                    false,
+                    false,
+                );
+            })
+        };
+        let _ = frame(Vec::new());
+        let output = frame(Vec::new());
+        let pos = output
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) if text.galley.text() == button => {
+                    Some(text.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no {button} button"));
+        let press = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::default(),
+        };
+        let _ = frame(vec![egui::Event::PointerMoved(pos)]);
+        let _ = frame(vec![press(true)]);
+        let _ = frame(vec![press(false)]);
+        assert_eq!(panel_state.remote_port_draft, None, "after {button}");
+    }
+}
+
+#[test]
+fn remote_settings_tab_shows_the_pairing_code_and_paired_devices() {
+    let _theme = theme_guard();
+    let mut app_cfg = AppSettings::default();
+    let now = chrono::Utc::now();
+    let pairing = PairingCode::generate(now);
+    let running = |remote_pairing| SettingsPanelState {
+        remote_status: RemoteStatus::Running(47600),
+        remote_pairing,
+        ..Default::default()
+    };
+
+    let idle = remote_panel_texts(running(None), &mut app_cfg);
+    assert!(idle.contains("Create pairing code"), "got: {idle}");
+    assert!(idle.contains("No paired devices"), "got: {idle}");
+
+    let ready = remote_panel_texts(running(Some(pairing.status(now))), &mut app_cfg);
+    assert!(ready.contains(pairing.code().expose()), "got: {ready}");
+
+    let locked = remote_panel_texts(running(Some(PairingStatus::Locked)), &mut app_cfg);
+    assert!(locked.contains("Too many wrong codes"), "got: {locked}");
+    let expired = remote_panel_texts(running(Some(PairingStatus::Expired)), &mut app_cfg);
+    assert!(expired.contains("expired"), "got: {expired}");
+
+    let devices = ["Phone", "Laptop"].map(|name| PairedDevice::pair(name, now).0);
+    let listed = remote_panel_texts(
+        SettingsPanelState {
+            remote_devices: devices.to_vec(),
+            remote_device_error: Some("Not saved".to_string()),
+            ..Default::default()
+        },
+        &mut app_cfg,
+    );
+    assert!(listed.contains("Phone") && listed.contains("Laptop"));
+    assert_eq!(listed.matches("Remove").count(), 2, "got: {listed}");
+    assert!(listed.contains("Not saved"), "got: {listed}");
+    assert!(!listed.contains(&devices[0].token_hash));
 }

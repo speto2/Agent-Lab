@@ -40,7 +40,7 @@ impl AgentLabApp {
     /// Approves (re-validates and applies) or rejects a pending overseer action.
     pub(super) fn resolve_pending_action(&mut self, entry_id: Uuid, approve: bool) {
         use crate::overseer::executor::{execute_action, ActionOutcome};
-        use crate::overseer::log::{target_of, ActionStatus};
+        use crate::overseer::log::{target_of, ActionStatus, REJECTED_BY_USER};
         let Some(idx) = self
             .action_log
             .iter()
@@ -63,7 +63,7 @@ impl AgentLabApp {
             })
         } else {
             (
-                ActionOutcome::Rejected("rejected by the user".to_string()),
+                ActionOutcome::Rejected(REJECTED_BY_USER.to_string()),
                 Vec::new(),
             )
         };
