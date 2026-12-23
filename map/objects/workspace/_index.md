@@ -3,4 +3,4 @@
 
 - [Lab Link and Conduit](lab-link-and-conduit.md) - Persisted LabLink edges versus derived EffectiveConduit beams and animated HandoffPackets (verified)
 - [Lab](lab.md) - Lab room on the 2D canvas, its workspace folders, and discovered MCP services (verified)
-- [Station and World Sim](station-and-world-sim.md) - Visual StationKind/StationLayout anchors inside each Lab the fixed center-plus-ring agent layout, and live usage edges (verified)
+- [Station and World Sim](station-and-world-sim.md) - Visual StationKind/StationLayout anchors inside each Lab, the fixed center-plus-ring agent layout, and live usage edges (verified)

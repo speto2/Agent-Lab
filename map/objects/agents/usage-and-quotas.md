@@ -20,9 +20,9 @@ Three distinct telemetry models: per-agent accumulated token stats (`AgentUsageS
 ## Shape
 
 - `TurnUsage` & `AgentUsageStats` (`src/model/stats.rs`): per-agent `input_tokens`, `output_tokens`, `thinking_tokens`, `cache_read_tokens`, `total_turns`, `total_tool_calls`, `total_duration_secs`, `last_active`, `last_context_tokens` (migration v9); `TurnUsage` adds `#[serde(default)]` `cache_creation_tokens` and per-call `context_tokens`; `record_turn()` saturating-adds every turn and updates `last_context_tokens` when `context_tokens > 0`.
-- `AgyQuotaSnapshot` -> `QuotaGroup` -> `QuotaBucket` (`src/model/stats.rs:77-112`): `remaining_fraction` guarded by `is_finite().clamp(0.0, 1.0)` to avoid NaN UI geometry.
-- `ModelOption` (`src/model/stats.rs:115-119`): discovered/selectable `(id, label, provider)`.
-- `ClaudeUsageSnapshot` (`src/model/stats.rs:121-188`): `prompts_today`, `sessions_today`, `prompts_7d`, `sessions_7d`, `recent_days: Vec<ClaudeDailyActivity>`, and `rate_limits: Vec<ClaudeRateLimitWindow>` (`active_rate_limits(now)` filters expired windows).
+- `AgyQuotaSnapshot` -> `QuotaGroup` -> `QuotaBucket` (`src/model/stats.rs`): `remaining_fraction` guarded by `is_finite().clamp(0.0, 1.0)` to avoid NaN UI geometry.
+- `ModelOption` (`src/model/stats.rs`): discovered/selectable `(id, label, provider)`.
+- `ClaudeUsageSnapshot` (`src/model/stats.rs`): `prompts_today`, `sessions_today`, `prompts_7d`, `sessions_7d`, `recent_days: Vec<ClaudeDailyActivity>`, and `rate_limits: Vec<ClaudeRateLimitWindow>` (`active_rate_limits(now)` filters expired windows).
 
 ## Connected to
 
@@ -33,7 +33,7 @@ Three distinct telemetry models: per-agent accumulated token stats (`AgentUsageS
 
 ## If you change this
 
-- **Hits:** [stream-protocol.md](../runtime/stream-protocol.md) (`parse_usage_obj`, `parse_agy_usage_json`, `parse_claude_stats_json_as_of`, `parse_claude_history_jsonl_as_of`, `parse_rate_limit_event`), [sqlite-store.md](../runtime/sqlite-store.md) (`usage_stats` table), [panels-and-windows.md](../ui/panels-and-windows.md) (`show_top_bar`, `show_usage_tab`), [app-shell.md](../ui/app-shell.md) (merging `ClaudeRateLimitObserved` into snapshot)
+- **Hits:** [stream-protocol.md](../runtime/stream-protocol.md) (`parse_usage_obj`, `parse_agy_usage_json`, `parse_claude_stats_json_as_of`, `parse_claude_history_jsonl_as_of`, `parse_rate_limit_event`), [sqlite-store.md](../runtime/sqlite-store.md) (`usage_stats` table), [top-bar-and-panels.md](../ui/top-bar-and-panels.md) (`show_top_bar`), [agent-window.md](../ui/agent-window.md) (`show_usage_tab`), [app-shell.md](../ui/app-shell.md) (merging `ClaudeRateLimitUpdated` into snapshot)
 - **Does not hit:** [station-and-world-sim.md](../workspace/station-and-world-sim.md) or [world-canvas.md](../ui/world-canvas.md) (canvas never reads usage structs)
 
 ## Surfaces

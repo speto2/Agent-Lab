@@ -11,7 +11,7 @@ entity: src/db/store.rs
 
 # SQLite Store
 
-Thread-safe persistence layer (`Store`) wrapping a `rusqlite::Connection` in `Arc<Mutex<Connection>>` against the XDG local data DB (`ProjectDirs::from("dev", "agent-lab", "AgentLab")` -> `~/.local/share/agentlab/agent_lab.db` on Linux, fallback `.agent_lab.db`, `src/main.rs:16-18`) or in-memory for tests.
+Thread-safe persistence layer (`Store`) wrapping a `rusqlite::Connection` in `Arc<Mutex<Connection>>` against the XDG local data DB (`ProjectDirs::from("dev", "agent-lab", "AgentLab")` -> `~/.local/share/agentlab/agent_lab.db` on Linux, fallback `.agent_lab.db`, `src/main.rs`) or in-memory for tests.
 
 ## Why this shape
 
@@ -19,8 +19,8 @@ Both the UI thread (`AgentLabApp`) and the background Tokio runtime (`TurnRunner
 
 ## Shape
 
-- Constructors (`src/db/store.rs:30-49`): `Store::open(path)` (creates parent dirs, runs `init_schema`) and `Store::open_in_memory()`.
-- Migrations (`src/db/store.rs:839-908`): after the baseline tables, `run_migrations(conn, MIGRATIONS)` applies each not-yet-applied entry in its own transaction and bumps `PRAGMA user_version`; `schema_version()` reads it. `MIGRATIONS[0]` is the v1 baseline (no-op); `MIGRATIONS[1]` (v2) adds nullable `workflows.lab_id`. `add_column_if_missing` is the idempotent `ALTER TABLE ... ADD COLUMN` helper. A DB newer than the build is left untouched with a warning.
+- Constructors (`src/db/store.rs`): `Store::open(path)` (creates parent dirs, runs `init_schema`) and `Store::open_in_memory()`.
+- Migrations (`src/db/store.rs`): after the baseline tables, `run_migrations(conn, MIGRATIONS)` applies each not-yet-applied entry in its own transaction and bumps `PRAGMA user_version`; `schema_version()` reads it. `MIGRATIONS[0]` is the v1 baseline (no-op); `MIGRATIONS[1]` (v2) adds nullable `workflows.lab_id`. `add_column_if_missing` is the idempotent `ALTER TABLE ... ADD COLUMN` helper. A DB newer than the build is left untouched with a warning.
 - Overseer & feature migrations: v4 `labs.kind TEXT NOT NULL DEFAULT 'standard'`, v5 `agents.kind TEXT NOT NULL DEFAULT 'worker'` + backfill-pending key, v6 `labs.auto_watch INTEGER` (NULL = global default), v7 `agent_presets` table + `agents.role_id` / `agents.personality_id`, v8 `agent_memories` table (indexed on `agent_id`) + `agents.memory_auto_prune INTEGER NOT NULL DEFAULT 1`, v9 `usage_stats.last_context_tokens INTEGER NOT NULL DEFAULT 0`, v10 `agents.browser_access TEXT NOT NULL DEFAULT 'off'`, v11 nullable `agents.avatar_image BLOB` (256×256 PNG bytes). `tests/db_store.rs` asserts `schema_version() == MIGRATIONS.len()`.
 - Schema: `PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;` and 10 tables:
   1. `labs` (room geometry + JSON `extra_dirs`, `accent_rgb`, `pinned_mcps`)
@@ -33,17 +33,17 @@ Both the UI thread (`AgentLabApp`) and the background Tokio runtime (`TurnRunner
   8. `app_settings` (key/value: `scheduler_enabled`, `claude_rate_limits_json`, `theme_config_json`)
   9. `agent_presets` (user-created custom Role & Personality presets; `delete_custom_preset` nulls out `agents.role_id`/`personality_id` in one transaction)
   10. `agent_memories` (per-agent notes: `id`, `agent_id`, `note`, `locked`, `source`, `created_at`, `updated_at`; indexed on `agent_id`). CRUD/maintenance: `list_memories`, `load_all_memories`, `get_memory`, `add_memory`, `add_memory_at`, `update_memory`, `set_memory_locked`, `delete_memories`, `prune_memories` (unlocked notes older than cutoff for agents with `memory_auto_prune = 1`), and idempotent `import_legacy_memory(root)` (renames imported files to `*.migrated`).
-- `bootstrap_if_empty(default_root)` (`src/db/store.rs:162-183`): seeds `"Main Lab"` with two starter agents (`Nova` on `Agy`, `Forge` on `Claude`) when `labs` is empty.
-- `ensure_overseers(overseer_root)` (`src/db/store.rs:924`), called from `main()` after `bootstrap_if_empty` (`src/main.rs:36`) and never from `init_schema`: keeps exactly one Command Lab (oldest kept, extras demoted to Standard; name and root forced to `data_local_dir()/overseer`, folder created; new one placed left of the Labs' bounding box) and exactly one Environment Overseer in it (extras demoted to Worker; missing one created as `claude` + `Plan`); keeps at most one Lab Overseer per Lab. **LO backfill rule:** migration v5 inserts `app_settings['overseer.lo_backfill_pending']` (`LO_BACKFILL_PENDING_KEY`, `src/db/store.rs:32`); only while that key exists does `ensure_overseers` give each Standard Lab without an LO one, then deletes the key. So existing Labs (and the fresh-install Main Lab) get an LO once, and an LO the user deletes later stays deleted. Settings key `overseer.auto_watch_default` (`AUTO_WATCH_DEFAULT_KEY`, default ON) via `auto_watch_default()` / `set_auto_watch_default()`.
-- Guards: `delete_lab` refuses the Command Lab and `delete_agent` refuses the EO with `DbError::Protected` (`src/db/store.rs:302`, `523`); the app's delete arms skip all in-memory cleanup when the store refuses (`AgentLabApp::forget_lab`, `src/app.rs`).
+- `bootstrap_if_empty(default_root)` (`src/db/store.rs`): seeds `"Main Lab"` with two starter agents (`Nova` on `Agy`, `Forge` on `Claude`) when `labs` is empty.
+- `ensure_overseers(overseer_root)` (`src/db/store.rs`), called from `main()` after `bootstrap_if_empty` (`src/main.rs`) and never from `init_schema`: keeps exactly one Command Lab (oldest kept, extras demoted to Standard; name and root forced to `data_local_dir()/overseer`, folder created; new one placed left of the Labs' bounding box) and exactly one Environment Overseer in it (extras demoted to Worker; missing one created as `claude` + `Plan`); keeps at most one Lab Overseer per Lab. **LO backfill rule:** migration v5 inserts `app_settings['overseer.lo_backfill_pending']` (`LO_BACKFILL_PENDING_KEY`, `src/db/store.rs`); only while that key exists does `ensure_overseers` give each Standard Lab without an LO one, then deletes the key. So existing Labs (and the fresh-install Main Lab) get an LO once, and an LO the user deletes later stays deleted. Settings key `overseer.auto_watch_default` (`AUTO_WATCH_DEFAULT_KEY`, default ON) via `auto_watch_default()` / `set_auto_watch_default()`.
+- Guards: `delete_lab` refuses the Command Lab and `delete_agent` refuses the EO with `DbError::Protected` (`src/db/store.rs`); the app's delete arms skip all in-memory cleanup when the store refuses (`AgentLabApp::forget_lab`, `src/app.rs`).
 - Note on deletion: `delete_agent()` deletes `messages`, `usage_stats`, `agent_memories`, and `agents`; `delete_lab()` deletes its agents' `messages`, `usage_stats`, and `agent_memories`, then `lab_links`, sets attached `workflows.lab_id` to NULL (workflows survive, unassigned), then deletes `agents` and `labs`. Both run in one transaction (tables do not declare SQL `FOREIGN KEY ... ON DELETE CASCADE`).
 
 ## Connected to
 
 - **owns:** All 10 SQLite tables in `~/.local/share/agentlab/agent_lab.db`
-- **owned-by:** Created in `main()` (`src/main.rs:8`), passed into `AgentLabApp::new` and cloned into `spawn_runtime`
+- **owned-by:** Created in `main()` (`src/main.rs`), passed into `AgentLabApp::new` and cloned into `spawn_runtime`
 - **joins:** Persists [lab.md](../workspace/lab.md), [lab-link-and-conduit.md](../workspace/lab-link-and-conduit.md), [agent.md](../agents/agent.md), [chat-and-activity.md](../agents/chat-and-activity.md), [usage-and-quotas.md](../agents/usage-and-quotas.md), [workflow.md](workflow.md)
-- **looks-like-but-is-not:** `AgyQuotaSnapshot`, `DiscoveredMcp`s, `ActivityEntry` logs, and `AgentSimState` are never stored here (note: `ClaudeRateLimitWindow`s *are* cached in `app_settings` under `claude_rate_limits_json`, `src/app.rs`, `320-331`).
+- **looks-like-but-is-not:** `AgyQuotaSnapshot`, `DiscoveredMcp`s, `ActivityEntry` logs, and `AgentSimState` are never stored here (note: `ClaudeRateLimitWindow`s *are* cached in `app_settings` under `claude_rate_limits_json`, `src/app.rs`).
 
 ## If you change this
 
@@ -54,7 +54,7 @@ Both the UI thread (`AgentLabApp`) and the background Tokio runtime (`TurnRunner
 
 | Surface | Role |
 |---|---|
-| `ProjectDirs` DB (`~/.local/share/agentlab/agent_lab.db` on Linux) | on-disk SQLite WAL database (`src/main.rs:16-20`) |
+| `ProjectDirs` DB (`~/.local/share/agentlab/agent_lab.db` on Linux) | on-disk SQLite WAL database (`src/main.rs`) |
 | `AgentLabApp` (`src/app.rs`) | loads initial state & writes UI mutations |
 | `TurnRunner` & `execute_workflow` | updates `session_id`, `usage_stats`, `workflows`, `workflow_runs` |
 

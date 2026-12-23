@@ -41,7 +41,8 @@ produces: [../objects/.../card.md]
 ## Card rules
 
 - File names: `kebab-case.md`. First `# ` heading names the card.
-- Every `object` card carries: one-sentence summary, **Why this shape**, **Shape** (with `path:line` citations), **Connected to** (`owns`, `owned-by`, `joins`, `looks-like-but-is-not`), **If you change this** (**Hits** / **Does not hit**, first-order only), **Surfaces**, and **See** (relative markdown links to `src/` and `tests/`).
-- Every `process` card carries: one-sentence movement, **Input -> Movement -> Output**, **Why this shape**, **Steps** (numbered with `path:line` citations), **If you change this** (**Hits** / **Does not hit**), **Surfaces**, and **See**.
-- Inline citations use backticks `` `src/foo.rs:42` ``; `See` links use relative markdown paths `[src/{file}.rs](../../../src/{file}.rs)` so `links.py` validates file existence.
+- Every `object` card carries: one-sentence summary, **Why this shape**, **Shape** (citing symbol + file), **Connected to** (`owns`, `owned-by`, `joins`, `looks-like-but-is-not`), **If you change this** (**Hits** / **Does not hit**, first-order only), **Surfaces**, and **See** (relative markdown links to `src/` and `tests/`).
+- Every `process` card carries: one-sentence movement, **Input -> Movement -> Output**, **Why this shape**, **Steps** (numbered, citing symbol + file), **If you change this** (**Hits** / **Does not hit**), **Surfaces**, and **See**.
+- Inline citations name the symbol and its file, both in backticks: `` `parse_foo` (`src/foo.rs`) ``. Never cite line numbers; they go stale on the next edit. Find the symbol with `grep -n`.
+- `See` links use relative markdown paths `[src/{file}.rs](../../../src/{file}.rs)` so `links.py` validates file existence.
 - Generated `_index.md` files are rebuilt only by `map/_tools/index.py`.

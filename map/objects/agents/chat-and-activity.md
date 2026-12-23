@@ -19,11 +19,11 @@ Embedding `tool_calls: Vec<ToolCallRecord>` directly on the streaming assistant 
 
 ## Shape
 
-- `MessageRole`: `User | Assistant | System | WorkflowHandoff` (`src/model/chat.rs:8-24`).
-- `ToolCallStatus`: `Running | Completed | Failed | Blocked` (`src/model/chat.rs:27-32`).
-- `ToolCallRecord`: `id`, `name`, `summary`, `station: StationKind`, `status: ToolCallStatus`, `started_at`, `finished_at` (`src/model/chat.rs:35-43`).
-- `ChatMessage`: `id`, `agent_id`, `role`, `content`, `tool_calls`, `timestamp`, `streaming: bool` (`#[serde(default)]`, `src/model/chat.rs:46-69`).
-- `ActivityEntry`: `timestamp`, `kind`, `detail`, `station: Option<StationKind>` (`src/model/chat.rs:72-77`).
+- `MessageRole`: `User | Assistant | System | WorkflowHandoff` (`src/model/chat.rs`).
+- `ToolCallStatus`: `Running | Completed | Failed | Blocked` (`src/model/chat.rs`).
+- `ToolCallRecord`: `id`, `name`, `summary`, `station: StationKind`, `status: ToolCallStatus`, `started_at`, `finished_at` (`src/model/chat.rs`).
+- `ChatMessage`: `id`, `agent_id`, `role`, `content`, `tool_calls`, `timestamp`, `streaming: bool` (`#[serde(default)]`, `src/model/chat.rs`).
+- `ActivityEntry`: `timestamp`, `kind`, `detail`, `station: Option<StationKind>` (`src/model/chat.rs`).
 
 ## Connected to
 
@@ -34,7 +34,7 @@ Embedding `tool_calls: Vec<ToolCallRecord>` directly on the streaming assistant 
 
 ## If you change this
 
-- **Hits:** [sqlite-store.md](../runtime/sqlite-store.md) (`messages` table stores `tool_calls` as JSON), [app-shell.md](../ui/app-shell.md) (`drain_runtime_events`, `ensure_streaming_assistant_message`, `push_activity`), [panels-and-windows.md](../ui/panels-and-windows.md) (`show_chat_tab`, `show_status_tab`)
+- **Hits:** [sqlite-store.md](../runtime/sqlite-store.md) (`messages` table stores `tool_calls` as JSON), [app-shell.md](../ui/app-shell.md) (`drain_runtime_events`, `ensure_streaming_assistant_message`, `push_activity`), [agent-window.md](../ui/agent-window.md) (`show_chat_tab`, `show_status_tab`)
 - **Does not hit:** [provider-adapters.md](../runtime/provider-adapters.md) (CLI adapters emit `RuntimeEvent`s, never construct `ChatMessage` directly)
 
 ## Surfaces

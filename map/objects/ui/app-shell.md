@@ -17,9 +17,11 @@ The top-level `eframe::App` coordinator (`AgentLabApp` in `src/app.rs`) plus nat
 
 `egui` uses immediate-mode rendering where every view returns typed action enums (`TopBarAction`, `SidebarAction`, `CanvasAction`, `AgentWindowAction`, dialog actions, `WorkflowPanelAction`). Funneling all mutations and `RuntimeEvent` drains through `AgentLabApp::update()` keeps a single source of truth on the UI thread without interior-mutability locks across widgets.
 
+**UI action rule.** Every UI module stays stateless with respect to persistence and async I/O: widgets borrow domain slices, mutate only local draft structs (`AgentWindowState`, `LabDialogState`, `WorkflowPanelState`), and emit typed `*Action` enums that `AgentLabApp::update()` applies atomically.
+
 ## Shape
 
-- Entry (`src/main.rs:8-57`): initializes `tracing`, opens `Store` at `ProjectDirs::from("dev", "agent-lab", "AgentLab")/agent_lab.db`, calls `bootstrap_if_empty(cwd)`, loads `scheduler_enabled`, spawns Tokio runtime, launches `1440x900` (`min 960x640`) `eframe` window.
+- Entry (`src/main.rs`): initializes `tracing`, opens `Store` at `ProjectDirs::from("dev", "agent-lab", "AgentLab")/agent_lab.db`, calls `bootstrap_if_empty(cwd)`, loads `scheduler_enabled`, spawns Tokio runtime, launches `1440x900` (`min 960x640`) `eframe` window.
 - Overseer startup (`src/main.rs`): after `bootstrap_if_empty`, `Store::ensure_overseers(data_local_dir()/overseer)` and `overseer::knowledge::write_command_lab_files` (regenerates `CLAUDE.md` and `.claude/skills/agent-lab/SKILL.md`; legacy memory files are no longer created). `AgentLabApp::new` runs `store.import_legacy_memory(&overseer_root)` (renames imported files to `*.migrated`), prunes expired unlocked memories, loads `agent_memories`, and reads `auto_watch_default` from `app_settings`.
 - State: holds `Store`, `RuntimeHandle`, domain collections (`labs`, `links`, `agents`, `custom_presets`, `statuses`, `messages`, `activities`, `usage_stats`, `workflows`, `runs`, `agent_memories`), `last_memory_prune`, discovery snapshots (`agy_quota`, `agy_models`, `mcps`, `claude_stats`, `claude_rate_limits`), `sim: WorldSim`, `camera: CanvasCamera`, `canvas_interaction`, `theme_config: ThemeConfig`, `app_settings: AppSettings`, and open panel/dialog states (`settings_open`, `settings_panel_state`, `persona_dialog`, etc.).
 - Modules: `src/app.rs` holds the state, hydration, cleanup and `update()`. Child modules hold the rest: `src/app/events.rs` (`drain_runtime_events`), `src/app/turns.rs` (`start_turn`, slash scans), `src/app/overseer.rs` (overseer replies, effects, auto-watch) and `src/app/terminals.rs`.
@@ -31,9 +33,9 @@ The top-level `eframe::App` coordinator (`AgentLabApp` in `src/app.rs`) plus nat
 ## Connected to
 
 - **owns:** All in-memory UI state, `WorldSim`, `CanvasCamera`, `RuntimeHandle`, `Store` handle
-- **owned-by:** `eframe::run_native` (`src/main.rs:46-56`)
-- **joins:** Every other cluster — dispatches actions from [world-canvas.md](world-canvas.md) and [panels-and-windows.md](panels-and-windows.md) into [sqlite-store.md](../runtime/sqlite-store.md) and [runtime-manager.md](../runtime/runtime-manager.md)
-- **looks-like-but-is-not:** `AgentLabApp` mirrors `usage_stats` in memory on `TurnCompleted` (`src/app/events.rs`) while `TurnRunner` writes them to SQLite (`src/runtime/manager.rs:216-225`); both call `AgentUsageStats::record_turn`.
+- **owned-by:** `eframe::run_native` (`src/main.rs`)
+- **joins:** Every other cluster — dispatches actions from [world-canvas.md](world-canvas.md), [agent-window.md](agent-window.md), [top-bar-and-panels.md](top-bar-and-panels.md), [dialogs-and-pickers.md](dialogs-and-pickers.md) and [theme-and-settings.md](theme-and-settings.md) into [sqlite-store.md](../runtime/sqlite-store.md) and [runtime-manager.md](../runtime/runtime-manager.md)
+- **looks-like-but-is-not:** `AgentLabApp` mirrors `usage_stats` in memory on `TurnCompleted` (`src/app/events.rs`) while `TurnRunner` writes them to SQLite (`src/runtime/manager.rs`); both call `AgentUsageStats::record_turn`.
 
 ## If you change this
 

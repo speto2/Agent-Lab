@@ -19,7 +19,7 @@ produces: []
 
 ## Steps
 
-1. {Cite `{path}:{line}`.}
+1. {Cite `{symbol}` (`{path}`).}
 
 ## If you change this
 

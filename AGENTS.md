@@ -7,8 +7,9 @@ Native Linux desktop multi-agent workspace harness in Rust (`eframe`/`egui`, `to
 | Path | What it holds |
 |---|---|
 | `map/` | System map (nouns, verbs, change-impact index) — start here before editing code |
-| `src/` | Rust application (`model/`, `db/`, `runtime/`, `sim/`, `ui/`, `app.rs`) |
-| `tests/` | Integration tests (`cli_turns`, `db_store`, `protocol_parsing`, `ui_rendering`, `workflow_engine`) |
+| `src/` | Rust application (`model/`, `db/`, `overseer/`, `runtime/`, `sim/`, `ui/`, `app.rs` + `app/`) |
+| `tests/` | Integration tests, one file per area (`db_store.rs`, `ui_rendering.rs`, ...) |
+| `docs/` | Decision records ([docs/adr/README.md](docs/adr/README.md)), issues and plans |
 | [Cargo.toml](Cargo.toml) | Crate manifest (`agent-lab` lib + bin) |
 | [README.md](README.md) | Human feature overview and quick start |
 

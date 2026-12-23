@@ -3,7 +3,9 @@
 
 - [Browser Watcher](browser-watcher.md) - Loopback-only Chrome CDP watcher, Content-Length /json/version client, off-thread JPEG screencast decoder, and tab attribution (verified)
 - [Interactive Terminal](interactive-terminal.md) - Interactive claude/agy TUI in a PTY for the agent window's Terminal tab, sharing the agent's CLI session (verified)
-- [Overseer](overseer.md) - Environment Overseer and Lab Overseers - knowledge pack, snapshots, agentlab-actions protocol, executor, loop guard, action log and auto-watch (verified)
+- [Overseer Guard and Auto-Watch](overseer-guard-and-watch.md) - Dispatch loop guard (depth and rate limits) and the auto-watch event batching that wakes a Lab Overseer (verified)
+- [Overseer Knowledge and Memory](overseer-knowledge-and-memory.md) - Overseer and worker system prompts, embedded knowledge pack, agent memory policy and per-turn snapshots (verified)
+- [Overseer](overseer.md) - Environment Overseer and Lab Overseers - agentlab-actions protocol, executor, scopes, app-side effects, action log and approval (verified)
 - [Provider Adapters](provider-adapters.md) - Local CLI subprocess runners and discovery fetchers for agy and claude subscriptions (verified)
 - [Runtime Manager](runtime-manager.md) - Tokio runtime thread, command/event channels, TurnRunner, discovery poller, and scheduler ticker (verified)
 - [SQLite Store](sqlite-store.md) - Thread-safe SQLite Store (WAL mode), 10 tables, first-run bootstrap, and write-through CRUD (verified)

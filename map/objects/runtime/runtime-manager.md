@@ -29,7 +29,7 @@ The dedicated background Tokio thread (`spawn_runtime`), its UI-facing handle (`
 - **owns:** Tokio runtime thread, `active_cancels` map, periodic discovery & scheduler loops
 - **owned-by:** `AgentLabApp.runtime` (`src/app.rs`)
 - **joins:** [provider-adapters.md](provider-adapters.md) (`run_agy_turn`, `run_claude_turn`), [stream-protocol.md](stream-protocol.md) (`RuntimeEvent`, `TurnRequest`), [workflow.md](workflow.md) (`execute_workflow`), [sqlite-store.md](sqlite-store.md) (`Store` clone)
-- **looks-like-but-is-not:** `spawn_usage_refresh` (`src/runtime/manager.rs:456-474`) emits `DiscoveryUpdated` with empty `agy_models` and `mcps` vectors—it only refreshes quota/stats, not full MCP/model discovery.
+- **looks-like-but-is-not:** `spawn_usage_refresh` (`src/runtime/manager.rs`) emits `DiscoveryUpdated` with empty `agy_models` and `mcps` vectors—it only refreshes quota/stats, not full MCP/model discovery.
 
 ## If you change this
 
