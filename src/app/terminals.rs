@@ -65,6 +65,7 @@ impl AgentLabApp {
             lab,
             linked_dirs,
             prompt: String::new(),
+            user_prompt: String::new(),
             permission_override: None,
             timeout_secs: None,
             is_workflow: false,

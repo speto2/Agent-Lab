@@ -25,6 +25,7 @@ fn request(provider: Provider, root: PathBuf) -> TurnRequest {
         lab,
         linked_dirs: Vec::new(),
         prompt: "do the thing".to_string(),
+        user_prompt: "do the thing".to_string(),
         permission_override: None,
         timeout_secs: None,
         is_workflow: false,
@@ -315,6 +316,13 @@ EOF2
 {"type":"assistant","message":{"content":[{"type":"tool_use","id":"t8","name":"Bash","input":{"command":"ls"}}]}}
 {"type":"result","subtype":"success","is_error":false,"result":"done"}
 EOF3
+    exit 0 ;;
+  BLOCKED)
+    cat <<'EOF6'
+{"type":"assistant","message":{"content":[{"type":"tool_use","id":"tb1","name":"Bash","input":{"command":"make"}}]}}
+{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"tb1","is_error":true,"content":"Permission denied: Bash requires approval"}]}}
+{"type":"result","subtype":"success","is_error":false,"result":"I could not run it."}
+EOF6
     exit 0 ;;
   SUBAGENT_DUP)
     cat <<'EOF4'
@@ -652,6 +660,54 @@ async fn tool_call_reported_twice_is_counted_once_and_refined_in_place() {
         .filter(|e| matches!(e, RuntimeEvent::ToolStarted { .. }))
         .count();
     assert_eq!(started, 1, "identical repeat is not re-announced");
+}
+
+fn prompts_offered_after_a_block(user_prompt: &str) -> Vec<String> {
+    use agent_lab::db::Store;
+    use agent_lab::model::AgentStatus;
+    use agent_lab::runtime::{spawn_runtime, RuntimeCommand};
+
+    fake_bin_dir();
+    let mut handle = spawn_runtime(Store::open_in_memory().unwrap(), false);
+    let mut req = request(Provider::Claude, scratch_dir("blocked-lab"));
+    req.prompt = "BLOCKED".into();
+    req.user_prompt = user_prompt.into();
+    handle.send(RuntimeCommand::SendPrompt { req: Box::new(req) });
+
+    let mut offered = Vec::new();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while std::time::Instant::now() < deadline {
+        while let Some(ev) = handle.try_recv_event() {
+            match ev {
+                RuntimeEvent::PermissionBlocked { pending_prompt, .. } => {
+                    offered.push(pending_prompt)
+                }
+                RuntimeEvent::StatusChanged {
+                    status: AgentStatus::NeedsApproval { pending_prompt, .. },
+                    ..
+                } => {
+                    offered.push(pending_prompt);
+                    return offered;
+                }
+                _ => {}
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("the blocked turn never asked for approval: {offered:?}");
+}
+
+#[test]
+fn blocked_turn_keeps_the_typed_prompt_for_approve_once() {
+    assert_eq!(
+        prompts_offered_after_a_block("please build it"),
+        ["please build it", "please build it"]
+    );
+}
+
+#[test]
+fn blocked_workflow_step_offers_no_prompt_to_resend() {
+    assert_eq!(prompts_offered_after_a_block(""), ["", ""]);
 }
 
 #[test]

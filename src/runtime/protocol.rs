@@ -40,6 +40,7 @@ pub struct TurnRequest {
     pub lab: Lab,
     pub linked_dirs: Vec<PathBuf>,
     pub prompt: String,
+    pub user_prompt: String,
     pub permission_override: Option<PermissionMode>,
     pub timeout_secs: Option<u64>,
     pub is_workflow: bool,

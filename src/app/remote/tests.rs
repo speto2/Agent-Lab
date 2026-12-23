@@ -924,6 +924,28 @@ fn old_screen_cannot_approve_a_newer_request() {
 }
 
 #[test]
+fn an_overseer_turn_keeps_the_typed_text_apart_from_the_composed_prompt() {
+    let mut b = bench();
+    b.app.agents[0].kind = AgentKind::EnvOverseer;
+    assert!(matches!(b.send("check the labs"), RemoteReply::Done(_)));
+
+    let requests: Vec<_> = b
+        .sent()
+        .into_iter()
+        .filter_map(|c| match c {
+            RuntimeCommand::SendPrompt { req } => Some((req.user_prompt, req.prompt)),
+            _ => None,
+        })
+        .collect();
+    let [(typed, composed)] = requests.as_slice() else {
+        panic!("expected one turn, got {}", requests.len());
+    };
+    assert_eq!(typed, "check the labs");
+    assert_ne!(composed, typed);
+    assert!(composed.contains(typed.as_str()));
+}
+
+#[test]
 fn old_screen_cannot_approve_the_same_request_blocked_again() {
     let mut b = bench();
     let blocked = |b: &Bench| {

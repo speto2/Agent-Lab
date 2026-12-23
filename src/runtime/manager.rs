@@ -319,6 +319,7 @@ impl TurnRunner {
         let timeout_limit = req.timeout_secs.map(Duration::from_secs);
         let provider = req.agent.provider;
         let is_raw_prompt = req.raw_prompt;
+        let user_prompt = req.user_prompt.clone();
         req.auto_compact_window = (provider == Provider::Claude
             && policy.auto_compact_tokens >= 100_000)
             .then_some(policy.auto_compact_tokens);
@@ -455,7 +456,7 @@ impl TurnRunner {
                             agent_id,
                             status: AgentStatus::NeedsApproval {
                                 reason: reason.clone(),
-                                pending_prompt: String::new(),
+                                pending_prompt: user_prompt,
                             },
                         });
                     } else {

@@ -155,7 +155,7 @@ impl<'a> TurnStream<'a> {
         self.emit(RuntimeEvent::PermissionBlocked {
             agent_id: self.req.agent.id,
             reason,
-            pending_prompt: self.req.prompt.clone(),
+            pending_prompt: self.req.user_prompt.clone(),
         });
     }
 

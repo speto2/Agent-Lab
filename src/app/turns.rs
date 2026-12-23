@@ -67,6 +67,7 @@ impl AgentLabApp {
         // next normal turn, and `agy` skips its persona/reminder prefix too.
         let catalog = self.slash_catalogs.get(&agent_id);
         let raw_prompt = sends_prompt_unchanged(&agent, &prompt, catalog);
+        let user_prompt = prompt.clone();
         let prompt = if raw_prompt {
             prompt
         } else if agent.is_overseer() {
@@ -131,6 +132,7 @@ impl AgentLabApp {
                 lab,
                 linked_dirs,
                 prompt,
+                user_prompt,
                 permission_override,
                 timeout_secs: None,
                 is_workflow: false,

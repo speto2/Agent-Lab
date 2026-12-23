@@ -359,6 +359,7 @@ pub async fn execute_workflow<E: StepExecutor>(
             lab: lab.clone(),
             linked_dirs,
             prompt: rendered_prompt,
+            user_prompt: String::new(),
             permission_override: step.permission_override,
             timeout_secs: Some(step.timeout_secs.max(15)),
             is_workflow: true,
