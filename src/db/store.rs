@@ -67,6 +67,7 @@ impl Store {
         conn.execute_batch(
             "
             PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = NORMAL;
             PRAGMA foreign_keys = ON;
 
             CREATE TABLE IF NOT EXISTS labs (
@@ -1612,4 +1613,29 @@ pub fn add_column_if_missing(
         conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl};"))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn database_file_uses_wal_with_normal_synchronous() {
+        let dir = std::env::temp_dir().join(format!("agent-lab-store-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&dir.join("test.db")).unwrap();
+        let (journal, synchronous) = {
+            let conn = store.conn.lock().unwrap();
+            let journal: String = conn
+                .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+                .unwrap();
+            let synchronous: i64 = conn
+                .query_row("PRAGMA synchronous", [], |row| row.get(0))
+                .unwrap();
+            (journal, synchronous)
+        };
+        drop(store);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!((journal.as_str(), synchronous), ("wal", 1));
+    }
 }
