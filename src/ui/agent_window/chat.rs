@@ -368,7 +368,13 @@ fn show_chat_message(ui: &mut egui::Ui, agent: &AgentConfig, msg: &ChatMessage) 
                 // Assistant Markdown body or streaming indicator
                 if !msg.content.is_empty() {
                     ui.add_space(5.0);
-                    markdown::show_markdown(ui, ("msg_md", msg.id), &msg.content, chat_size);
+                    markdown::show_markdown(
+                        ui,
+                        ("msg_md", msg.id),
+                        &msg.content,
+                        chat_size,
+                        msg.streaming,
+                    );
                 } else if msg.streaming {
                     ui.add_space(6.0);
                     show_thinking_indicator(ui, typo.scaled_mono(10.5));
@@ -394,7 +400,13 @@ fn show_chat_message(ui: &mut egui::Ui, agent: &AgentConfig, msg: &ChatMessage) 
                     );
                     if !msg.content.is_empty() {
                         ui.add_space(4.0);
-                        markdown::show_markdown(ui, ("msg_md", msg.id), &msg.content, chat_size);
+                        markdown::show_markdown(
+                            ui,
+                            ("msg_md", msg.id),
+                            &msg.content,
+                            chat_size,
+                            msg.streaming,
+                        );
                     }
                 });
         }

@@ -25,6 +25,8 @@ struct PaintedText {
     text: String,
     rect: Rect,
     clip: Rect,
+    origin: Pos2,
+    galley_height: f32,
 }
 
 struct Frame {
@@ -234,6 +236,8 @@ fn collect_texts(shape: &egui::Shape, clip: Rect, out: &mut Vec<PaintedText>) {
             text: t.galley.text().to_string(),
             rect: t.visual_bounding_rect(),
             clip,
+            origin: t.pos,
+            galley_height: t.galley.size().y,
         }),
         egui::Shape::Vec(v) => v.iter().for_each(|s| collect_texts(s, clip, out)),
         _ => {}
@@ -241,7 +245,7 @@ fn collect_texts(shape: &egui::Shape, clip: Rect, out: &mut Vec<PaintedText>) {
 }
 
 fn body(i: usize) -> String {
-    if i % 2 == 0 {
+    if i.is_multiple_of(2) {
         format!(
             "MSG-{i:03} question {}",
             "with some more words ".repeat(i % 7)
@@ -584,4 +588,129 @@ fn selection_made_while_the_history_is_measured_survives_until_copied() {
     }
     assert!(!view.frame(vec![]).repaint_now, "still measuring");
     assert_eq!(view.frame(vec![Event::Copy]).copied, vec![answer.text]);
+}
+
+fn code_lines(range: std::ops::Range<usize>) -> String {
+    range
+        .map(|i| match i % 7 {
+            0 => String::from("\n"),
+            _ => format!("CODE-{i:04} = compute(input)\n"),
+        })
+        .collect()
+}
+
+fn streaming_code(lines: usize) -> ChatView {
+    let mut messages = transcript(20);
+    let agent = messages[0].agent_id;
+    let content = format!("Here it is.\n\n```rust\n{}", code_lines(0..lines));
+    let mut reply = ChatMessage::new(agent, MessageRole::Assistant, content);
+    reply.streaming = true;
+    messages.push(reply);
+    ChatView::new(messages)
+}
+
+fn code_line_position(frame: &Frame, line: usize) -> Pos2 {
+    let needle = format!("CODE-{line:04}");
+    let text = frame
+        .texts
+        .iter()
+        .find(|t| t.text.contains(&needle))
+        .unwrap_or_else(|| panic!("{needle} is not painted"));
+    let row = text.text.lines().position(|l| l.contains(&needle)).unwrap();
+    let rows = text.text.split('\n').count();
+    let row_height = text.galley_height / rows as f32;
+    text.origin + vec2(0.5, (row as f32 + 0.5) * row_height)
+}
+
+#[test]
+fn streaming_code_is_laid_out_in_small_pieces() {
+    let _theme = theme_guard();
+    let mut view = streaming_code(1000);
+    let frame = view.settle();
+    let longest = |frame: &Frame| {
+        frame
+            .texts
+            .iter()
+            .map(|t| t.text.split('\n').count())
+            .max()
+            .unwrap()
+    };
+    assert!(longest(&frame) <= 100);
+    assert!(frame.visible("CODE-0999").is_some());
+
+    view.messages.last_mut().unwrap().streaming = false;
+    assert!(longest(&view.settle()) >= 1000);
+}
+
+#[test]
+fn selection_in_streaming_code_survives_new_lines_and_the_end_of_the_turn() {
+    let _theme = theme_guard();
+    for move_and_press_together in [false, true] {
+        let mut view = streaming_code(305);
+        let frame = view.settle();
+        let from = code_line_position(&frame, 296);
+        let to = code_line_position(&frame, 303);
+        let expected = code_lines(296..303);
+
+        if move_and_press_together {
+            view.frame(vec![Event::PointerMoved(from), pointer(from, true)]);
+        } else {
+            view.frame(vec![Event::PointerMoved(from)]);
+            view.frame(vec![pointer(from, true)]);
+        }
+        for step in 1..=10 {
+            let at = from + (to - from) * (step as f32 / 10.0);
+            view.frame(vec![Event::PointerMoved(at)]);
+        }
+        view.frame(vec![pointer(to, false)]);
+        assert_eq!(view.frame(vec![Event::Copy]).copied, vec![expected.clone()]);
+
+        for line in 305..420 {
+            view.messages
+                .last_mut()
+                .unwrap()
+                .content
+                .push_str(&code_lines(line..line + 1));
+            view.frame(vec![]);
+        }
+        assert_eq!(view.frame(vec![Event::Copy]).copied, vec![expected.clone()]);
+
+        view.messages.last_mut().unwrap().streaming = false;
+        view.settle();
+        assert_eq!(view.frame(vec![Event::Copy]).copied, vec![expected]);
+    }
+}
+
+#[test]
+fn copy_button_of_streaming_code_copies_the_whole_block() {
+    let _theme = theme_guard();
+    let mut view = streaming_code(250);
+    let code = code_lines(0..250);
+    view.messages
+        .last_mut()
+        .unwrap()
+        .content
+        .push_str("```\n\nAFTER");
+    view.settle();
+    let mut frame = view.frame(vec![]);
+    while frame.visible("RUST").is_none() {
+        view.wheel_now(400.0);
+        frame = view.settle();
+    }
+    let header = frame
+        .texts
+        .iter()
+        .filter(|t| t.text == "RUST")
+        .max_by(|a, b| a.rect.top().total_cmp(&b.rect.top()))
+        .unwrap()
+        .rect;
+    let copy = frame
+        .texts
+        .iter()
+        .filter(|t| t.text == "Copy")
+        .min_by_key(|t| (t.rect.center().y - header.center().y).abs() as i32)
+        .unwrap()
+        .rect
+        .center();
+    assert_eq!(view.click(copy).copied, vec![code.trim_end_matches('\n')]);
 }
