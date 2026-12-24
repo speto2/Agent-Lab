@@ -2,7 +2,7 @@ use agent_lab::model::{
     AgentConfig, AgentStatus, AgentUsageStats, ChatMessage, Lab, MessageRole, Provider,
     StationKind, ToolCallRecord, ToolCallStatus,
 };
-use agent_lab::ui::agent_window::{show_agent_window, AgentWindowState};
+use agent_lab::ui::agent_window::{show_agent_window, AgentTab, AgentWindowState};
 use agent_lab::ui::theme::{self, AppSettings, ThemeConfig, UiDensity};
 use eframe::egui::{self, pos2, vec2, Event, Modifiers, PointerButton, Pos2, Rect};
 use std::path::PathBuf;
@@ -898,4 +898,24 @@ fn press_on_a_copy_button_survives_scrolling_away_and_back() {
         }
     }
     assert_eq!(view.frame(vec![pointer(button, false)]).copied, expected);
+}
+
+#[test]
+fn clearing_the_chat_forgets_the_cached_layout_on_every_tab() {
+    let _theme = theme_guard();
+    for tab in [AgentTab::Chat, AgentTab::Status] {
+        let mut view = ChatView::new(transcript(30));
+        view.settle();
+        let cached =
+            |view: &ChatView| !format!("{:?}", view.win.transcript).contains("measured: {}");
+        assert!(cached(&view));
+
+        view.win.active_tab = tab;
+        view.frame(vec![]);
+        assert!(cached(&view));
+
+        view.messages.clear();
+        view.frame(vec![]);
+        assert!(!cached(&view), "{tab:?} keeps the layout of a cleared chat");
+    }
 }

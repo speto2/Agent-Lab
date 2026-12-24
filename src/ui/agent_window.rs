@@ -186,6 +186,10 @@ pub fn show_agent_window(
     let mut actions = Vec::new();
     let mut is_open = true;
 
+    if messages.is_empty() {
+        win_state.transcript = TranscriptLayout::default();
+    }
+
     let lab_name = labs
         .iter()
         .find(|l| l.id == agent.lab_id)
