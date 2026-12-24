@@ -123,6 +123,7 @@ pub(super) fn show_chat_tab(
     if jump_requested {
         ui.ctx().data_mut(|d| d.insert_temp(jump_req_id, false));
     }
+    let jumping = win_state.transcript.follow_jump(ui, jump_requested);
 
     let spacing_y = ui.spacing().item_spacing.y;
     let show_jump_bar = is_scrolled_up && !messages.is_empty();
@@ -136,13 +137,14 @@ pub(super) fn show_chat_tab(
         .max_height(scroll_h)
         .auto_shrink([false, false])
         .stick_to_bottom(true)
-        .show(ui, |ui| {
+        .show_viewport(ui, |ui, viewport| {
             ui.set_max_width(scroll_inner_w);
             if messages.is_empty() {
                 show_chat_empty_state(ui, agent, role_name);
             } else {
                 win_state.transcript.show(
                     ui,
+                    viewport.top(),
                     messages,
                     |ui| {
                         ui.add_space(4.0);
@@ -157,10 +159,11 @@ pub(super) fn show_chat_tab(
             let anchor_w = ui.available_width().clamp(0.0, scroll_inner_w);
             let (_, anchor_resp) =
                 ui.allocate_exact_size(egui::vec2(anchor_w, 1.0), egui::Sense::hover());
-            if jump_requested {
+            if jumping {
                 anchor_resp.scroll_to_me(Some(egui::Align::BOTTOM));
             }
         });
+    win_state.transcript.finish(ui.ctx(), &scroll_out);
 
     // Detect if user scrolled meaningfully away from bottom
     let max_scroll = (scroll_out.content_size.y - scroll_out.inner_rect.height()).max(0.0);

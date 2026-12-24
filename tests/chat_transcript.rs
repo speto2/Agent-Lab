@@ -30,6 +30,7 @@ struct PaintedText {
 struct Frame {
     texts: Vec<PaintedText>,
     copied: Vec<String>,
+    repaint_now: bool,
 }
 
 impl Frame {
@@ -126,7 +127,15 @@ impl ChatView {
                 _ => None,
             })
             .collect();
-        Frame { texts, copied }
+        let repaint_now = out
+            .viewport_output
+            .values()
+            .any(|v| v.repaint_delay.is_zero());
+        Frame {
+            texts,
+            copied,
+            repaint_now,
+        }
     }
 
     fn settle(&mut self) -> Frame {
@@ -147,6 +156,49 @@ impl ChatView {
             },
         ]);
         self.settle()
+    }
+
+    fn wheel_now(&mut self, dy: f32) {
+        let area = self.window_rect();
+        self.frame(vec![
+            Event::PointerMoved(area.center()),
+            Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0.0, dy),
+                modifiers: Modifiers::NONE,
+            },
+        ]);
+    }
+
+    fn window_rect(&self) -> Rect {
+        self.ctx
+            .memory(|m| m.area_rect(egui::Id::new(("agent_win", self.agent.id))))
+            .expect("the agent window is open")
+    }
+
+    fn set_chat_font_size(&mut self, size: f32) {
+        let mut settings = AppSettings::default();
+        settings.typography.chat_font_size = size;
+        theme::apply_all(&self.ctx, &ThemeConfig::default(), &settings);
+    }
+
+    fn assert_reading_position_holds(&mut self, frames: usize) -> usize {
+        let start = self.frame(vec![]);
+        let anchor = start.first_visible_message().clone();
+        let mut measuring = 0;
+        for _ in 0..frames {
+            let frame = self.frame(vec![]);
+            measuring += usize::from(frame.repaint_now);
+            let top = frame.rect_of(&anchor.text).top();
+            assert!(
+                (top - anchor.rect.top()).abs() <= 2.0,
+                "{:?} moved from {} to {top}",
+                &anchor.text[..7],
+                anchor.rect.top()
+            );
+        }
+        assert!(!self.frame(vec![]).repaint_now, "still measuring");
+        measuring
     }
 
     fn click(&mut self, pos: Pos2) -> Frame {
@@ -404,4 +456,132 @@ fn drag_selection_across_two_messages_copies_everything_between() {
     assert!(copied[0].starts_with(body(index).trim_end()));
     assert!(copied[0].contains(&format!("MSG-{:03} answer that wraps", index + 1)));
     assert!(!copied[0].contains("first item"));
+}
+
+#[test]
+fn opening_a_long_chat_spreads_the_layout_and_then_stops_repainting() {
+    let _theme = theme_guard();
+    let mut view = ChatView::new(transcript(400));
+    let mut most_new_layouts = 0;
+    let mut last_repaint = 0;
+    for i in 1..=300 {
+        let frame = view.frame(vec![]);
+        most_new_layouts = most_new_layouts.max(cached_galleys(&view));
+        if frame.repaint_now {
+            last_repaint = i;
+        }
+    }
+    assert!(
+        most_new_layouts < 500,
+        "one frame laid out {most_new_layouts} texts"
+    );
+    assert!(
+        (5..200).contains(&last_repaint),
+        "last repaint request came in frame {last_repaint}"
+    );
+    assert!(view.frame(vec![]).visible("END-399").is_some());
+}
+
+#[test]
+fn reading_position_holds_while_the_history_is_measured() {
+    let _theme = theme_guard();
+    let mut view = ChatView::new(transcript(3000));
+    for _ in 0..3 {
+        view.frame(vec![]);
+    }
+    view.wheel_now(2500.0);
+    for _ in 0..30 {
+        view.frame(vec![]);
+    }
+    assert!(view.assert_reading_position_holds(200) > 3);
+}
+
+#[test]
+fn reading_position_holds_after_a_font_size_change() {
+    let _theme = theme_guard();
+    let mut view = ChatView::new(transcript(400));
+    for _ in 0..200 {
+        view.frame(vec![]);
+    }
+    view.wheel(9000.0);
+    view.set_chat_font_size(17.0);
+    assert!(view.assert_reading_position_holds(200) > 3);
+}
+
+#[test]
+fn view_stays_at_the_bottom_when_the_window_is_resized() {
+    let _theme = theme_guard();
+    let mut view = ChatView::new(transcript(400));
+    assert!(view.settle().visible("END-399").is_some());
+
+    let before = view.window_rect();
+    let edge = pos2(before.right(), before.center().y);
+    view.frame(vec![Event::PointerMoved(edge)]);
+    view.frame(vec![pointer(edge, true)]);
+    for step in 1..=20 {
+        let at = edge + vec2(step as f32 * 10.0, 0.0);
+        view.frame(vec![Event::PointerMoved(at)]);
+        assert!(view.frame(vec![]).visible("END-399").is_some());
+    }
+    view.frame(vec![pointer(edge + vec2(200.0, 0.0), false)]);
+    assert!(view.window_rect().width() > before.width() + 150.0);
+    assert!(view.settle().visible("END-399").is_some());
+
+    view.set_chat_font_size(17.0);
+    for _ in 0..200 {
+        view.frame(vec![]);
+    }
+    let end = view.frame(vec![]);
+    assert!(end.visible("END-399").is_some());
+    assert!(!end.repaint_now);
+}
+
+#[test]
+fn jump_to_latest_reaches_the_bottom_while_the_history_is_measured() {
+    let _theme = theme_guard();
+    let mut view = ChatView::new(transcript(400));
+    for _ in 0..3 {
+        view.frame(vec![]);
+    }
+    view.wheel_now(6000.0);
+    for _ in 0..20 {
+        view.frame(vec![]);
+    }
+    view.set_chat_font_size(15.0);
+    let up = view.frame(vec![]);
+    assert!(up.visible("END-399").is_none());
+    view.click(up.rect_of("Jump to latest").center());
+    let back = view.settle();
+    assert!(back.visible("END-399").is_some());
+    assert!(back.visible("Jump to latest").is_none());
+}
+
+#[test]
+fn selection_made_while_the_history_is_measured_survives_until_copied() {
+    let _theme = theme_guard();
+    let mut view = ChatView::new(transcript(3000));
+    for _ in 0..3 {
+        view.frame(vec![]);
+    }
+    view.wheel_now(2500.0);
+    for _ in 0..30 {
+        view.frame(vec![]);
+    }
+    let start = view.frame(vec![]);
+    assert!(start.repaint_now, "the history is already measured");
+    let clip = start.chat_clip();
+    let answer = start
+        .texts
+        .iter()
+        .find(|t| t.text.contains(" answer ") && clip.contains_rect(t.rect))
+        .expect("an assistant message is in view")
+        .clone();
+    let from = answer.rect.left_top() + vec2(0.5, 4.0);
+    let to = answer.rect.right_bottom() + vec2(5.0, -4.0);
+    assert_eq!(view.drag_and_copy(from, to), vec![answer.text.clone()]);
+    for _ in 0..200 {
+        view.frame(vec![]);
+    }
+    assert!(!view.frame(vec![]).repaint_now, "still measuring");
+    assert_eq!(view.frame(vec![Event::Copy]).copied, vec![answer.text]);
 }

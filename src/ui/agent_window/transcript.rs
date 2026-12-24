@@ -1,12 +1,18 @@
 use std::collections::{HashMap, HashSet};
 
-use eframe::egui::{self, vec2};
+use eframe::egui::scroll_area::ScrollAreaOutput;
+use eframe::egui::{self, vec2, Rect, UiBuilder};
 use uuid::Uuid;
 
 use crate::model::{ChatMessage, ToolCallStatus};
 use crate::ui::theme::{self, UiDensity};
 
 const OVERSCAN: f32 = 200.0;
+const HEADER_HEIGHT: f32 = 30.0;
+const MESSAGE_COST: usize = 512;
+const TAIL_MESSAGES: usize = 2;
+const TAIL_COST: usize = 16 * 1024;
+const BACKGROUND_COST: usize = 32 * 1024;
 
 #[derive(Debug, Clone, PartialEq)]
 struct LayoutStyle {
@@ -66,20 +72,55 @@ impl ContentKey {
 #[derive(Debug, Clone, Copy)]
 struct Measured {
     key: ContentKey,
+    pass: u64,
     height: f32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Slot {
+    height: f32,
+    exact: bool,
+    due: bool,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct TranscriptLayout {
     style: Option<LayoutStyle>,
+    style_pass: u64,
     measured: HashMap<Uuid, Measured>,
+    shift_above: f32,
+    last_offset: Option<f32>,
+    jumping: bool,
+    settling: bool,
 }
 
 impl TranscriptLayout {
+    pub(super) fn follow_jump(&mut self, ui: &egui::Ui, requested: bool) -> bool {
+        let interrupted = ui.input(|i| {
+            i.pointer.any_pressed() || i.raw_scroll_delta.y != 0.0 || i.smooth_scroll_delta.y != 0.0
+        });
+        self.jumping = requested || (self.jumping && self.settling && !interrupted);
+        self.jumping
+    }
+
+    pub(super) fn finish<R>(&mut self, ctx: &egui::Context, out: &ScrollAreaOutput<R>) {
+        let mut state = out.state;
+        let max_offset = out.content_size.y - out.inner_rect.height();
+        if max_offset - state.offset.y < 1.0 {
+            self.jumping = false;
+        }
+        let shift = std::mem::take(&mut self.shift_above);
+        if shift != 0.0 {
+            state.offset.y = (state.offset.y + shift).max(0.0);
+            state.store(ctx, out.id);
+        }
+        self.last_offset = Some(state.offset.y);
+    }
+
     fn sync(&mut self, ui: &egui::Ui, messages: &[ChatMessage]) {
         let style = LayoutStyle::current(ui);
         if self.style.as_ref() != Some(&style) {
-            self.measured.clear();
+            self.style_pass += 1;
             self.style = Some(style);
         }
         if self.measured.len() > messages.len() {
@@ -88,45 +129,115 @@ impl TranscriptLayout {
         }
     }
 
-    fn known_height(&self, msg: &ChatMessage) -> Option<f32> {
-        self.measured
-            .get(&msg.id)
-            .filter(|m| m.key == ContentKey::of(msg))
-            .map(|m| m.height)
+    fn slot(&mut self, msg: &ChatMessage, width: f32) -> Slot {
+        let key = ContentKey::of(msg);
+        let known = self.measured.entry(msg.id).or_insert_with(|| Measured {
+            key,
+            pass: 0,
+            height: estimated_height(msg, width),
+        });
+        Slot {
+            height: known.height,
+            exact: known.key == key && known.pass == self.style_pass,
+            due: msg.streaming,
+        }
+    }
+
+    fn plan(&mut self, messages: &[ChatMessage], width: f32, in_background: bool) -> Vec<Slot> {
+        let mut slots: Vec<Slot> = messages.iter().map(|m| self.slot(m, width)).collect();
+        let mut tail_cost = 0;
+        let mut spent = 0;
+        for (age, (slot, msg)) in slots.iter_mut().zip(messages).rev().enumerate() {
+            let cost = msg.content.len() + MESSAGE_COST;
+            tail_cost += cost;
+            let in_tail = age < TAIL_MESSAGES || tail_cost <= TAIL_COST;
+            if slot.exact || in_tail {
+                slot.due |= !slot.exact;
+                continue;
+            }
+            if !in_background || (spent > 0 && spent + cost > BACKGROUND_COST) {
+                break;
+            }
+            spent += cost;
+            slot.due = true;
+        }
+        slots
     }
 
     pub(super) fn show(
         &mut self,
         ui: &mut egui::Ui,
+        offset: f32,
         messages: &[ChatMessage],
         mut show_separator: impl FnMut(&mut egui::Ui),
         mut show_message: impl FnMut(&mut egui::Ui, &ChatMessage),
     ) {
         self.sync(ui, messages);
         let width = ui.available_width();
-        let keep = ui.clip_rect().expand(OVERSCAN).y_range();
-        for (idx, msg) in messages.iter().enumerate() {
+        let view = ui.clip_rect().y_range();
+        let near_view = view.expand(OVERSCAN);
+        let scrolling = self
+            .last_offset
+            .is_some_and(|last| (last - offset).abs() > 0.5);
+        let pointer_down = ui.input(|i| i.pointer.any_down());
+        let slots = self.plan(
+            messages,
+            width,
+            !pointer_down && !scrolling && !self.jumping,
+        );
+
+        self.settling = slots.iter().any(|slot| !slot.exact);
+
+        let mut unmeasured = false;
+        for (idx, (msg, slot)) in messages.iter().zip(slots).enumerate() {
             if idx > 0 {
                 show_separator(ui);
             }
-            let top = ui.cursor().top();
-            let skipped = self.known_height(msg).filter(|height| {
-                !msg.streaming && !keep.intersects(egui::Rangef::new(top, top + height))
-            });
-            if let Some(height) = skipped {
-                ui.allocate_space(vec2(width, height));
+            let planned = Rect::from_min_size(ui.cursor().min, vec2(width, slot.height));
+            if !slot.due && !near_view.intersects(planned.y_range()) {
+                unmeasured |= !slot.exact;
+                ui.skip_ahead_auto_ids(1);
+                ui.allocate_space(planned.size());
                 continue;
             }
-            let shown = ui.push_id(msg.id, |ui| show_message(ui, msg));
+            let height = if planned.bottom() < view.min {
+                let builder = UiBuilder::new().id_salt(msg.id);
+                let mut hidden = ui.new_child(builder);
+                hidden.set_clip_rect(Rect::NOTHING);
+                show_message(&mut hidden, msg);
+                ui.allocate_space(planned.size());
+                let height = hidden.min_rect().height();
+                self.shift_above += height - slot.height;
+                height
+            } else {
+                ui.skip_ahead_auto_ids(1);
+                let shown = ui.push_id(msg.id, |ui| show_message(ui, msg));
+                shown.response.rect.height()
+            };
             self.measured.insert(
                 msg.id,
                 Measured {
                     key: ContentKey::of(msg),
-                    height: shown.response.rect.height(),
+                    pass: self.style_pass,
+                    height,
                 },
             );
         }
+        if unmeasured && !pointer_down {
+            ui.ctx().request_repaint();
+        }
     }
+}
+
+fn estimated_height(msg: &ChatMessage, width: f32) -> f32 {
+    let font_size = theme::typography().chat_font_size;
+    let columns = (width / (font_size * 0.5)).max(1.0) as usize;
+    let rows: usize = msg
+        .content
+        .lines()
+        .map(|line| 1 + line.len() / columns)
+        .sum();
+    HEADER_HEIGHT + rows as f32 * font_size * 1.4
 }
 
 #[cfg(test)]
@@ -155,7 +266,7 @@ mod tests {
     fn content_height(
         ctx: &egui::Context,
         width: f32,
-        mut contents: impl FnMut(&mut egui::Ui),
+        mut contents: impl FnMut(&mut egui::Ui, f32),
     ) -> f32 {
         let raw = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
@@ -169,7 +280,7 @@ mod tests {
             egui::CentralPanel::default().show(ctx, |ui| {
                 height = egui::ScrollArea::vertical()
                     .stick_to_bottom(true)
-                    .show(ui, &mut contents)
+                    .show_viewport(ui, |ui, viewport| contents(ui, viewport.top()))
                     .content_size
                     .y;
             });
@@ -181,7 +292,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut height = 0.0;
         for _ in 0..3 {
-            height = content_height(&ctx, width, |ui| {
+            height = content_height(&ctx, width, |ui, _| {
                 for (idx, msg) in messages.iter().enumerate() {
                     if idx > 0 {
                         separator(ui);
@@ -201,8 +312,8 @@ mod tests {
         for width in [800.0, 500.0] {
             let mut height = 0.0;
             for _ in 0..40 {
-                height = content_height(&ctx, width, |ui| {
-                    layout.show(ui, &messages, separator, message);
+                height = content_height(&ctx, width, |ui, offset| {
+                    layout.show(ui, offset, &messages, separator, message);
                 });
             }
             let full = full_height(&messages, width);
@@ -216,8 +327,8 @@ mod tests {
         let ctx = egui::Context::default();
         let mut layout = TranscriptLayout::default();
         let mut frame = |messages: &[ChatMessage]| {
-            content_height(&ctx, 800.0, |ui| {
-                layout.show(ui, messages, separator, message)
+            content_height(&ctx, 800.0, |ui, offset| {
+                layout.show(ui, offset, messages, separator, message)
             });
             layout.measured.len()
         };
