@@ -96,32 +96,25 @@ struct Slot {
 #[derive(Debug, Clone, Copy)]
 struct FocusInput {
     focused: Option<Id>,
-    moving: bool,
-    activating: bool,
+    tab: bool,
+    arrow: bool,
 }
 
 impl FocusInput {
     fn current(ctx: &egui::Context) -> Self {
         let focused = ctx.memory(|m| m.focused());
         let editing = focused.is_some_and(|id| TextEditState::load(ctx, id).is_some());
-        let (tab, arrow, activating) = ctx.input(|i| {
-            let pressed = |keys: &[Key]| keys.iter().any(|key| i.key_pressed(*key));
-            (
-                pressed(&[Key::Tab]),
-                pressed(&[
-                    Key::ArrowUp,
-                    Key::ArrowDown,
-                    Key::ArrowLeft,
-                    Key::ArrowRight,
-                ]),
-                pressed(&[Key::Enter, Key::Space]),
-            )
-        });
-        Self {
+        let arrows = [
+            Key::ArrowUp,
+            Key::ArrowDown,
+            Key::ArrowLeft,
+            Key::ArrowRight,
+        ];
+        ctx.input(|i| Self {
             focused,
-            moving: tab || (arrow && focused.is_some() && !editing),
-            activating,
-        }
+            tab: i.key_pressed(Key::Tab),
+            arrow: focused.is_some() && !editing && arrows.iter().any(|key| i.key_pressed(*key)),
+        })
     }
 }
 
@@ -208,17 +201,34 @@ impl TranscriptLayout {
         slots
     }
 
-    fn focus_needs_layout(&self, msg: &ChatMessage, first_id: Id, focus: FocusInput) -> bool {
-        let Some(known) = self.measured.get(&msg.id) else {
-            return true;
+    fn holds(&self, msg: &ChatMessage, widget: Option<Id>) -> bool {
+        let stops = self.measured.get(&msg.id).map(|known| &known.focus_stops);
+        stops.is_some_and(|stops| stops.iter().any(|stop| Some(stop.id) == widget))
+    }
+
+    fn ids_are_stale(&self, msg: &ChatMessage, first_id: Id) -> bool {
+        let known = self.measured.get(&msg.id);
+        known.is_none_or(|known| known.first_id != Some(first_id))
+    }
+
+    fn tab_targets(&self, messages: &[ChatMessage], focused: Option<Id>) -> HashSet<Uuid> {
+        let holder = messages.iter().position(|msg| self.holds(msg, focused));
+        let mut targets = HashSet::new();
+        let mut add_until_copy_button = |candidates: &mut dyn Iterator<Item = &ChatMessage>| {
+            for msg in candidates {
+                targets.insert(msg.id);
+                if !msg.content.is_empty() {
+                    break;
+                }
+            }
         };
-        let holds_focus = || {
-            focus
-                .focused
-                .is_some_and(|id| known.focus_stops.iter().any(|stop| stop.id == id))
-        };
-        let ids_changed = || known.first_id != Some(first_id) || known.key != ContentKey::of(msg);
-        holds_focus() || (focus.moving && (focus.activating || ids_changed()))
+        add_until_copy_button(&mut messages.iter());
+        add_until_copy_button(&mut messages.iter().rev());
+        if let Some(holder) = holder {
+            add_until_copy_button(&mut messages[..holder].iter().rev());
+            add_until_copy_button(&mut messages[holder + 1..].iter());
+        }
+        targets
     }
 
     fn register_focus_stops(&self, ui: &egui::Ui, msg: &ChatMessage, origin: Pos2) {
@@ -253,6 +263,12 @@ impl TranscriptLayout {
         self.settling = slots.iter().any(|slot| !slot.exact);
 
         let focus = FocusInput::current(ui.ctx());
+        let tab_targets = if focus.tab {
+            self.tab_targets(messages, focus.focused)
+        } else {
+            HashSet::new()
+        };
+        let mut above_view = Vec::new();
         let mut unmeasured = false;
         for (idx, (msg, slot)) in messages.iter().zip(slots).enumerate() {
             if idx > 0 {
@@ -262,10 +278,16 @@ impl TranscriptLayout {
             let first_id = ui.next_auto_id();
             let due = slot.due
                 || near_view.intersects(planned.y_range())
-                || self.focus_needs_layout(msg, first_id, focus);
+                || self.holds(msg, focus.focused)
+                || tab_targets.contains(&msg.id)
+                || (focus.arrow && (!slot.exact || self.ids_are_stale(msg, first_id)));
+            let above = planned.bottom() < view.min;
+            if above && focus.arrow {
+                above_view.push((msg, planned.min + vec2(0.0, self.shift_above)));
+            }
             if !due {
                 unmeasured |= !slot.exact;
-                if focus.moving || pointer_down {
+                if focus.arrow || pointer_down {
                     self.register_focus_stops(ui, msg, planned.min);
                 }
                 ui.skip_ahead_auto_ids(1);
@@ -273,7 +295,7 @@ impl TranscriptLayout {
                 continue;
             }
             let widgets_before = layer_widget_count(ui);
-            let shown = if planned.bottom() < view.min {
+            let shown = if above {
                 let builder = UiBuilder::new().id_salt(msg.id);
                 let mut hidden = ui.new_child(builder);
                 hidden.set_clip_rect(Rect::NOTHING);
@@ -297,9 +319,26 @@ impl TranscriptLayout {
                 },
             );
         }
+        self.correct_focus_rects(ui.ctx(), &above_view);
         if unmeasured && !pointer_down {
             ui.ctx().request_repaint();
         }
+    }
+
+    fn correct_focus_rects(&self, ctx: &egui::Context, above_view: &[(&ChatMessage, Pos2)]) {
+        if above_view.is_empty() {
+            return;
+        }
+        let warn = ctx.options_mut(|o| std::mem::replace(&mut o.warn_on_id_clash, false));
+        for (msg, origin) in above_view {
+            let origin = *origin - vec2(0.0, self.shift_above);
+            let stops = self.measured.get(&msg.id).map(|known| &known.focus_stops);
+            for stop in stops.into_iter().flatten() {
+                let rect = stop.rect.translate(origin.to_vec2());
+                ctx.check_for_id_clash(stop.id, rect, "chat focus stop");
+            }
+        }
+        ctx.options_mut(|o| o.warn_on_id_clash = warn);
     }
 }
 

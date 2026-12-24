@@ -919,3 +919,113 @@ fn clearing_the_chat_forgets_the_cached_layout_on_every_tab() {
         assert!(!cached(&view), "{tab:?} keeps the layout of a cleared chat");
     }
 }
+
+#[test]
+fn tab_before_the_history_is_measured_lays_out_only_a_few_messages() {
+    let _theme = theme_guard();
+    for modifiers in [TAB, SHIFT_TAB] {
+        let mut view = ChatView::new(transcript(400));
+        view.frame(vec![]);
+        view.focus_composer();
+        for _ in 0..12 {
+            view.frame(vec![key(egui::Key::Tab, modifiers)]);
+            let layouts = cached_galleys(&view);
+            assert!(layouts < 500, "one Tab press laid out {layouts} texts");
+        }
+    }
+}
+
+#[test]
+fn tab_order_is_exact_while_the_history_is_measured_again() {
+    let _theme = theme_guard();
+    let mut messages = transcript(60);
+    for (i, tools) in [(20, 1), (21, 0), (40, 0), (41, 0), (42, 2)] {
+        messages[i].content.clear();
+        messages[i].tool_calls = (0..tools).map(finished_tool).collect();
+    }
+    let forward: Vec<String> = messages
+        .iter()
+        .enumerate()
+        .filter(|(_, msg)| !msg.content.is_empty())
+        .flat_map(|(i, msg)| {
+            let code = format!("let a = {i};\nlet b = a;");
+            let has_code = msg.role == MessageRole::Assistant;
+            std::iter::once(msg.content.clone()).chain(has_code.then_some(code))
+        })
+        .collect();
+    let backward: Vec<String> = forward.iter().rev().cloned().collect();
+
+    let mut view = ChatView::new(messages);
+    view.settle();
+    view.focus_composer();
+    for (modifiers, expected) in [(SHIFT_TAB, &backward[..]), (TAB, &forward[1..])] {
+        let mut copies = Vec::new();
+        for press in 0..expected.len() * 2 {
+            view.set_chat_font_size([12.0, 15.0][press % 2]);
+            view.press_tab(modifiers);
+            copies.extend(view.press_enter());
+            if copies.len() == expected.len() {
+                break;
+            }
+        }
+        assert_eq!(copies, expected);
+    }
+}
+
+#[test]
+fn arrow_keys_pick_the_nearest_button_while_the_history_is_measured_again() {
+    let _theme = theme_guard();
+    let agent = uuid::Uuid::new_v4();
+    let text = |i: usize| {
+        let words = "wide words here ".repeat(120);
+        format!("MSG-{i:03} {words}\n\n```text\ncode {i}\n```")
+    };
+    let messages = (0..60)
+        .map(|i| ChatMessage::new(agent, MessageRole::Assistant, text(i)))
+        .collect();
+    let mut view = ChatView::new(messages);
+    view.settle();
+    view.focus_composer();
+    view.copies_while_tabbing(SHIFT_TAB, 90);
+    for (i, frames) in (6..15).rev().zip([1, 2, 3, 4, 5].into_iter().cycle()) {
+        for expected in [format!("code {i}"), text(i)] {
+            view.set_chat_font_size(11.0);
+            view.settle();
+            view.set_chat_font_size(20.0);
+            for _ in 0..frames {
+                view.frame(vec![]);
+            }
+            view.frame(vec![key(egui::Key::ArrowUp, Modifiers::NONE)]);
+            view.frame(vec![]);
+            assert_eq!(view.press_enter(), vec![expected]);
+        }
+    }
+}
+
+#[test]
+fn arrow_keys_pick_the_nearest_button_when_height_changes_cancel_out() {
+    let _theme = theme_guard();
+    let agent = uuid::Uuid::new_v4();
+    let text = |i: usize, words: usize| {
+        let words = "wide words here ".repeat(words);
+        format!("MSG-{i:03} {words}\n\n```text\ncode {i}\n```")
+    };
+    let messages = (0..30)
+        .map(|i| {
+            let words = if i == 20 { 1 } else { 120 };
+            ChatMessage::new(agent, MessageRole::Assistant, text(i, words))
+        })
+        .collect();
+    let mut view = ChatView::new(messages);
+    view.settle();
+    view.focus_composer();
+    let copies = view.copies_while_tabbing(SHIFT_TAB, 18);
+    assert_eq!(copies.last(), Some(&text(21, 120)));
+    view.settle();
+
+    view.messages[10].content = text(10, 1);
+    view.messages[20].content = text(20, 120);
+    view.frame(vec![key(egui::Key::ArrowUp, Modifiers::NONE)]);
+    view.frame(vec![]);
+    assert_eq!(view.press_enter(), vec!["code 20".to_string()]);
+}
