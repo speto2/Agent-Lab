@@ -3,7 +3,7 @@ type: object
 cluster: ui
 universe: live
 status: verified
-verified_date: 2026-12-21
+verified_date: 2026-12-24
 verified_ref: working-tree
 description: Floating per-agent window - Chat, Terminal, Browser, Status, Usage, Actions, Config and Memory tabs, composer and Markdown renderer
 entity: src/ui/agent_window.rs
@@ -19,9 +19,10 @@ Follows the UI action rule in [app-shell.md](app-shell.md): tabs mutate only the
 
 ## Shape
 
-- `src/ui/agent_window.rs` (one child module per tab in `src/ui/agent_window/`, plus `composer.rs` and shared `widgets.rs`): floating Observatory Dossier `egui::Window` per open agent (`560x620`, min `420x400`) with a dossier header (`paint_agent_avatar` rendering circular uploaded image or `AvatarShape` + provider/overseer pills + live status beacon + Stop), segmented tab bar with active 2px accent rule & badges, compact live telemetry ribbon (station, turns, tokens, permission mode, session).
+- `src/ui/agent_window.rs` (one child module per tab in `src/ui/agent_window/`, plus `composer.rs`, `transcript.rs` and shared `widgets.rs`): floating Observatory Dossier `egui::Window` per open agent (`560x620`, min `420x400`) with a dossier header (`paint_agent_avatar` rendering circular uploaded image or `AvatarShape` + provider/overseer pills + live status beacon + Stop), segmented tab bar with active 2px accent rule & badges, compact live telemetry ribbon (station, turns, tokens, permission mode, session).
 - **Chat** tab: hairline-separated trace stream, vertical collapsible tool-call timelines with durations, `src/ui/markdown.rs` lightweight Markdown renderer with copyable fenced code blocks, per-message Copy, Jump-to-latest bar, approval banner, and framed command dock; Send disabled while a terminal is live; for both Claude and `agy` agents, typing `/` opens the `src/ui/slash_popup.rs` suggestion list above the composer — arrows move, Tab/Enter fill `/name `, Enter on a full name sends, Esc closes; keys are consumed before the `TextEdit` (stable id `composer_id`) and `keep_keys_in_field` sets a focus-lock filter so egui does not move or drop focus.
-- `src/ui/markdown.rs`: zero-dependency lightweight Markdown block & inline parser + `egui` renderer (`show_markdown`, `parse_blocks`, `parse_inline`) for chat messages (fenced code blocks with language header & Copy button, inline code chips, headings, bold/italic, links, bullet/numbered lists, blockquotes, horizontal rules; handles unclosed streaming fences safely).
+- `src/ui/agent_window/transcript.rs`: `TranscriptLayout` (in `AgentWindowState::transcript`) draws the chat message list and caches one height per message. A message outside the view plus 200 px is not laid out; it only keeps its space and its widget id. A cached height is exact for one style (width, UI/mono/chat font size, density, scale, sizing pass) and one content state (length, `streaming`, tool calls); otherwise it is an estimate. Each frame lays out the visible and streaming messages, the newest ones (16 KB, at least 2) and up to 32 KB of unmeasured history, and requests a repaint while estimates remain and no pointer button is down. A height change above the view moves the scroll offset by the same amount, so the reading position holds.
+- `src/ui/markdown.rs`: zero-dependency lightweight Markdown block & inline parser + `egui` renderer (`show_markdown`, `parse_blocks`, `parse_inline`) for chat messages (fenced code blocks with language header & Copy button, inline code chips, headings, bold/italic, links, bullet/numbered lists, blockquotes, horizontal rules; handles unclosed streaming fences safely). While a message streams, a code block over 100 lines is painted in chunks of 100 lines under one widget id; it becomes a single `Label` again while the pointer is pressed on it or `LabelSelectionState` has a selection, so text selection works as in a finished block.
 - **Terminal** tab: `show_terminal_tab`, drawn by `src/ui/terminal_view.rs`; see [interactive-terminal.md](../runtime/interactive-terminal.md).
 - **Browser** tab (`AgentTab::Browser`, only for `BrowserAccess::Attach` agents): see [browser-watcher.md](../runtime/browser-watcher.md).
 - **Status** tab: current state card + vertical live `ActivityEntry` timeline.
@@ -48,8 +49,9 @@ Follows the UI action rule in [app-shell.md](app-shell.md): tabs mutate only the
 |---|---|
 | `AgentLabApp::update` (`src/app.rs`) | renders each open window and handles emitted actions |
 | `tests/ui_rendering.rs` | headless egui smoke tests for the window and its tabs |
+| `tests/chat_transcript.rs` | scrolling, text selection, copy buttons and layout budget of the chat transcript |
 
 ## See
 
-- Source: [src/ui/agent_window.rs](../../../src/ui/agent_window.rs), [src/ui/agent_window/chat.rs](../../../src/ui/agent_window/chat.rs), [src/ui/agent_window/composer.rs](../../../src/ui/agent_window/composer.rs), [src/ui/agent_window/terminal.rs](../../../src/ui/agent_window/terminal.rs), [src/ui/agent_window/status.rs](../../../src/ui/agent_window/status.rs), [src/ui/agent_window/usage.rs](../../../src/ui/agent_window/usage.rs), [src/ui/agent_window/actions.rs](../../../src/ui/agent_window/actions.rs), [src/ui/agent_window/config.rs](../../../src/ui/agent_window/config.rs), [src/ui/agent_window/memory.rs](../../../src/ui/agent_window/memory.rs), [src/ui/agent_window/widgets.rs](../../../src/ui/agent_window/widgets.rs), [src/ui/markdown.rs](../../../src/ui/markdown.rs), [src/ui/slash_popup.rs](../../../src/ui/slash_popup.rs)
-- Tests: [tests/ui_rendering.rs](../../../tests/ui_rendering.rs), [tests/slash_commands.rs](../../../tests/slash_commands.rs)
+- Source: [src/ui/agent_window.rs](../../../src/ui/agent_window.rs), [src/ui/agent_window/chat.rs](../../../src/ui/agent_window/chat.rs), [src/ui/agent_window/transcript.rs](../../../src/ui/agent_window/transcript.rs), [src/ui/agent_window/composer.rs](../../../src/ui/agent_window/composer.rs), [src/ui/agent_window/terminal.rs](../../../src/ui/agent_window/terminal.rs), [src/ui/agent_window/status.rs](../../../src/ui/agent_window/status.rs), [src/ui/agent_window/usage.rs](../../../src/ui/agent_window/usage.rs), [src/ui/agent_window/actions.rs](../../../src/ui/agent_window/actions.rs), [src/ui/agent_window/config.rs](../../../src/ui/agent_window/config.rs), [src/ui/agent_window/memory.rs](../../../src/ui/agent_window/memory.rs), [src/ui/agent_window/widgets.rs](../../../src/ui/agent_window/widgets.rs), [src/ui/markdown.rs](../../../src/ui/markdown.rs), [src/ui/slash_popup.rs](../../../src/ui/slash_popup.rs)
+- Tests: [tests/ui_rendering.rs](../../../tests/ui_rendering.rs), [tests/chat_transcript.rs](../../../tests/chat_transcript.rs), [tests/slash_commands.rs](../../../tests/slash_commands.rs)
