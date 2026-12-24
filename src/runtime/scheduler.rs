@@ -14,7 +14,7 @@ use crate::model::{
     AgentConfig, BrowserAccess, Lab, LabLink, RunStatus, StepRun, Workflow, WorkflowRun,
     WorkflowTrigger,
 };
-use crate::runtime::protocol::{RuntimeEvent, TurnOutcome, TurnRequest};
+use crate::runtime::protocol::{RuntimeEvent, TurnId, TurnOutcome, TurnRequest};
 use crate::ui::theme::{AppSettings, APP_SETTINGS_KEY};
 
 /// Renders `{{input}}`, `{{workflow.input}}`, `{{prev.output}}`, and `{{step.N.output}}` (1-indexed).
@@ -328,8 +328,10 @@ pub async fn execute_workflow<E: StepExecutor>(
             });
         }
 
+        let turn_id = TurnId::fresh();
         let _ = event_tx.send(RuntimeEvent::WorkflowTriggeredMessage {
             agent_id: agent.id,
+            turn_id,
             prompt: rendered_prompt.clone(),
             workflow_name: workflow.name.clone(),
         });
@@ -355,6 +357,7 @@ pub async fn execute_workflow<E: StepExecutor>(
             settings.browser_mcp_raw()
         });
         let req = TurnRequest {
+            turn_id,
             agent: turn_agent,
             lab: lab.clone(),
             linked_dirs,

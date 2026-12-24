@@ -5,7 +5,22 @@ use super::{agy_persona_step, log_db, sends_prompt_unchanged, AgentLabApp};
 use crate::model::{AgentStatus, BrowserAccess, ChatMessage, Lab, MessageRole, PermissionMode};
 use crate::overseer::guard::TaskOrigin;
 use crate::runtime::scheduler::resolve_linked_dirs;
-use crate::runtime::{RuntimeCommand, TurnRequest};
+use crate::runtime::{RuntimeCommand, RuntimeEvent, TurnId, TurnRequest};
+
+#[derive(Debug, Default, Clone, Copy)]
+pub(super) struct AgentTurn {
+    pub(super) id: TurnId,
+    pub(super) running: bool,
+    pub(super) block_reported: bool,
+    pub(super) stopped_through: TurnId,
+    pub(super) session_reset_through: TurnId,
+}
+
+impl AgentTurn {
+    pub(super) fn was_stopped(&self) -> bool {
+        self.id <= self.stopped_through
+    }
+}
 
 impl AgentLabApp {
     /// A user prompt from the chat: a fresh chain (depth 0, no sender).
@@ -35,9 +50,12 @@ impl AgentLabApp {
             .dispatch_guard
             .blocked_origin(agent_id)
             .unwrap_or(TaskOrigin::USER);
+        let held = self.blocked_tasks.remove(&agent_id);
         self.start_turn(agent_id, prompt, Some(PermissionMode::Auto), origin);
         if self.dispatch_guard.origin(agent_id).is_some() {
             self.statuses.insert(agent_id, AgentStatus::Thinking);
+        } else if let Some(task) = held {
+            self.blocked_tasks.insert(agent_id, task);
         }
     }
 
@@ -69,6 +87,8 @@ impl AgentLabApp {
         let user_msg = ChatMessage::new(agent_id, MessageRole::User, prompt.clone());
         let _ = self.store.upsert_message(&user_msg);
         self.messages.entry(agent_id).or_default().push(user_msg);
+        let turn_id = TurnId::fresh();
+        self.begin_turn(agent_id, turn_id);
         self.dispatch_guard.set_origin(agent_id, origin);
 
         let labs_map: HashMap<Uuid, Lab> = self.labs.iter().map(|l| (l.id, l.clone())).collect();
@@ -144,6 +164,7 @@ impl AgentLabApp {
 
         self.runtime.send(RuntimeCommand::SendPrompt {
             req: Box::new(TurnRequest {
+                turn_id,
                 agent,
                 lab,
                 linked_dirs,
@@ -172,6 +193,92 @@ impl AgentLabApp {
 
     pub(super) fn dismiss_approval(&mut self, agent_id: Uuid) {
         self.statuses.insert(agent_id, AgentStatus::Idle);
+        self.close_blocked_task(agent_id);
+        if !self.turn_is_running(agent_id) {
+            self.dispatch_guard.forget_blocked(agent_id);
+        }
+    }
+
+    pub(super) fn turn(&self, agent_id: Uuid) -> AgentTurn {
+        self.agent_turns.get(&agent_id).copied().unwrap_or_default()
+    }
+
+    pub(super) fn turn_is_running(&self, agent_id: Uuid) -> bool {
+        let turn = self.turn(agent_id);
+        turn.running || turn.block_reported
+    }
+
+    pub(super) fn begin_turn(&mut self, agent_id: Uuid, id: TurnId) {
+        let last = self.turn(agent_id);
+        if self.turn_is_running(agent_id) && last.was_stopped() {
+            self.report_user_stop(agent_id, self.interrupted_origin(agent_id));
+        }
+        self.close_blocked_task(agent_id);
+        self.dispatch_guard.take_origin(agent_id);
+        self.dispatch_guard.forget_blocked(agent_id);
+        self.close_streaming_message(agent_id);
+        self.reply_offsets.remove(&agent_id);
+        self.in_flight_browser_tools.remove(&agent_id);
+        self.sim.record_status_changed(agent_id, &AgentStatus::Idle);
+        let turn = AgentTurn {
+            id,
+            running: true,
+            block_reported: false,
+            ..last
+        };
+        self.agent_turns.insert(agent_id, turn);
+    }
+
+    pub(super) fn follow_turn(&mut self, agent_id: Uuid, id: TurnId) -> bool {
+        let current = self.turn(agent_id).id;
+        if id > current {
+            self.begin_turn(agent_id, id);
+        }
+        id >= current
+    }
+
+    pub(super) fn count_replaced_turn(&mut self, ev: &RuntimeEvent) {
+        match ev {
+            RuntimeEvent::TurnCompleted {
+                agent_id,
+                usage,
+                duration_secs,
+                ..
+            } => self.record_usage(*agent_id, usage, *duration_secs),
+            RuntimeEvent::SessionCompacted {
+                agent_id, after, ..
+            } => self.record_compaction(*agent_id, *after),
+            _ => {}
+        }
+    }
+
+    pub(super) fn end_turn(&mut self, agent_id: Uuid) -> AgentTurn {
+        let turn = self.agent_turns.entry(agent_id).or_default();
+        turn.running = false;
+        *turn
+    }
+
+    fn clear_session(&mut self, agent_id: Uuid) {
+        if let Some(a) = self.agents.iter_mut().find(|a| a.id == agent_id) {
+            a.session_id = None;
+        }
+        log_db(
+            "clear agent session",
+            self.store.update_agent_session(agent_id, None),
+        );
+    }
+
+    pub(super) fn reset_session(&mut self, agent_id: Uuid) {
+        let through = TurnId::fresh();
+        self.runtime
+            .send(RuntimeCommand::ResetSession { agent_id, through });
+        self.clear_session(agent_id);
+        let turn = self.agent_turns.entry(agent_id).or_default();
+        turn.session_reset_through = through;
+        turn.stopped_through = through;
+        if !self.turn_is_running(agent_id) {
+            self.dismiss_approval(agent_id);
+        }
     }
 
     /// Starts one folder scan of an agent's skills and commands.

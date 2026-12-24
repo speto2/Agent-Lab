@@ -7,18 +7,20 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 use super::*;
 use crate::model::{
-    AgentConfig, AgentKind, AgentStatus, Lab, LabKind, PermissionMode, Provider, RunStatus,
-    StationKind, StepRun, TurnUsage, WorkflowRun,
+    AgentConfig, AgentKind, AgentStatus, Lab, LabKind, MessageRole, PermissionMode, Provider,
+    RunStatus, StationKind, StepRun, TurnUsage, WorkflowRun,
 };
 use crate::overseer::actions::OverseerAction;
 use crate::overseer::guard::TaskOrigin;
 use crate::overseer::log::{ActionLogEntry, ActionStatus};
-use crate::overseer::watch::{Readiness, WatchEvent, WatchKind, AUTO_WATCH_DEBOUNCE};
+use crate::overseer::watch::{
+    Readiness, WatchEvent, WatchKind, AUTO_WATCH_DEBOUNCE, UNAPPROVED_REMINDER,
+};
 use crate::remote::auth::{PairingStatus, Secret, MAX_WRONG_CODES, PAIRING_MINUTES};
 use crate::remote::view::{Overview, StallReason};
 use crate::remote::{PermissionChoice, Refusal, RemoteAction, RemoteCommand, RemoteReply};
 use crate::runtime::terminal::{GridSize, TerminalSession};
-use crate::runtime::{RuntimeCommand, RuntimeEvent, RuntimeHandle};
+use crate::runtime::{RuntimeCommand, RuntimeEvent, RuntimeHandle, TurnId};
 
 fn app() -> AgentLabApp {
     let store = Store::open_in_memory().unwrap();
@@ -140,6 +142,7 @@ struct Bench {
     lab_id: Uuid,
     agent_id: Uuid,
     token: Secret,
+    acting: Option<TurnId>,
 }
 
 fn bench() -> Bench {
@@ -158,6 +161,7 @@ fn bench() -> Bench {
         lab_id: lab.id,
         agent_id: agent.id,
         token,
+        acting: None,
     };
     bench.sent();
     bench
@@ -251,6 +255,81 @@ impl Bench {
         origin
     }
 
+    fn dispatched_by_env_overseer(&mut self, depth: u8) -> Uuid {
+        let command_lab = Lab {
+            kind: LabKind::Command,
+            ..Lab::new("Command", PathBuf::from("/tmp/remote-command"), [0.0, 0.0])
+        };
+        let chief = AgentConfig::new_env_overseer(command_lab.id, Provider::Claude);
+        let sender = chief.id;
+        self.app.labs.push(command_lab);
+        self.app.agents.push(chief);
+        let origin = TaskOrigin {
+            sender: Some(sender),
+            depth,
+        };
+        self.app
+            .start_turn(self.agent_id, "ship it".to_string(), None, origin);
+        sender
+    }
+
+    fn turn_id(&self) -> TurnId {
+        let current = self.app.turn(self.agent_id).id;
+        self.acting.unwrap_or(if current == TurnId::default() {
+            TurnId::fresh()
+        } else {
+            current
+        })
+    }
+
+    fn as_turn(&mut self, id: TurnId, act: impl FnOnce(&mut Self)) {
+        self.acting = Some(id);
+        act(self);
+        self.acting = None;
+    }
+
+    fn workflow_step(&mut self) {
+        self.as_turn(TurnId::fresh(), |b| b.set_status(AgentStatus::Thinking));
+    }
+
+    fn bind_session(&mut self, session_id: &str) {
+        self.emit(RuntimeEvent::SessionBound {
+            agent_id: self.agent_id,
+            turn_id: self.turn_id(),
+            session_id: session_id.to_string(),
+        });
+    }
+
+    fn start_tool(&mut self, call_id: &str) {
+        self.emit(RuntimeEvent::ToolStarted {
+            agent_id: self.agent_id,
+            turn_id: self.turn_id(),
+            call_id: call_id.to_string(),
+            tool_name: "Bash".to_string(),
+            summary: "cargo test".to_string(),
+            station: StationKind::ToolTerminal,
+        });
+    }
+
+    fn write_text(&mut self, delta: &str) {
+        self.emit(RuntimeEvent::TextDelta {
+            agent_id: self.agent_id,
+            turn_id: self.turn_id(),
+            delta: delta.to_string(),
+        });
+    }
+
+    fn origin(&self) -> Option<TaskOrigin> {
+        self.app.dispatch_guard.origin(self.agent_id)
+    }
+
+    fn end_blocked_turn(&mut self, prompt: &str) {
+        self.set_status(AgentStatus::NeedsApproval {
+            reason: "needs shell".to_string(),
+            pending_prompt: prompt.to_string(),
+        });
+    }
+
     fn emit(&mut self, event: RuntimeEvent) {
         self.events.send(event).unwrap();
         self.app.drain_runtime_events();
@@ -259,6 +338,7 @@ impl Bench {
     fn complete_turn(&mut self, reply: &str) {
         self.emit(RuntimeEvent::TurnCompleted {
             agent_id: self.agent_id,
+            turn_id: self.turn_id(),
             final_text: reply.to_string(),
             usage: TurnUsage::default(),
             duration_secs: 1.0,
@@ -269,6 +349,7 @@ impl Bench {
     fn report_blocked(&mut self, prompt: &str) {
         self.emit(RuntimeEvent::PermissionBlocked {
             agent_id: self.agent_id,
+            turn_id: self.turn_id(),
             reason: "needs shell".to_string(),
             pending_prompt: prompt.to_string(),
         });
@@ -315,17 +396,88 @@ impl Bench {
             .collect()
     }
 
+    fn click_in_window(&mut self, label: &str) {
+        self.app.open_agent_window(self.agent_id);
+        let ctx = egui::Context::default();
+        for _ in 0..3 {
+            self.frame(&ctx, vec![]);
+        }
+        let button = self
+            .frame(&ctx, vec![])
+            .into_iter()
+            .find_map(|(text, center)| (text == label).then_some(center))
+            .unwrap_or_else(|| panic!("no {label:?} button is drawn"));
+        self.frame(&ctx, vec![egui::Event::PointerMoved(button)]);
+        for pressed in [true, false] {
+            let click = egui::Event::PointerButton {
+                pos: button,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            self.frame(&ctx, vec![click]);
+        }
+    }
+
+    fn stop_from_phone(&mut self) {
+        let agent_id = self.agent_id;
+        done(self.run(RemoteAction::Stop { agent_id }));
+    }
+
+    fn fail_turn(&mut self, error: &str) {
+        self.emit(RuntimeEvent::TurnFailed {
+            agent_id: self.agent_id,
+            turn_id: self.turn_id(),
+            error: error.to_string(),
+        });
+        self.set_status(AgentStatus::Error(error.to_string()));
+    }
+
+    fn cancel_turn(&mut self) {
+        self.fail_turn("Turn cancelled by user");
+    }
+
+    fn cancels_sent(&mut self) -> usize {
+        self.sent()
+            .iter()
+            .filter(|c| {
+                matches!(
+                    c,
+                    RuntimeCommand::CancelAgent { .. } | RuntimeCommand::ResetSession { .. }
+                )
+            })
+            .count()
+    }
+
     fn block_running_turn(&mut self, prompt: &str) {
         let agent_id = self.agent_id;
         self.report_blocked(prompt);
+        self.set_status(AgentStatus::Thinking);
         self.complete_turn("I was blocked");
         self.emit(RuntimeEvent::StatusChanged {
             agent_id,
+            turn_id: self.turn_id(),
             status: AgentStatus::NeedsApproval {
                 reason: "needs shell".to_string(),
                 pending_prompt: prompt.to_string(),
             },
         });
+    }
+
+    fn set_status(&mut self, status: AgentStatus) {
+        self.emit(RuntimeEvent::StatusChanged {
+            agent_id: self.agent_id,
+            turn_id: self.turn_id(),
+            status,
+        });
+    }
+
+    fn task_notices(&mut self) -> Vec<WatchKind> {
+        self.take_watch_events()
+            .into_iter()
+            .map(|e| e.kind)
+            .filter(|kind| !matches!(kind, WatchKind::NeedsApproval(_)))
+            .collect()
     }
 
     fn take_watch_events(&mut self) -> Vec<WatchEvent> {
@@ -609,6 +761,7 @@ fn messages_return_the_last_fifty_including_a_partial_reply() {
     b.events
         .send(RuntimeEvent::TextDelta {
             agent_id: b.agent_id,
+            turn_id: b.turn_id(),
             delta: "Half a rep".to_string(),
         })
         .unwrap();
@@ -627,6 +780,7 @@ fn messages_return_the_last_fifty_including_a_partial_reply() {
 #[test]
 fn message_version_follows_text_and_tool_changes() {
     let mut b = bench();
+    let turn_id = b.turn_id();
     let agent_id = b.agent_id;
     let empty = b.message_version();
     assert_eq!(b.messages(Some(empty.clone())), RemoteReply::Unchanged);
@@ -634,6 +788,7 @@ fn message_version_follows_text_and_tool_changes() {
     b.events
         .send(RuntimeEvent::ToolStarted {
             agent_id,
+            turn_id,
             call_id: "t1".to_string(),
             tool_name: "Bash".to_string(),
             summary: "cargo test".to_string(),
@@ -647,6 +802,7 @@ fn message_version_follows_text_and_tool_changes() {
     b.events
         .send(RuntimeEvent::ToolFinished {
             agent_id,
+            turn_id,
             call_id: "t1".to_string(),
             ok: true,
             summary: "ok".to_string(),
@@ -659,6 +815,7 @@ fn message_version_follows_text_and_tool_changes() {
     b.events
         .send(RuntimeEvent::TextDelta {
             agent_id,
+            turn_id,
             delta: "Done".to_string(),
         })
         .unwrap();
@@ -744,6 +901,7 @@ fn send_never_replaces_a_turn_that_was_just_requested() {
     b.events
         .send(RuntimeEvent::TurnFailed {
             agent_id: b.agent_id,
+            turn_id: b.turn_id(),
             error: "cancelled".to_string(),
         })
         .unwrap();
@@ -786,7 +944,7 @@ fn stop_cancels_the_agent_and_is_audited() {
 
     assert!(matches!(
         b.sent().as_slice(),
-        [RuntimeCommand::CancelAgent { agent_id: id }] if *id == agent_id
+        [RuntimeCommand::CancelAgent { agent_id: id, .. }] if *id == agent_id
     ));
     assert_eq!(b.remote_audit().len(), 1);
 }
@@ -811,6 +969,7 @@ fn stall_list_is_newest_first_and_explains_each_stall() {
     b.events
         .send(RuntimeEvent::StatusChanged {
             agent_id: failing,
+            turn_id: TurnId::fresh(),
             status: AgentStatus::Error("cli failed".to_string()),
         })
         .unwrap();
@@ -980,12 +1139,1133 @@ fn allowing_an_overseer_task_once_still_reports_back_to_the_overseer() {
     done(b.permission(PermissionChoice::Once, &block));
     assert_eq!(b.app.dispatch_guard.origin(b.agent_id), Some(origin));
 
-    b.take_watch_events();
+    b.app
+        .poll_auto_watch(Instant::now() + UNAPPROVED_REMINDER * 2);
     b.complete_turn("All built");
     let events = b.take_watch_events();
-    assert_eq!(events.len(), 1, "got: {events:?}");
-    assert_eq!(events[0].kind, WatchKind::TaskDone("All built".to_string()));
+    let kinds: Vec<_> = events.iter().map(|e| e.kind.clone()).collect();
+    assert_eq!(kinds, [task_done("All built")]);
     assert_eq!(events[0].depth, 3);
+}
+
+fn task_done(reply: &str) -> WatchKind {
+    WatchKind::TaskDone(reply.to_string())
+}
+
+fn blocked_task_closed() -> WatchKind {
+    WatchKind::BlockedTaskClosed("I was blocked".to_string())
+}
+
+#[test]
+fn a_task_that_was_not_blocked_reports_done_at_once() {
+    let mut b = bench();
+    b.dispatched_by_lab_overseer(3);
+    b.complete_turn("All built");
+
+    assert_eq!(b.task_notices(), [task_done("All built")]);
+}
+
+#[test]
+fn a_block_is_reported_before_the_blocked_turn_ends() {
+    let mut b = bench();
+    b.dispatched_by_lab_overseer(3);
+    b.report_blocked("run it");
+
+    let events = b.take_watch_events();
+    assert_eq!(events.len(), 1, "got: {events:?}");
+    let needs_approval = WatchKind::NeedsApproval("needs shell".to_string());
+    assert_eq!(events[0].kind, needs_approval);
+    assert_eq!(events[0].depth, 3);
+}
+
+#[test]
+fn an_approved_task_is_reported_finished_only_once() {
+    let mut b = bench();
+    b.dispatched_by_lab_overseer(3);
+    b.block_running_turn("run it");
+    b.app.approve_once(b.agent_id);
+    b.set_status(AgentStatus::Thinking);
+    b.complete_turn("All built");
+    b.set_status(AgentStatus::Idle);
+
+    assert_eq!(b.task_notices(), [task_done("All built")]);
+}
+
+#[test]
+fn a_task_blocked_twice_is_reported_finished_only_once() {
+    let mut b = bench();
+    b.dispatched_by_lab_overseer(3);
+    b.block_running_turn("run it");
+    b.app.approve_once(b.agent_id);
+    b.block_running_turn("run it");
+    b.app.approve_once(b.agent_id);
+    b.complete_turn("All built");
+
+    assert_eq!(b.task_notices(), [task_done("All built")]);
+}
+
+#[test]
+fn closing_a_blocked_task_without_a_rerun_tells_the_overseer() {
+    for choice in [PermissionChoice::Dismiss, PermissionChoice::Switch] {
+        let mut b = bench();
+        b.dispatched_by_lab_overseer(3);
+        b.block_running_turn("run it");
+        assert!(b.task_notices().is_empty());
+
+        let block = b.permission_block();
+        done(b.permission(choice, &block));
+
+        let events = b.take_watch_events();
+        assert_eq!(events.len(), 1, "got: {events:?}");
+        assert_eq!(events[0].kind, blocked_task_closed());
+        assert_eq!(events[0].depth, 3);
+    }
+}
+
+#[test]
+fn replacing_a_blocked_task_with_another_turn_tells_the_overseer_once() {
+    let mut b = bench();
+    b.dispatched_by_lab_overseer(3);
+    b.block_running_turn("run it");
+    assert!(b.task_notices().is_empty());
+
+    done(b.send("do something else"));
+    assert_eq!(b.task_notices(), [blocked_task_closed()]);
+    b.set_status(AgentStatus::Thinking);
+    b.complete_turn("Something else is done");
+    b.set_status(AgentStatus::Idle);
+
+    assert!(b.task_notices().is_empty());
+}
+
+#[test]
+fn a_task_nobody_approves_reminds_the_overseer_once() {
+    let mut b = bench();
+    b.dispatched_by_lab_overseer(3);
+    b.block_running_turn("run it");
+    assert!(b.task_notices().is_empty());
+    b.sent();
+
+    b.app.poll_auto_watch(Instant::now());
+    assert!(b.task_notices().is_empty());
+
+    let later = Instant::now() + UNAPPROVED_REMINDER;
+    b.app.poll_auto_watch(later);
+    let prompts = b.sent_prompts();
+    assert_eq!(prompts.len(), 1, "got: {prompts:?}");
+    assert!(prompts[0].0.contains("Builder has not finished your task"));
+    assert!(prompts[0].0.contains("I was blocked"));
+
+    b.app.poll_auto_watch(later + UNAPPROVED_REMINDER);
+    assert!(b.sent().is_empty());
+    assert!(b.task_notices().is_empty());
+
+    b.app.dismiss_approval(b.agent_id);
+    assert_eq!(b.task_notices(), [blocked_task_closed()]);
+}
+
+#[test]
+fn an_approval_refused_by_an_open_terminal_keeps_the_blocked_task() {
+    let mut b = bench();
+    b.dispatched_by_lab_overseer(3);
+    b.block_running_turn("run it");
+    assert!(b.task_notices().is_empty());
+    b.open_terminal();
+    b.app.approve_once(b.agent_id);
+    assert!(b.task_notices().is_empty());
+
+    b.app.dismiss_approval(b.agent_id);
+    assert_eq!(b.task_notices(), [blocked_task_closed()]);
+}
+
+#[test]
+fn dismissing_a_block_of_the_users_own_message_tells_no_overseer() {
+    let mut b = bench();
+    b.dispatched_by_lab_overseer(3);
+    b.complete_turn("All built");
+    b.take_watch_events();
+    done(b.send("my own message"));
+    b.block_running_turn("my own message");
+    b.app.dismiss_approval(b.agent_id);
+
+    assert!(b.task_notices().is_empty());
+}
+
+fn needs_approval() -> WatchKind {
+    WatchKind::NeedsApproval("needs shell".to_string())
+}
+
+fn watched(events: &[WatchEvent]) -> Vec<(WatchKind, u8)> {
+    events.iter().map(|e| (e.kind.clone(), e.depth)).collect()
+}
+
+#[test]
+fn one_block_sends_one_approval_notice_at_the_tasks_depth() {
+    let mut b = bench();
+    b.dispatched_by_lab_overseer(3);
+    b.block_running_turn("run it");
+
+    assert_eq!(watched(&b.take_watch_events()), [(needs_approval(), 3)]);
+}
+
+#[test]
+fn a_block_whose_notice_was_already_delivered_does_not_restart_the_chain_depth() {
+    let mut b = bench();
+    let overseer = b.dispatched_by_lab_overseer(3).sender.unwrap();
+    b.sent();
+    b.report_blocked("run it");
+    b.app.poll_auto_watch(Instant::now() + AUTO_WATCH_DEBOUNCE);
+    assert_eq!(b.sent_prompts().len(), 1);
+    assert_eq!(b.app.dispatch_guard.depth(overseer), 3);
+
+    b.set_status(AgentStatus::Thinking);
+    b.complete_turn("I was blocked");
+    b.set_status(AgentStatus::NeedsApproval {
+        reason: "needs shell".to_string(),
+        pending_prompt: "run it".to_string(),
+    });
+    b.app.poll_auto_watch(Instant::now() + AUTO_WATCH_DEBOUNCE);
+
+    assert!(b.sent_prompts().is_empty());
+    assert_eq!(b.app.dispatch_guard.depth(overseer), 3);
+}
+
+#[test]
+fn several_blocks_in_one_turn_send_one_notice_and_the_next_turn_sends_its_own() {
+    let mut b = bench();
+    b.dispatched_by_lab_overseer(3);
+    b.report_blocked("run it");
+    b.set_status(AgentStatus::Thinking);
+    b.block_running_turn("run it");
+    assert_eq!(watched(&b.take_watch_events()), [(needs_approval(), 3)]);
+
+    b.app.approve_once(b.agent_id);
+    b.block_running_turn("run it");
+    assert_eq!(watched(&b.take_watch_events()), [(needs_approval(), 3)]);
+}
+
+#[test]
+fn an_approval_status_after_the_turn_ended_uses_the_blocked_turns_depth() {
+    let mut b = bench();
+    b.dispatched_by_lab_overseer(3);
+    b.block_running_turn("run it");
+    b.take_watch_events();
+    b.set_status(AgentStatus::NeedsApproval {
+        reason: "needs shell".to_string(),
+        pending_prompt: "run it".to_string(),
+    });
+
+    assert_eq!(watched(&b.take_watch_events()), [(needs_approval(), 3)]);
+}
+
+#[test]
+fn deleting_a_blocked_worker_tells_the_overseer_once() {
+    for already_delivered in [false, true] {
+        let mut b = bench();
+        b.dispatched_by_lab_overseer(3);
+        b.block_running_turn("run it");
+        if already_delivered {
+            b.take_watch_events();
+        }
+
+        b.app.forget_agent(b.agent_id);
+        b.cancel_turn();
+
+        let events = b.take_watch_events();
+        assert_eq!(watched(&events), [(WatchKind::WorkerDeleted, 3)]);
+        assert_eq!(events[0].agent_name, "Builder");
+        assert!(b.app.blocked_tasks.is_empty());
+    }
+}
+
+#[test]
+fn deleting_a_running_worker_tells_the_overseer_once() {
+    let mut b = bench();
+    b.dispatched_by_lab_overseer(3);
+    b.set_status(AgentStatus::Thinking);
+    b.stop_from_phone();
+    b.app.forget_agent(b.agent_id);
+    b.cancel_turn();
+
+    assert_eq!(
+        watched(&b.take_watch_events()),
+        [(WatchKind::WorkerDeleted, 3)]
+    );
+}
+
+#[test]
+fn an_approved_delete_of_a_running_worker_tells_the_overseer() {
+    let mut b = bench();
+    b.dispatched_by_lab_overseer(3);
+    let worker = b.add_agent("Tester");
+    b.emit(RuntimeEvent::StatusChanged {
+        agent_id: worker,
+        turn_id: TurnId::fresh(),
+        status: AgentStatus::Thinking,
+    });
+    let id = b.log_action(
+        delete_agent("Tester"),
+        ActionStatus::Pending("deletes agent".to_string()),
+    );
+    b.take_watch_events();
+
+    done(b.resolve(id, true));
+
+    let events = b.take_watch_events();
+    assert_eq!(watched(&events), [(WatchKind::WorkerDeleted, 0)]);
+    assert_eq!(events[0].agent_name, "Tester");
+}
+
+#[test]
+fn deleting_a_worker_in_the_middle_of_a_blocked_turn_tells_the_overseer_once() {
+    let mut b = bench();
+    b.dispatched_by_lab_overseer(3);
+    b.report_blocked("run it");
+    b.app.forget_agent(b.agent_id);
+    b.cancel_turn();
+
+    assert_eq!(
+        watched(&b.take_watch_events()),
+        [(WatchKind::WorkerDeleted, 3)]
+    );
+    assert!(b.app.agent_turns.is_empty());
+}
+
+#[test]
+fn deleting_an_idle_worker_tells_nobody() {
+    let mut b = bench();
+    b.dispatched_by_lab_overseer(3);
+    b.complete_turn("All built");
+    b.set_status(AgentStatus::Idle);
+    b.take_watch_events();
+    b.app.forget_agent(b.agent_id);
+
+    assert!(b.take_watch_events().is_empty());
+}
+
+#[test]
+fn deleting_a_worker_keeps_the_notice_of_an_earlier_stop_or_dismissal() {
+    let mut b = bench();
+    b.dispatched_by_lab_overseer(3);
+    b.stop_from_phone();
+    b.cancel_turn();
+    b.app.forget_agent(b.agent_id);
+    assert_eq!(
+        watched(&b.take_watch_events()),
+        [(WatchKind::StoppedByUser, 3)]
+    );
+
+    let mut b = bench();
+    b.dispatched_by_lab_overseer(3);
+    b.block_running_turn("run it");
+    b.app.dismiss_approval(b.agent_id);
+    b.app.forget_agent(b.agent_id);
+    assert_eq!(
+        watched(&b.take_watch_events()),
+        [(blocked_task_closed(), 3)]
+    );
+}
+
+#[test]
+fn stopping_a_worker_tells_its_overseer_once_whoever_started_the_turn() {
+    type Start = fn(&mut Bench);
+    let starts: [(&str, Start, u8); 4] = [
+        ("overseer task", |_| {}, 3),
+        (
+            "approved rerun",
+            |b| {
+                b.block_running_turn("run it");
+                b.app.approve_once(b.agent_id);
+            },
+            3,
+        ),
+        (
+            "user message",
+            |b| {
+                b.complete_turn("All built");
+                b.set_status(AgentStatus::Idle);
+                done(b.send("my own message"));
+            },
+            0,
+        ),
+        (
+            "workflow step",
+            |b| {
+                b.complete_turn("All built");
+                b.set_status(AgentStatus::Idle);
+                b.workflow_step();
+            },
+            0,
+        ),
+    ];
+    for (what, start, depth) in starts {
+        for on_pc in [false, true] {
+            let mut b = bench();
+            b.dispatched_by_lab_overseer(3);
+            start(&mut b);
+            b.set_status(AgentStatus::Thinking);
+            b.take_watch_events();
+            b.sent();
+
+            if on_pc {
+                b.click_in_window("Stop");
+            } else {
+                b.stop_from_phone();
+                b.stop_from_phone();
+            }
+            assert!(b.cancels_sent() > 0, "{what}, pc: {on_pc}");
+            b.cancel_turn();
+
+            assert_eq!(
+                watched(&b.take_watch_events()),
+                [(WatchKind::StoppedByUser, depth)],
+                "{what}, pc: {on_pc}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_overseer_reads_a_stop_at_the_tasks_depth() {
+    let mut b = bench();
+    let overseer = b.dispatched_by_lab_overseer(3).sender.unwrap();
+    b.stop_from_phone();
+    b.cancel_turn();
+    b.sent();
+    b.app.poll_auto_watch(Instant::now() + AUTO_WATCH_DEBOUNCE);
+
+    let prompts = b.sent_prompts();
+    assert_eq!(prompts.len(), 1, "got: {prompts:?}");
+    let text = &prompts[0].0;
+    assert!(text.contains("Builder was stopped by the user"), "{text}");
+    assert!(text.contains("unless the user asks"), "{text}");
+    assert_eq!(b.app.dispatch_guard.depth(overseer), 3);
+}
+
+#[test]
+fn stopping_a_blocked_turn_that_still_runs_tells_the_overseer_once() {
+    let mut b = bench();
+    b.dispatched_by_lab_overseer(3);
+    b.report_blocked("run it");
+    b.take_watch_events();
+    b.stop_from_phone();
+    b.set_status(AgentStatus::Thinking);
+    b.cancel_turn();
+
+    assert_eq!(
+        watched(&b.take_watch_events()),
+        [(WatchKind::StoppedByUser, 3)]
+    );
+}
+
+#[test]
+fn stopping_a_blocked_workflow_step_that_still_runs_tells_the_overseer_once() {
+    let mut b = bench();
+    b.dispatched_by_lab_overseer(3);
+    b.complete_turn("All built");
+    b.workflow_step();
+    b.report_blocked("");
+    b.take_watch_events();
+    b.stop_from_phone();
+    b.fail_turn("claude exited with code 143");
+
+    assert_eq!(
+        watched(&b.take_watch_events()),
+        [(WatchKind::StoppedByUser, 0)]
+    );
+}
+
+#[test]
+fn stopping_a_worker_that_waits_for_approval_closes_the_request_once() {
+    let mut b = bench();
+    b.dispatched_by_lab_overseer(3);
+    b.block_running_turn("run it");
+    b.take_watch_events();
+    b.stop_from_phone();
+    b.stop_from_phone();
+    b.app
+        .poll_auto_watch(Instant::now() + UNAPPROVED_REMINDER * 2);
+
+    assert_eq!(b.app.statuses[&b.agent_id], AgentStatus::Idle);
+    let overseer = b.app.agents[1].id;
+    assert_eq!(b.app.dispatch_guard.depth(overseer), 3);
+    let prompts = b.sent_prompts();
+    let last = &prompts.last().unwrap().0;
+    assert_eq!(last.matches("- Builder was").count(), 1, "{last}");
+    assert!(last.contains("stopped by the user"), "{last}");
+    assert!(b.take_watch_events().is_empty());
+}
+
+#[test]
+fn a_stop_that_loses_against_a_block_still_stops_the_task() {
+    let mut b = bench();
+    b.dispatched_by_lab_overseer(3);
+    b.stop_from_phone();
+    b.block_running_turn("run it");
+
+    assert_eq!(b.app.statuses[&b.agent_id], AgentStatus::Idle);
+    assert!(b.app.blocked_tasks.is_empty());
+    assert_eq!(b.task_notices(), [WatchKind::StoppedByUser]);
+}
+
+#[test]
+fn a_stop_that_comes_too_late_reports_the_finished_task_only() {
+    let mut b = bench();
+    b.dispatched_by_lab_overseer(3);
+    b.stop_from_phone();
+    b.complete_turn("All built");
+    b.set_status(AgentStatus::Idle);
+    assert_eq!(b.task_notices(), [task_done("All built")]);
+
+    done(b.send("next"));
+    b.fail_turn("exit code 1");
+    assert_eq!(
+        b.task_notices(),
+        [WatchKind::Failed("exit code 1".to_string())]
+    );
+}
+
+#[test]
+fn a_stopped_turn_that_ends_with_another_error_is_not_reported_as_failed() {
+    let mut b = bench();
+    b.dispatched_by_lab_overseer(3);
+    b.stop_from_phone();
+    b.fail_turn("browser is not reachable");
+
+    assert_eq!(b.task_notices(), [WatchKind::StoppedByUser]);
+}
+
+#[test]
+fn a_stop_sends_one_cancel_however_often_the_turn_reports_its_status() {
+    let mut b = bench();
+    b.dispatched_by_lab_overseer(3);
+    b.sent();
+    b.stop_from_phone();
+    b.set_status(AgentStatus::Thinking);
+    b.set_status(AgentStatus::Thinking);
+
+    assert_eq!(b.cancels_sent(), 1);
+}
+
+#[test]
+fn a_turn_started_over_a_pending_stop_is_not_stopped_itself() {
+    let mut b = bench();
+    b.dispatched_by_lab_overseer(3);
+    b.stop_from_phone();
+    b.app
+        .send_prompt_to_agent(b.agent_id, "my own message".to_string());
+    b.sent();
+    b.set_status(AgentStatus::Thinking);
+
+    assert_eq!(b.cancels_sent(), 0);
+    assert_eq!(
+        watched(&b.take_watch_events()),
+        [(WatchKind::StoppedByUser, 3)]
+    );
+}
+
+#[test]
+fn a_cancel_nobody_asked_for_and_a_stop_of_an_idle_worker_tell_nobody() {
+    let mut b = bench();
+    b.dispatched_by_lab_overseer(3);
+    b.cancel_turn();
+    b.set_status(AgentStatus::Idle);
+    b.stop_from_phone();
+
+    assert!(b.take_watch_events().is_empty());
+}
+
+#[test]
+fn stops_and_deletes_tell_nobody_while_auto_watch_is_off() {
+    let mut b = bench();
+    b.dispatched_by_lab_overseer(3);
+    b.app.auto_watch_default = false;
+    b.stop_from_phone();
+    b.cancel_turn();
+    done(b.send("next"));
+    b.app.forget_agent(b.agent_id);
+    b.app.auto_watch_default = true;
+
+    assert!(b.take_watch_events().is_empty());
+}
+
+#[test]
+fn stopping_a_task_of_the_environment_overseer_tells_it_once() {
+    for blocked in [false, true] {
+        let mut b = bench();
+        b.app.agents[0].kind = AgentKind::LabOverseer;
+        b.app.auto_watch_default = true;
+        let chief_id = b.dispatched_by_env_overseer(1);
+        if blocked {
+            b.block_running_turn("ship it");
+        }
+        b.sent();
+
+        b.stop_from_phone();
+        b.stop_from_phone();
+        if !blocked {
+            b.cancel_turn();
+        }
+
+        let feedback = &b.app.pending_feedback[&chief_id];
+        assert_eq!(feedback.len(), 1, "got: {feedback:?}");
+        assert!(feedback[0].contains("Builder (Lab Web) was stopped by the user"));
+        assert!(feedback[0].contains("unless the user asks"));
+        assert_eq!(b.app.messages[&chief_id].len(), 1);
+        assert!(b.sent_prompts().is_empty());
+        assert!(b.take_watch_events().is_empty());
+    }
+}
+
+#[test]
+fn stopping_an_overseer_that_runs_the_users_message_tells_nobody() {
+    let mut b = bench();
+    b.dispatched_by_lab_overseer(3);
+    b.app.agents[0].kind = AgentKind::LabOverseer;
+    b.stop_from_phone();
+    b.cancel_turn();
+
+    assert!(b.app.pending_feedback.is_empty());
+    assert!(b.take_watch_events().is_empty());
+}
+
+#[test]
+fn a_stop_that_came_too_late_is_not_reported_when_the_next_turn_starts() {
+    for stopped_while_compacting in [false, true] {
+        let mut b = bench();
+        b.dispatched_by_lab_overseer(3);
+        b.set_status(AgentStatus::Thinking);
+        if stopped_while_compacting {
+            b.complete_turn("All built");
+            b.stop_from_phone();
+        } else {
+            b.stop_from_phone();
+            b.complete_turn("All built");
+        }
+        b.app
+            .send_prompt_to_agent(b.agent_id, "my own message".to_string());
+
+        assert_eq!(
+            watched(&b.take_watch_events()),
+            [(task_done("All built"), 3)],
+            "while compacting: {stopped_while_compacting}"
+        );
+    }
+}
+
+#[test]
+fn a_turn_started_over_a_stopped_block_reports_the_stop_at_the_tasks_depth() {
+    let mut b = bench();
+    b.dispatched_by_lab_overseer(3);
+    b.report_blocked("run it");
+    b.stop_from_phone();
+    b.complete_turn("I was blocked");
+    let blocked = b.turn_id();
+    b.app
+        .send_prompt_to_agent(b.agent_id, "my own message".to_string());
+    b.as_turn(blocked, |b| b.end_blocked_turn("run it"));
+
+    assert_eq!(
+        watched(&b.take_watch_events()),
+        [(needs_approval(), 3), (WatchKind::StoppedByUser, 3)]
+    );
+    assert_eq!(b.origin(), Some(TaskOrigin::USER));
+
+    let mut b = bench();
+    let chief = b.dispatched_by_env_overseer(1);
+    b.report_blocked("ship it");
+    b.stop_from_phone();
+    b.complete_turn("I was blocked");
+    b.app
+        .send_prompt_to_agent(b.agent_id, "my own message".to_string());
+    assert_eq!(b.app.pending_feedback[&chief].len(), 1);
+}
+
+#[test]
+fn the_end_of_a_replaced_turn_does_not_touch_the_turn_that_replaced_it() {
+    for error in ["claude exited with code 143", "Turn cancelled by user"] {
+        let mut b = bench();
+        let first = b.dispatched_by_lab_overseer(3);
+        b.report_blocked("run it");
+        b.stop_from_phone();
+        let replaced = b.turn_id();
+        let second = TaskOrigin { depth: 5, ..first };
+        b.app
+            .start_turn(b.agent_id, "second task".to_string(), None, second);
+        b.set_status(AgentStatus::Thinking);
+        b.as_turn(replaced, |b| b.fail_turn(error));
+
+        assert_eq!(b.origin(), Some(second), "{error}");
+        assert_eq!(b.app.statuses[&b.agent_id], AgentStatus::Thinking);
+        assert_eq!(b.task_notices(), [WatchKind::StoppedByUser], "{error}");
+
+        b.complete_turn("Second is built");
+        b.set_status(AgentStatus::Idle);
+        assert_eq!(
+            watched(&b.take_watch_events()),
+            [(task_done("Second is built"), 5)]
+        );
+        assert_eq!(b.app.statuses[&b.agent_id], AgentStatus::Idle);
+    }
+}
+
+#[test]
+fn a_replaced_turn_that_still_finishes_is_not_reported_after_its_stop() {
+    let mut b = bench();
+    b.dispatched_by_lab_overseer(3);
+    b.report_blocked("run it");
+    b.stop_from_phone();
+    let replaced = b.turn_id();
+    b.app
+        .send_prompt_to_agent(b.agent_id, "my own message".to_string());
+    b.as_turn(replaced, |b| b.complete_turn("I was blocked"));
+
+    assert_eq!(b.task_notices(), [WatchKind::StoppedByUser]);
+    assert_eq!(b.origin(), Some(TaskOrigin::USER));
+    b.report_blocked("my own message");
+    assert_eq!(watched(&b.take_watch_events()), [(needs_approval(), 0)]);
+}
+
+#[test]
+fn a_closed_block_leaves_no_overseer_link_for_later_workflow_steps() {
+    type Close = fn(&mut Bench);
+    let ways: [(&str, Close); 6] = [
+        ("dismiss", |b| b.app.dismiss_approval(b.agent_id)),
+        ("switch", |b| {
+            b.app
+                .switch_permission_mode(b.agent_id, PermissionMode::Auto)
+        }),
+        ("stop", |b| b.stop_from_phone()),
+        ("new session", |b| b.click_in_window("New Session")),
+        ("workflow step starts", |b| b.workflow_step()),
+        ("blocked turn fails", |b| {
+            b.app.approve_once(b.agent_id);
+            b.report_blocked("run it");
+            b.fail_turn("exit code 1");
+        }),
+    ];
+    for (what, close) in ways {
+        let mut b = bench();
+        let overseer = AgentConfig::new_lab_overseer(b.lab_id, Provider::Claude);
+        b.app.agents.push(overseer);
+        b.app.auto_watch_default = true;
+        b.dispatched_by_env_overseer(4);
+        b.block_running_turn("run it");
+        close(&mut b);
+        assert_eq!(
+            b.app.dispatch_guard.blocked_origin(b.agent_id),
+            None,
+            "{what}"
+        );
+        b.take_watch_events();
+        b.app.pending_feedback.clear();
+
+        b.workflow_step();
+        b.app.forget_agent(b.agent_id);
+
+        assert_eq!(
+            watched(&b.take_watch_events()),
+            [(WatchKind::WorkerDeleted, 0)],
+            "{what}"
+        );
+        assert!(b.app.pending_feedback.is_empty(), "{what}");
+    }
+}
+
+#[test]
+fn dismissing_a_block_while_the_turn_still_runs_keeps_the_overseer_link() {
+    let mut b = bench();
+    let origin = b.dispatched_by_lab_overseer(3);
+    b.report_blocked("run it");
+    b.app.dismiss_approval(b.agent_id);
+    b.set_status(AgentStatus::Thinking);
+    b.complete_turn("I was blocked");
+    b.end_blocked_turn("run it");
+    assert!(b.task_notices().is_empty());
+
+    b.app.approve_once(b.agent_id);
+    assert_eq!(b.origin(), Some(origin));
+}
+
+#[test]
+fn a_late_approval_status_does_not_overwrite_the_approved_run() {
+    let mut b = bench();
+    b.dispatched_by_lab_overseer(3);
+    b.report_blocked("run it");
+    b.complete_turn("I was blocked");
+    let blocked = b.turn_id();
+    b.app.approve_once(b.agent_id);
+    b.as_turn(blocked, |b| b.end_blocked_turn("run it"));
+    assert_eq!(b.app.statuses[&b.agent_id], AgentStatus::Thinking);
+
+    b.set_status(AgentStatus::Thinking);
+    b.complete_turn("All built");
+    b.set_status(AgentStatus::Idle);
+    assert_eq!(b.task_notices(), [task_done("All built")]);
+    assert_eq!(b.app.statuses[&b.agent_id], AgentStatus::Idle);
+}
+
+#[test]
+fn a_late_approval_status_does_not_reopen_a_dismissed_request() {
+    let mut b = bench();
+    b.dispatched_by_lab_overseer(3);
+    b.report_blocked("run it");
+    b.complete_turn("I was blocked");
+    b.app.dismiss_approval(b.agent_id);
+    b.end_blocked_turn("run it");
+
+    assert_eq!(b.app.statuses[&b.agent_id], AgentStatus::Idle);
+    assert_eq!(b.task_notices(), [blocked_task_closed()]);
+}
+
+#[test]
+fn a_task_blocked_while_auto_watch_is_off_is_not_held() {
+    let mut b = bench();
+    b.dispatched_by_lab_overseer(3);
+    b.app.auto_watch_default = false;
+    b.block_running_turn("run it");
+    assert!(b.app.blocked_tasks.is_empty());
+
+    b.app.auto_watch_default = true;
+    b.app
+        .poll_auto_watch(Instant::now() + UNAPPROVED_REMINDER * 2);
+    b.app.dismiss_approval(b.agent_id);
+    assert!(b.take_watch_events().is_empty());
+}
+
+#[test]
+fn resetting_the_session_of_a_running_worker_stops_it_like_the_user() {
+    for blocked in [false, true] {
+        let mut b = bench();
+        b.dispatched_by_lab_overseer(3);
+        b.set_status(AgentStatus::Thinking);
+        if blocked {
+            b.report_blocked("run it");
+        }
+        b.take_watch_events();
+        b.sent();
+
+        b.app
+            .store
+            .update_agent_session(b.agent_id, Some("old-session"))
+            .unwrap();
+
+        b.click_in_window("New Session");
+        assert_eq!(b.cancels_sent(), 1, "blocked: {blocked}");
+        b.bind_session("old-session");
+        b.cancel_turn();
+
+        assert_eq!(
+            watched(&b.take_watch_events()),
+            [(WatchKind::StoppedByUser, 3)],
+            "blocked: {blocked}"
+        );
+        assert_eq!(b.app.agents[0].session_id, None);
+        let saved = b.app.store.load_all_agents().unwrap();
+        let saved = saved.iter().find(|a| a.id == b.agent_id).unwrap();
+        assert_eq!(saved.session_id, None);
+
+        done(b.send("next"));
+        b.bind_session("new-session");
+        b.complete_turn("Done");
+        assert_eq!(
+            b.app.agents[0].session_id.as_deref(),
+            Some("new-session"),
+            "only the reset turn loses its session"
+        );
+    }
+}
+
+#[test]
+fn resetting_the_session_during_compaction_cancels_it_without_a_notice() {
+    let mut b = bench();
+    b.dispatched_by_lab_overseer(3);
+    b.set_status(AgentStatus::Thinking);
+    b.complete_turn("All built");
+    b.take_watch_events();
+    b.sent();
+
+    b.click_in_window("New Session");
+
+    assert_eq!(b.cancels_sent(), 1);
+    assert_eq!(b.app.statuses[&b.agent_id], AgentStatus::Idle);
+    b.set_status(AgentStatus::Idle);
+    assert!(b.take_watch_events().is_empty());
+}
+
+#[test]
+fn deleting_a_worker_on_a_task_of_the_environment_overseer_tells_it_once() {
+    type Setup = fn(&mut Bench);
+    let states: [(&str, Setup, usize); 6] = [
+        ("running", |b| b.set_status(AgentStatus::Thinking), 1),
+        ("stop pending", |b| b.stop_from_phone(), 1),
+        ("blocked", |b| b.block_running_turn("ship it"), 1),
+        (
+            "lab overseer",
+            |b| b.app.agents[0].kind = AgentKind::LabOverseer,
+            1,
+        ),
+        (
+            "finished",
+            |b| {
+                b.complete_turn("Shipped");
+                b.set_status(AgentStatus::Idle);
+            },
+            0,
+        ),
+        (
+            "compacting",
+            |b| {
+                b.set_status(AgentStatus::Thinking);
+                b.complete_turn("Shipped");
+            },
+            0,
+        ),
+    ];
+    for (what, setup, expected) in states {
+        for whole_lab in [false, true] {
+            let mut b = bench();
+            let chief = b.dispatched_by_env_overseer(1);
+            setup(&mut b);
+            b.sent();
+            if whole_lab {
+                b.app.forget_lab(b.lab_id);
+            } else {
+                b.app.forget_agent(b.agent_id);
+            }
+            b.cancel_turn();
+
+            let feedback = b.app.pending_feedback.remove(&chief).unwrap_or_default();
+            assert_eq!(feedback.len(), expected, "{what}: {feedback:?}");
+            if let Some(text) = feedback.first() {
+                assert!(text.contains("(Lab Web) was deleted"), "{text}");
+                assert!(text.contains("unless the user asks"), "{text}");
+            }
+            assert!(b.sent_prompts().is_empty(), "{what}");
+        }
+    }
+}
+
+#[test]
+fn deleting_a_worker_that_compacts_after_its_task_tells_nobody() {
+    let mut b = bench();
+    b.dispatched_by_lab_overseer(3);
+    b.set_status(AgentStatus::Thinking);
+    b.complete_turn("All built");
+    b.take_watch_events();
+    b.app.forget_agent(b.agent_id);
+
+    assert!(b.take_watch_events().is_empty());
+}
+
+#[test]
+fn a_late_block_of_a_replaced_turn_does_not_close_the_new_task() {
+    let mut b = bench();
+    let first = b.dispatched_by_lab_overseer(3);
+    b.report_blocked("run it");
+    let replaced = b.turn_id();
+    let second = TaskOrigin { depth: 5, ..first };
+    b.app
+        .start_turn(b.agent_id, "second task".to_string(), None, second);
+    b.take_watch_events();
+    b.as_turn(replaced, |b| {
+        b.report_blocked("run it");
+        b.cancel_turn();
+    });
+    b.set_status(AgentStatus::Thinking);
+    b.complete_turn("Second is built");
+    b.set_status(AgentStatus::Idle);
+
+    assert_eq!(
+        watched(&b.take_watch_events()),
+        [(task_done("Second is built"), 5)]
+    );
+}
+
+#[test]
+fn a_turn_that_fails_before_the_one_it_replaced_has_ended_keeps_its_own_result() {
+    let mut b = bench();
+    let first = b.dispatched_by_lab_overseer(3);
+    b.set_status(AgentStatus::Thinking);
+    let replaced = b.turn_id();
+    let second = TaskOrigin { depth: 5, ..first };
+    b.app
+        .start_turn(b.agent_id, "second task".to_string(), None, second);
+    b.fail_turn("Failed to spawn `claude`");
+    let turns_counted = b
+        .app
+        .usage_stats
+        .get(&b.agent_id)
+        .map_or(0, |s| s.total_turns);
+    b.as_turn(replaced, |b| {
+        b.bind_session("replaced-session");
+        b.complete_turn("First is built");
+        b.set_status(AgentStatus::Idle);
+    });
+
+    let failed = WatchKind::Failed("Failed to spawn `claude`".to_string());
+    assert_eq!(watched(&b.take_watch_events()), [(failed, 5)]);
+    assert!(matches!(b.app.statuses[&b.agent_id], AgentStatus::Error(_)));
+    assert_eq!(b.app.agents[0].session_id, None);
+    assert!(!b.app.messages[&b.agent_id]
+        .iter()
+        .any(|m| m.content == "First is built"));
+    assert_eq!(
+        b.app.usage_stats[&b.agent_id].total_turns,
+        turns_counted + 1,
+        "the replaced turn still used tokens"
+    );
+}
+
+#[test]
+fn late_output_of_a_replaced_turn_stays_out_of_the_new_reply() {
+    let mut b = bench();
+    b.dispatched_by_lab_overseer(3);
+    b.write_text("old text");
+    b.start_tool("first");
+    b.report_blocked("run it");
+    let replaced = b.turn_id();
+    b.app.send_prompt_to_agent(b.agent_id, "next".to_string());
+    b.as_turn(replaced, |b| {
+        b.write_text(" and late text");
+        b.start_tool("late");
+        b.cancel_turn();
+    });
+    assert!(b.app.reply_offsets.is_empty());
+    b.write_text("new reply");
+    b.complete_turn("new reply");
+
+    let chat = &b.app.messages[&b.agent_id];
+    let replies: Vec<_> = chat
+        .iter()
+        .filter(|m| m.role == MessageRole::Assistant)
+        .map(|m| (m.content.as_str(), m.streaming, m.tool_calls.len()))
+        .collect();
+    assert_eq!(replies, [("old text", false, 1), ("new reply", false, 0)]);
+}
+
+#[test]
+fn a_workflow_step_that_replaces_a_turn_inherits_nothing_from_it() {
+    let mut b = bench();
+    b.dispatched_by_lab_overseer(3);
+    b.set_status(AgentStatus::Thinking);
+    b.stop_from_phone();
+    b.workflow_step();
+    b.fail_turn("exit code 1");
+
+    assert_eq!(
+        watched(&b.take_watch_events()),
+        [
+            (WatchKind::StoppedByUser, 3),
+            (WatchKind::Failed("exit code 1".to_string()), 0)
+        ]
+    );
+}
+
+#[test]
+fn a_stop_covers_a_step_that_started_before_the_click_but_was_not_shown_yet() {
+    let mut b = bench();
+    b.dispatched_by_lab_overseer(3);
+    b.complete_turn("All built");
+    b.set_status(AgentStatus::Idle);
+    b.take_watch_events();
+    let unseen_step = TurnId::fresh();
+    b.stop_from_phone();
+    b.as_turn(unseen_step, |b| {
+        b.set_status(AgentStatus::Thinking);
+        b.cancel_turn();
+    });
+    b.workflow_step();
+    b.fail_turn("exit code 1");
+
+    assert_eq!(
+        watched(&b.take_watch_events()),
+        [
+            (WatchKind::StoppedByUser, 0),
+            (WatchKind::Failed("exit code 1".to_string()), 0)
+        ]
+    );
+}
+
+#[test]
+fn a_new_session_on_a_block_that_just_ended_does_not_reach_the_next_step() {
+    let mut b = bench();
+    b.dispatched_by_lab_overseer(3);
+    b.report_blocked("run it");
+    b.set_status(AgentStatus::Thinking);
+    b.complete_turn("I was blocked");
+    b.click_in_window("New Session");
+    b.end_blocked_turn("run it");
+    assert_eq!(b.app.statuses[&b.agent_id], AgentStatus::Idle);
+    assert_eq!(b.task_notices(), [WatchKind::StoppedByUser]);
+
+    b.workflow_step();
+    b.bind_session("step-session");
+    b.complete_turn("Step done");
+    b.set_status(AgentStatus::Idle);
+    assert_eq!(b.app.agents[0].session_id.as_deref(), Some("step-session"));
+}
+
+#[test]
+fn a_new_session_survives_a_replacement_before_the_old_turn_has_ended() {
+    let mut b = bench();
+    b.dispatched_by_lab_overseer(3);
+    b.report_blocked("run it");
+    let replaced = b.turn_id();
+    b.click_in_window("New Session");
+    b.app.send_prompt_to_agent(b.agent_id, "next".to_string());
+    b.as_turn(replaced, |b| {
+        b.bind_session("old-session");
+        b.cancel_turn();
+    });
+    assert_eq!(b.app.agents[0].session_id, None);
+
+    b.bind_session("new-session");
+    assert_eq!(b.app.agents[0].session_id.as_deref(), Some("new-session"));
+}
+
+#[test]
+fn a_new_session_on_an_idle_agent_clears_its_session_and_chat() {
+    let mut b = bench();
+    b.dispatched_by_lab_overseer(3);
+    b.bind_session("old-session");
+    b.complete_turn("All built");
+    b.set_status(AgentStatus::Idle);
+    b.app
+        .store
+        .update_agent_session(b.agent_id, Some("old-session"))
+        .unwrap();
+    b.take_watch_events();
+    b.sent();
+
+    b.click_in_window("New Session");
+
+    let saved = b.app.store.load_all_agents().unwrap();
+    let saved = saved.iter().find(|a| a.id == b.agent_id).unwrap();
+    assert_eq!(saved.session_id, None);
+    assert_eq!(b.app.agents[0].session_id, None);
+    assert!(b.app.messages[&b.agent_id].is_empty());
+    assert!(b.sent().iter().any(
+        |c| matches!(c, RuntimeCommand::ResetSession { agent_id, .. } if *agent_id == b.agent_id)
+    ));
+    assert!(b.take_watch_events().is_empty());
+}
+
+#[test]
+fn resetting_the_session_closes_a_blocked_task() {
+    let mut b = bench();
+    b.dispatched_by_lab_overseer(3);
+    b.block_running_turn("run it");
+    b.take_watch_events();
+
+    b.click_in_window("New Session");
+
+    assert_eq!(b.app.statuses[&b.agent_id], AgentStatus::Idle);
+    assert!(b.app.blocked_tasks.is_empty());
+    assert_eq!(
+        watched(&b.take_watch_events()),
+        [(blocked_task_closed(), 3)]
+    );
 }
 
 #[test]
@@ -1188,27 +2468,7 @@ fn clicking_approve_once_in_the_chat_window_resends_the_blocked_turn() {
     let origin = b.dispatched_by_lab_overseer(3);
     b.block_running_turn("run it");
     b.sent();
-    b.app.open_agent_window(b.agent_id);
-    let ctx = egui::Context::default();
-    for _ in 0..3 {
-        b.frame(&ctx, vec![]);
-    }
-    let button = b
-        .frame(&ctx, vec![])
-        .into_iter()
-        .find_map(|(text, center)| (text == "Approve Once (Auto)").then_some(center))
-        .expect("the approve button is drawn");
-
-    b.frame(&ctx, vec![egui::Event::PointerMoved(button)]);
-    for pressed in [true, false] {
-        let click = egui::Event::PointerButton {
-            pos: button,
-            button: egui::PointerButton::Primary,
-            pressed,
-            modifiers: egui::Modifiers::NONE,
-        };
-        b.frame(&ctx, vec![click]);
-    }
+    b.click_in_window("Approve Once (Auto)");
 
     assert_eq!(
         b.sent_prompts(),
@@ -1339,6 +2599,7 @@ fn old_screen_cannot_approve_the_same_request_blocked_again() {
         b.events
             .send(RuntimeEvent::PermissionBlocked {
                 agent_id: b.agent_id,
+                turn_id: b.turn_id(),
                 reason: "needs shell".to_string(),
                 pending_prompt: "run it".to_string(),
             })
@@ -1364,6 +2625,7 @@ fn a_busy_activity_log_does_not_change_the_block_on_screen() {
     b.events
         .send(RuntimeEvent::PermissionBlocked {
             agent_id: b.agent_id,
+            turn_id: b.turn_id(),
             reason: "needs shell".to_string(),
             pending_prompt: "run it".to_string(),
         })

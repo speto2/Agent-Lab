@@ -10,6 +10,7 @@ use agent_lab::runtime::claude::{
 };
 use agent_lab::runtime::protocol::{RuntimeEvent, TurnRequest};
 use agent_lab::runtime::terminal::env_wrapped_command;
+use agent_lab::runtime::TurnId;
 use std::ffi::OsString;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -21,6 +22,7 @@ fn request(provider: Provider, root: PathBuf) -> TurnRequest {
     let lab = Lab::new("Lab", root, [0.0, 0.0]);
     let agent = AgentConfig::new(lab.id, "Tester", "Worker", provider);
     TurnRequest {
+        turn_id: TurnId::fresh(),
         agent,
         lab,
         linked_dirs: Vec::new(),
@@ -298,6 +300,13 @@ case "$last" in
   FAIL) echo "simulated claude crash" >&2; exit 3 ;;
   SLOW) sleep 30; exit 0 ;;
   MID) sleep 1 ;;
+  HOLDOUT:*)
+    echo '{"type":"system","subtype":"init","session_id":"s-holdout"}'
+    echo $$ > "$(dirname "$0")/claude.${last#*:}.pid"; exec sleep 30 >/dev/null 2>&1 ;;
+  OVERLAP:*)
+    alive=no; kill -0 "$(cat "$(dirname "$0")/claude.${last#*:}.pid")" 2>/dev/null && alive=yes
+    echo '{"type":"result","subtype":"success","is_error":false,"result":"other CLI alive: '$alive'","session_id":"s-overlap"}'
+    exit 0 ;;
   HANG) echo $$ > "$(dirname "$0")/claude.pid"; exec sleep 30 ;;
   BADUTF8)
     printf '\377\376 not utf-8\n'
@@ -371,6 +380,9 @@ if [ "$last" = "/compact" ]; then
       echo "simulated compact failure" >&2
       exit 1 ;;
   esac
+  for arg in "$@"; do
+    case "$arg" in conv-slow-*) echo x > "$(dirname "$0")/agy.$arg.started"; exec sleep 30 ;; esac
+  done
   printf '%s\0' "$@" > "$(dirname "$0")/agy.compact.args"
   echo '{"event":"init","conversation_id":"conv-big-1","init":{"cwd":".","tools":[],"expanded_commands":[{"name":"compact","type":"system"}]}}'
   echo '{"event":"step_update","step_update":{"conversation_id":"conv-big-1","step_index":10,"state":"DONE","step_type":"agent_response","text_delta":"COMPACT_LEAK","usage":{"input_tokens":5000,"cache_read_tokens":200000}}}'
@@ -382,6 +394,16 @@ case "$last" in
     echo '{"event":"init","conversation_id":"conv-fail-1","init":{"cwd":".","tools":[]}}'
     echo '{"event":"step_update","step_update":{"conversation_id":"conv-fail-1","step_index":2,"state":"DONE","step_type":"agent_response","text_delta":"Big reply.","usage":{"input_tokens":20000,"cache_read_tokens":400000,"total_tokens":20000}}}'
     echo '{"event":"result","result":{"conversation_id":"conv-fail-1","status":"SUCCESS","response":"Big reply.","duration_seconds":0.1,"usage":{"input_tokens":20000,"output_tokens":10,"total_tokens":20010}}}'
+    exit 0 ;;
+  *AGYMID*)
+    sleep 1
+    echo '{"event":"result","result":{"conversation_id":"conv-mid-1","status":"SUCCESS","response":"Mid reply.","duration_seconds":1.0,"usage":{"input_tokens":10,"output_tokens":10,"total_tokens":20}}}'
+    exit 0 ;;
+  *BIGSLOW:*)
+    slow="${last#*BIGSLOW:}"; slow="${slow%%:*}"
+    echo '{"event":"init","conversation_id":"'"$slow"'","init":{"cwd":".","tools":[]}}'
+    echo '{"event":"step_update","step_update":{"conversation_id":"'"$slow"'","step_index":2,"state":"DONE","step_type":"agent_response","text_delta":"Big reply.","usage":{"input_tokens":20000,"cache_read_tokens":400000,"total_tokens":20000}}}'
+    echo '{"event":"result","result":{"conversation_id":"'"$slow"'","status":"SUCCESS","response":"Big reply.","duration_seconds":0.1,"usage":{"input_tokens":20000,"output_tokens":10,"total_tokens":20010}}}'
     exit 0 ;;
   *BIGTURN*)
     echo '{"event":"init","conversation_id":"conv-big-1","init":{"cwd":".","tools":[]}}'
@@ -728,6 +750,7 @@ fn replacing_a_running_turn_does_not_cancel_the_replacement() {
     });
     std::thread::sleep(Duration::from_millis(500));
     req.prompt = "MID".into();
+    req.turn_id = TurnId::fresh();
     handle.send(RuntimeCommand::SendPrompt { req: Box::new(req) });
 
     let (mut completed, mut failed) = (0, 0);
@@ -1064,7 +1087,7 @@ fn runtime_resets_stale_session_skips_raw_prompt_and_resets_workflows() {
             {
                 saw_reset = true;
             }
-            if matches!(ev, RuntimeEvent::StatusChanged { agent_id, status: AgentStatus::Idle } if agent_id == req.agent.id)
+            if matches!(ev, RuntimeEvent::StatusChanged { agent_id, status: AgentStatus::Idle, .. } if agent_id == req.agent.id)
             {
                 break;
             }
@@ -1080,6 +1103,7 @@ fn runtime_resets_stale_session_skips_raw_prompt_and_resets_workflows() {
     stats.last_context_tokens = 50_000;
     store.upsert_usage_stats(&stats).unwrap();
     let mut stale_req = req.clone();
+    stale_req.turn_id = TurnId::fresh();
     stale_req.prompt = "ENVCHECK:stale".into();
     handle.send(RuntimeCommand::SendPrompt {
         req: Box::new(stale_req),
@@ -1092,7 +1116,7 @@ fn runtime_resets_stale_session_skips_raw_prompt_and_resets_workflows() {
             {
                 saw_reset = true;
             }
-            if matches!(ev, RuntimeEvent::StatusChanged { agent_id, status: AgentStatus::Idle } if agent_id == req.agent.id)
+            if matches!(ev, RuntimeEvent::StatusChanged { agent_id, status: AgentStatus::Idle, .. } if agent_id == req.agent.id)
             {
                 break;
             }
@@ -1147,6 +1171,110 @@ fn runtime_resets_stale_session_skips_raw_prompt_and_resets_workflows() {
     );
 }
 
+fn agent_that_compacts_forever(
+    name: &str,
+    session: &str,
+) -> (agent_lab::runtime::RuntimeHandle, TurnRequest) {
+    use agent_lab::db::Store;
+    use agent_lab::runtime::{spawn_runtime, RuntimeCommand, SessionPolicy};
+
+    let started = fake_bin_dir().join(format!("agy.{session}.started"));
+    let _ = std::fs::remove_file(&started);
+    let mut req = request(Provider::Agy, scratch_dir(name));
+    req.prompt = format!("BIGSLOW:{session}:");
+    let handle = spawn_runtime(Store::open_in_memory().unwrap(), false);
+    handle.send(RuntimeCommand::SetSessionPolicy(SessionPolicy {
+        idle_reset_secs: 0,
+        min_context_tokens: 30_000,
+        auto_compact_tokens: 400_000,
+    }));
+    handle.send(RuntimeCommand::SendPrompt {
+        req: Box::new(req.clone()),
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !started.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(started.exists(), "compaction never started");
+    (handle, req)
+}
+
+#[test]
+fn stopping_an_agent_while_it_compacts_leaves_it_idle() {
+    use agent_lab::runtime::RuntimeCommand;
+
+    let (mut handle, req) = agent_that_compacts_forever("compact-stop", "conv-slow-stop");
+    handle.send(RuntimeCommand::CancelAgent {
+        agent_id: req.agent.id,
+        through: TurnId::fresh(),
+    });
+
+    let mut last_status = None;
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while last_status != Some(AgentStatus::Idle) && std::time::Instant::now() < deadline {
+        while let Some(ev) = handle.try_recv_event() {
+            if let RuntimeEvent::StatusChanged { status, .. } = ev {
+                last_status = Some(status);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(last_status, Some(AgentStatus::Idle));
+}
+
+#[test]
+fn a_turn_that_replaces_a_compacting_one_keeps_its_status_and_finishes() {
+    use agent_lab::runtime::RuntimeCommand;
+
+    let (mut handle, mut req) =
+        agent_that_compacts_forever("compact-replaced", "conv-slow-replaced");
+    let compacting = req.turn_id;
+    let replacement = TurnId::fresh();
+    while handle.try_recv_event().is_some() {}
+    req.prompt = "AGYMID".into();
+    req.turn_id = replacement;
+    handle.send(RuntimeCommand::SendPrompt { req: Box::new(req) });
+
+    let mut seen = Vec::new();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while seen.last() != Some(&(replacement, "Idle")) && std::time::Instant::now() < deadline {
+        while let Some(ev) = handle.try_recv_event() {
+            match ev {
+                RuntimeEvent::StatusChanged {
+                    turn_id, status, ..
+                } => seen.push((
+                    turn_id,
+                    match status {
+                        AgentStatus::Thinking => "Thinking",
+                        AgentStatus::Idle => "Idle",
+                        _ => "other",
+                    },
+                )),
+                RuntimeEvent::TurnCompleted {
+                    turn_id,
+                    final_text,
+                    ..
+                } => {
+                    assert_eq!(final_text, "Mid reply.");
+                    seen.push((turn_id, "completed"));
+                }
+                RuntimeEvent::TurnFailed { error, .. } => panic!("turn failed: {error}"),
+                _ => {}
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        seen,
+        [
+            (replacement, "Thinking"),
+            (compacting, "Idle"),
+            (replacement, "completed"),
+            (replacement, "Idle")
+        ]
+    );
+}
+
 #[test]
 fn runtime_auto_compacts_agy_silently_and_stays_busy_until_done() {
     use agent_lab::db::Store;
@@ -1182,6 +1310,7 @@ fn runtime_auto_compacts_agy_silently_and_stays_busy_until_done() {
                 RuntimeEvent::StatusChanged {
                     agent_id: id,
                     status: AgentStatus::Idle,
+                    ..
                 } if *id == agent_id
             );
             events.push(ev);
@@ -1194,11 +1323,11 @@ fn runtime_auto_compacts_agy_silently_and_stays_busy_until_done() {
 
     let compact_idx = events
         .iter()
-        .position(|e| matches!(e, RuntimeEvent::SessionCompacted { agent_id: id, before: 420_000, after: None } if *id == agent_id))
+        .position(|e| matches!(e, RuntimeEvent::SessionCompacted { agent_id: id, before: 420_000, after: None, .. } if *id == agent_id))
         .expect("SessionCompacted must be emitted");
     let idle_idx = events
         .iter()
-        .position(|e| matches!(e, RuntimeEvent::StatusChanged { agent_id: id, status: AgentStatus::Idle } if *id == agent_id))
+        .position(|e| matches!(e, RuntimeEvent::StatusChanged { agent_id: id, status: AgentStatus::Idle, .. } if *id == agent_id))
         .expect("Idle must follow compaction");
     assert!(
         compact_idx < idle_idx,
@@ -1230,12 +1359,14 @@ fn runtime_auto_compacts_agy_silently_and_stays_busy_until_done() {
         auto_compact_tokens: 0,
     }));
     let mut follow_req = req;
+    follow_req.turn_id = TurnId::fresh();
     follow_req.agent.session_id = Some("conv-big-1".into());
     follow_req.prompt = "normal follow-up".into();
     handle.send(RuntimeCommand::SendPrompt {
         req: Box::new(follow_req),
     });
     let mut saw_reset = false;
+    let mut ended = false;
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     while std::time::Instant::now() < deadline {
         if let Some(ev) = handle.try_recv_event() {
@@ -1247,13 +1378,16 @@ fn runtime_auto_compacts_agy_silently_and_stays_busy_until_done() {
                 RuntimeEvent::StatusChanged {
                     agent_id: id,
                     status: AgentStatus::Idle,
+                    ..
                 } if id == agent_id
             ) {
+                ended = true;
                 break;
             }
         }
         std::thread::sleep(Duration::from_millis(20));
     }
+    assert!(ended, "the follow-up turn never ended");
     assert!(
         !saw_reset,
         "freshly compacted session must not be idle-reset on stale pre-compact count"
@@ -1284,11 +1418,13 @@ fn runtime_backs_off_after_failed_agy_compaction() {
     }));
 
     for _ in 0..2 {
+        req.turn_id = TurnId::fresh();
         handle.send(RuntimeCommand::SendPrompt {
             req: Box::new(req.clone()),
         });
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         let mut saw_compacted = false;
+        let mut ended = false;
         while std::time::Instant::now() < deadline {
             if let Some(ev) = handle.try_recv_event() {
                 if matches!(ev, RuntimeEvent::SessionCompacted { agent_id: id, .. } if id == agent_id)
@@ -1300,13 +1436,16 @@ fn runtime_backs_off_after_failed_agy_compaction() {
                     RuntimeEvent::StatusChanged {
                         agent_id: id,
                         status: AgentStatus::Idle,
+                        ..
                     } if id == agent_id
                 ) {
+                    ended = true;
                     break;
                 }
             }
             std::thread::sleep(Duration::from_millis(20));
         }
+        assert!(ended, "the turn never ended");
         assert!(!saw_compacted, "failed compaction must not emit SessionCompacted");
     }
 
@@ -1828,5 +1967,202 @@ async fn terminal_and_agy_raw_prompt_enforce_browser_preflight() {
     assert!(
         raw_err2.contains("not reachable") || raw_err2.contains("npx"),
         "{raw_err2}"
+    );
+}
+
+#[test]
+fn cancelling_a_turn_does_not_wait_for_the_browser_check() {
+    use agent_lab::model::BrowserAccess;
+    use agent_lab::runtime::browser::BrowserMcp;
+
+    fake_bin_dir();
+    let mut req = request(Provider::Claude, scratch_dir("preflight-cancel"));
+    req.agent.browser_access = BrowserAccess::Attach;
+    req.browser_mcp = Some(BrowserMcp::try_new("127.0.0.1", 9222, None).unwrap());
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    let (let_check_run, check_waits) = std::sync::mpsc::channel::<()>();
+    runtime.spawn_blocking(move || check_waits.recv());
+
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let (cancel_tx, cancel_rx) = oneshot::channel();
+    let ended = runtime.block_on(async {
+        let turn = tokio::spawn(run_claude_turn(req, tx, cancel_rx));
+        tokio::task::yield_now().await;
+        assert!(!turn.is_finished(), "the browser check did not wait");
+        cancel_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), turn).await
+    });
+    drop(let_check_run);
+
+    let result = ended.expect("the cancel waited for the browser check");
+    assert_eq!(result.unwrap().unwrap_err(), "Turn cancelled by user");
+}
+
+fn wait_for_end(
+    handle: &mut agent_lab::runtime::RuntimeHandle,
+    limit: Duration,
+) -> Option<Result<String, String>> {
+    let deadline = std::time::Instant::now() + limit;
+    while std::time::Instant::now() < deadline {
+        while let Some(ev) = handle.try_recv_event() {
+            match ev {
+                RuntimeEvent::TurnCompleted { final_text, .. } => return Some(Ok(final_text)),
+                RuntimeEvent::TurnFailed { error, .. } => return Some(Err(error)),
+                _ => {}
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    None
+}
+
+fn claude_that_ignores_its_closed_output(
+    name: &str,
+    timeout_secs: Option<u64>,
+) -> (
+    agent_lab::runtime::RuntimeHandle,
+    agent_lab::db::Store,
+    TurnRequest,
+    String,
+) {
+    use agent_lab::db::Store;
+    use agent_lab::runtime::{spawn_runtime, RuntimeCommand};
+
+    let pid_file = fake_bin_dir().join(format!("claude.{name}.pid"));
+    let _ = std::fs::remove_file(&pid_file);
+    let store = Store::open_in_memory().unwrap();
+    let handle = spawn_runtime(store.clone(), false);
+    let mut req = request(Provider::Claude, scratch_dir(name));
+    store.upsert_lab(&req.lab).unwrap();
+    store.upsert_agent(&req.agent).unwrap();
+    req.prompt = format!("HOLDOUT:{name}");
+    req.timeout_secs = timeout_secs;
+    handle.send(RuntimeCommand::SendPrompt {
+        req: Box::new(req.clone()),
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut pid = String::new();
+    while pid.is_empty() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+        pid = std::fs::read_to_string(&pid_file).unwrap_or_default();
+    }
+    assert!(!pid.is_empty(), "the fake CLI never started");
+    std::thread::sleep(Duration::from_millis(200));
+    (handle, store, req, pid.trim().to_string())
+}
+
+fn saved_session(store: &agent_lab::db::Store, req: &TurnRequest) -> Option<String> {
+    let agents = store.load_all_agents().unwrap();
+    let agent = agents.into_iter().find(|a| a.id == req.agent.id);
+    agent.unwrap().session_id
+}
+
+#[test]
+fn a_new_turn_ends_a_cli_that_has_closed_its_output() {
+    use agent_lab::runtime::RuntimeCommand;
+
+    let (mut handle, _store, mut req, _pid) =
+        claude_that_ignores_its_closed_output("overlap", None);
+    req.prompt = "OVERLAP:overlap".into();
+    req.turn_id = TurnId::fresh();
+    handle.send(RuntimeCommand::SendPrompt { req: Box::new(req) });
+
+    let ends = [
+        wait_for_end(&mut handle, Duration::from_secs(5)),
+        wait_for_end(&mut handle, Duration::from_secs(5)),
+    ];
+    assert_eq!(
+        ends,
+        [
+            Some(Err("Turn cancelled by user".to_string())),
+            Some(Ok("other CLI alive: no".to_string()))
+        ]
+    );
+}
+
+#[test]
+fn a_timed_out_turn_kills_a_cli_that_has_closed_its_output() {
+    let (mut handle, _store, _req, pid) =
+        claude_that_ignores_its_closed_output("timed-out", Some(1));
+
+    assert_eq!(
+        wait_for_end(&mut handle, Duration::from_secs(5)),
+        Some(Err("Agent turn timed out after 1s".to_string()))
+    );
+    assert!(!Path::new("/proc").join(&pid).exists(), "{pid} still runs");
+}
+
+#[test]
+fn a_reset_forgets_the_running_session_and_a_stop_keeps_it() {
+    use agent_lab::runtime::RuntimeCommand;
+
+    for reset in [false, true] {
+        let (mut handle, store, req, _pid) =
+            claude_that_ignores_its_closed_output(&format!("reset-{reset}"), None);
+        assert_eq!(saved_session(&store, &req).as_deref(), Some("s-holdout"));
+        let (agent_id, through) = (req.agent.id, TurnId::fresh());
+        handle.send(if reset {
+            RuntimeCommand::ResetSession { agent_id, through }
+        } else {
+            RuntimeCommand::CancelAgent { agent_id, through }
+        });
+
+        assert_eq!(
+            wait_for_end(&mut handle, Duration::from_secs(5)),
+            Some(Err("Turn cancelled by user".to_string()))
+        );
+        let expected = (!reset).then(|| "s-holdout".to_string());
+        assert_eq!(saved_session(&store, &req), expected, "reset: {reset}");
+    }
+}
+
+#[test]
+fn a_turn_refused_by_an_open_terminal_does_not_leave_the_agent_busy() {
+    use agent_lab::db::Store;
+    use agent_lab::runtime::{spawn_runtime, RuntimeCommand};
+
+    fake_bin_dir();
+    let mut handle = spawn_runtime(Store::open_in_memory().unwrap(), false);
+    let req = request(Provider::Claude, scratch_dir("terminal-lab"));
+    let (agent_id, turn) = (req.agent.id, req.turn_id);
+    handle.send(RuntimeCommand::SetTerminalActive {
+        agent_id,
+        active: true,
+    });
+    handle.send(RuntimeCommand::SendPrompt { req: Box::new(req) });
+
+    let end = wait_for_end(&mut handle, Duration::from_secs(5));
+    assert!(matches!(end, Some(Err(ref e)) if e.contains("terminal session open")));
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(matches!(
+        handle.try_recv_event(),
+        Some(RuntimeEvent::StatusChanged { turn_id, status: AgentStatus::Error(_), .. })
+            if turn_id == turn
+    ));
+}
+
+#[test]
+fn a_cancel_sent_right_after_a_prompt_still_stops_it() {
+    use agent_lab::db::Store;
+    use agent_lab::runtime::{spawn_runtime, RuntimeCommand};
+
+    fake_bin_dir();
+    let mut handle = spawn_runtime(Store::open_in_memory().unwrap(), false);
+    let mut req = request(Provider::Claude, scratch_dir("early-cancel-lab"));
+    req.prompt = "MID".into();
+    let agent_id = req.agent.id;
+    handle.send(RuntimeCommand::SendPrompt { req: Box::new(req) });
+    handle.send(RuntimeCommand::CancelAgent {
+        agent_id,
+        through: TurnId::fresh(),
+    });
+
+    assert_eq!(
+        wait_for_end(&mut handle, Duration::from_secs(5)),
+        Some(Err("Turn cancelled by user".to_string()))
     );
 }

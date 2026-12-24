@@ -8,7 +8,7 @@ use crate::runtime::agy::build_agy_interactive_args;
 use crate::runtime::claude::build_claude_interactive_args;
 use crate::runtime::scheduler::resolve_linked_dirs;
 use crate::runtime::terminal::{GridSize, TerminalSession};
-use crate::runtime::{RuntimeCommand, TurnRequest};
+use crate::runtime::{RuntimeCommand, TurnId, TurnRequest};
 
 impl AgentLabApp {
     pub(super) fn terminal_live(&self, agent_id: Uuid) -> bool {
@@ -61,6 +61,7 @@ impl AgentLabApp {
             }
         };
         let req = TurnRequest {
+            turn_id: TurnId::fresh(),
             agent: turn_agent,
             lab,
             linked_dirs,

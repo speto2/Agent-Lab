@@ -19,6 +19,8 @@ use crate::model::{AgentConfig, Lab};
 /// How long events for one Lab collect before its overseer runs.
 pub const AUTO_WATCH_DEBOUNCE: Duration = Duration::from_secs(20);
 
+pub const UNAPPROVED_REMINDER: Duration = Duration::from_secs(10 * 60);
+
 /// Most events kept per batch; older ones are dropped first.
 pub const MAX_EVENTS_PER_BATCH: usize = 8;
 
@@ -27,6 +29,12 @@ const DETAIL_MAX_CHARS: usize = 300;
 
 /// Text of the error a user cancel produces (`claude.rs` / `agy.rs`).
 const USER_CANCEL_ERROR: &str = "Turn cancelled by user";
+
+pub const STOPPED_BY_USER: &str = "was stopped by the user before it finished. \
+     Do not send the work again unless the user asks for it.";
+
+pub const WORKER_DELETED: &str = "was deleted before it finished. \
+     Do not create it again or send the work again unless the user asks for it.";
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum WatchKind {
@@ -38,6 +46,17 @@ pub enum WatchKind {
     TaskDone(String),
     /// The worker sent its Lab Overseer a report (`ReportToOverseer`).
     WorkerReport(String),
+    BlockedTaskWaiting(String),
+    BlockedTaskClosed(String),
+    StoppedByUser,
+    WorkerDeleted,
+}
+
+#[derive(Debug, Clone)]
+pub struct BlockedTask {
+    pub reply: String,
+    pub depth: u8,
+    pub remind_at: Option<Instant>,
 }
 
 impl WatchKind {
@@ -152,10 +171,16 @@ impl AutoWatch {
         self.pending.remove(&lab_id);
     }
 
-    /// Drops the events of a deleted agent.
+    /// Drops the events of a deleted agent, except how its last task was ended.
     pub fn forget_agent(&mut self, agent_id: Uuid) {
         for (_, events) in self.pending.values_mut() {
-            events.retain(|e| e.agent_id != agent_id);
+            events.retain(|e| {
+                e.agent_id != agent_id
+                    || matches!(
+                        e.kind,
+                        WatchKind::StoppedByUser | WatchKind::BlockedTaskClosed(_)
+                    )
+            });
         }
         self.pending.retain(|_, (_, events)| !events.is_empty());
     }
@@ -186,6 +211,20 @@ pub fn compose_watch_prompt(batch: &WatchBatch) -> String {
             WatchKind::TaskDone(reply) => {
                 format!("- {} finished your task: {}", e.agent_name, clip(reply))
             }
+            WatchKind::BlockedTaskWaiting(reply) => format!(
+                "- {} has not finished your task: it still waits for the user's approval. \
+                 Its last reply: {}",
+                e.agent_name,
+                clip(reply)
+            ),
+            WatchKind::BlockedTaskClosed(reply) => format!(
+                "- {} did not finish your task: its approval request was closed and the task \
+                 was not run again. Its last reply: {}",
+                e.agent_name,
+                clip(reply)
+            ),
+            WatchKind::StoppedByUser => format!("- {} {STOPPED_BY_USER}", e.agent_name),
+            WatchKind::WorkerDeleted => format!("- {} {WORKER_DELETED}", e.agent_name),
             WatchKind::WorkerReport(summary) => {
                 format!("- {} reports: {}", e.agent_name, clip(summary))
             }

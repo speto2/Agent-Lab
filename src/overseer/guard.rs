@@ -72,6 +72,10 @@ impl DispatchGuard {
         self.blocked_origins.get(&agent).copied()
     }
 
+    pub fn forget_blocked(&mut self, agent: Uuid) {
+        self.blocked_origins.remove(&agent);
+    }
+
     pub fn origin(&self, agent: Uuid) -> Option<TaskOrigin> {
         self.origins.get(&agent).copied()
     }

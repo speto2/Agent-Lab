@@ -582,17 +582,20 @@ fn saving_config_keeps_live_session_unless_provider_or_claude_folder_changes() {
 
 #[test]
 fn runtime_events_are_attributed_to_their_agent() {
-    use agent_lab::app::runtime_event_agent;
-    use agent_lab::runtime::RuntimeEvent;
+    use agent_lab::app::{runtime_event_agent, runtime_event_turn};
+    use agent_lab::runtime::{RuntimeEvent, TurnId};
 
     let id = uuid::Uuid::new_v4();
+    let turn_id = TurnId::fresh();
     let ev = RuntimeEvent::TurnFailed {
         agent_id: id,
+        turn_id,
         error: "cancelled".to_string(),
     };
     assert_eq!(runtime_event_agent(&ev), Some(id));
     let sub = RuntimeEvent::SubAgentSpawned {
         agent_id: id,
+        turn_id,
         key: "toolu_1".to_string(),
         label: "Audit".to_string(),
         kind: "Explore".to_string(),
@@ -606,6 +609,8 @@ fn runtime_events_are_attributed_to_their_agent() {
         status: "allowed".to_string(),
     });
     assert_eq!(runtime_event_agent(&global), None);
+    assert_eq!(runtime_event_turn(&ev), Some(turn_id));
+    assert_eq!(runtime_event_turn(&global), None);
 }
 
 #[test]

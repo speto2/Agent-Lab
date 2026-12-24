@@ -7,7 +7,6 @@ use crate::model::{AgentStatus, PermissionMode};
 use crate::overseer::log::ActionStatus;
 use crate::remote::auth::{find_device, CodeCheck, PairedDevice, Secret};
 use crate::remote::{PermissionChoice, Refusal, RemoteAction, RemoteCommand, RemoteReply};
-use crate::runtime::RuntimeCommand;
 
 fn outcome_text(status: &ActionStatus) -> String {
     match status {
@@ -69,9 +68,7 @@ impl AgentLabApp {
             }
             RemoteAction::Stop { agent_id } => {
                 self.require_agent(*agent_id)?;
-                self.runtime.send(RuntimeCommand::CancelAgent {
-                    agent_id: *agent_id,
-                });
+                self.stop_agent(*agent_id);
                 self.audit_remote(*agent_id, &device, "stopped the turn");
                 Ok(RemoteReply::Done("Stop requested".to_string()))
             }

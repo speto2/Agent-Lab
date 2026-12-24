@@ -3,8 +3,13 @@ use std::time::Instant;
 use uuid::Uuid;
 
 use super::AgentLabApp;
-use crate::model::{AgentConfig, AgentStatus, MemoryEntry};
-use crate::runtime::RuntimeCommand;
+use crate::model::{AgentConfig, AgentKind, AgentStatus, MemoryEntry};
+use crate::overseer::guard::TaskOrigin;
+use crate::overseer::watch::{
+    should_watch, BlockedTask, WatchEvent, WatchKind, STOPPED_BY_USER, UNAPPROVED_REMINDER,
+    WORKER_DELETED,
+};
+use crate::runtime::{RuntimeCommand, TurnId};
 
 impl AgentLabApp {
     /// Runs `f` on the executor's view of the app state.
@@ -158,13 +163,7 @@ impl AgentLabApp {
                     depth,
                 } => {
                     let from_name = self.agent_name(from);
-                    let lab_name = self
-                        .agents
-                        .iter()
-                        .find(|a| a.id == from)
-                        .and_then(|a| self.labs.iter().find(|l| l.id == a.lab_id))
-                        .map(|l| l.name.clone())
-                        .unwrap_or_default();
+                    let lab_name = self.lab_name_of(from);
                     let text = format!("REPORT from {from_name} (Lab {lab_name}): {summary}");
                     self.push_system_message(to, text.clone());
                     self.pending_feedback.entry(to).or_default().push(text);
@@ -259,42 +258,145 @@ impl AgentLabApp {
         }
     }
 
-    /// Queues a worker event for its Lab's overseer when that Lab watches.
-    pub(super) fn note_watch_event(
-        &mut self,
-        agent_id: Uuid,
-        kind: crate::overseer::watch::WatchKind,
-        depth: u8,
-    ) {
-        use crate::overseer::watch::{should_watch, WatchEvent};
-        let Some(agent) = self.agents.iter().find(|a| a.id == agent_id) else {
-            return;
-        };
-        let Some(lab) = self.labs.iter().find(|l| l.id == agent.lab_id) else {
-            return;
-        };
-        if !should_watch(lab, agent, self.auto_watch_default) {
-            return;
-        }
-        let has_lo = self
+    fn watched_worker(&self, agent_id: Uuid) -> Option<&AgentConfig> {
+        let agent = self.agents.iter().find(|a| a.id == agent_id)?;
+        let lab = self.labs.iter().find(|l| l.id == agent.lab_id)?;
+        let has_overseer = self
             .agents
             .iter()
-            .any(|a| a.lab_id == lab.id && a.kind == crate::model::AgentKind::LabOverseer);
-        if !has_lo {
+            .any(|a| a.lab_id == lab.id && a.kind == AgentKind::LabOverseer);
+        (has_overseer && should_watch(lab, agent, self.auto_watch_default)).then_some(agent)
+    }
+
+    /// Queues a worker event for its Lab's overseer when that Lab watches.
+    pub(super) fn note_watch_event(&mut self, agent_id: Uuid, kind: WatchKind, depth: u8) {
+        let Some(agent) = self.watched_worker(agent_id) else {
             return;
-        }
+        };
+        let lab_id = agent.lab_id;
         let event = WatchEvent {
             agent_id,
             agent_name: agent.name.clone(),
             kind,
             depth,
         };
-        self.auto_watch.record(lab.id, event, Instant::now());
+        self.auto_watch.record(lab_id, event, Instant::now());
+    }
+
+    pub(super) fn hold_blocked_task(&mut self, agent_id: Uuid, reply: String, origin: TaskOrigin) {
+        if self.watched_worker(agent_id).is_none() {
+            return;
+        }
+        let task = BlockedTask {
+            reply,
+            depth: origin.depth,
+            remind_at: Some(Instant::now() + UNAPPROVED_REMINDER),
+        };
+        self.blocked_tasks.insert(agent_id, task);
+    }
+
+    pub(super) fn close_blocked_task(&mut self, agent_id: Uuid) {
+        if let Some(task) = self.blocked_tasks.remove(&agent_id) {
+            self.note_watch_event(
+                agent_id,
+                WatchKind::BlockedTaskClosed(task.reply),
+                task.depth,
+            );
+        }
+    }
+
+    pub(super) fn interrupted_origin(&self, agent_id: Uuid) -> Option<TaskOrigin> {
+        self.dispatch_guard
+            .origin(agent_id)
+            .or_else(|| self.dispatch_guard.blocked_origin(agent_id))
+    }
+
+    fn waits_for_approval(&self, agent_id: Uuid) -> bool {
+        matches!(
+            self.statuses.get(&agent_id),
+            Some(AgentStatus::NeedsApproval { .. })
+        )
+    }
+
+    pub(super) fn stop_agent(&mut self, agent_id: Uuid) {
+        let through = TurnId::fresh();
+        self.runtime
+            .send(RuntimeCommand::CancelAgent { agent_id, through });
+        self.agent_turns
+            .entry(agent_id)
+            .or_default()
+            .stopped_through = through;
+        if !self.turn_is_running(agent_id) && self.waits_for_approval(agent_id) {
+            self.report_user_stop(agent_id, self.interrupted_origin(agent_id));
+            self.statuses.insert(agent_id, AgentStatus::Idle);
+        }
+    }
+
+    pub(super) fn report_user_stop(&mut self, agent_id: Uuid, origin: Option<TaskOrigin>) {
+        let origin = origin.unwrap_or(TaskOrigin::USER);
+        self.blocked_tasks.remove(&agent_id);
+        self.dispatch_guard.forget_blocked(agent_id);
+        self.note_watch_event(agent_id, WatchKind::StoppedByUser, origin.depth);
+        self.tell_env_overseer(agent_id, origin, "STOPPED", STOPPED_BY_USER);
+    }
+
+    fn tell_env_overseer(&mut self, agent_id: Uuid, origin: TaskOrigin, label: &str, what: &str) {
+        let env_overseer = origin.sender.filter(|sender| {
+            self.agents
+                .iter()
+                .any(|a| a.id == *sender && a.kind == AgentKind::EnvOverseer)
+        });
+        if let Some(env_overseer) = env_overseer {
+            let name = self.agent_name(agent_id);
+            let lab = self.lab_name_of(agent_id);
+            let text = format!("{label}: {name} (Lab {lab}) {what}");
+            self.push_system_message(env_overseer, text.clone());
+            self.pending_feedback
+                .entry(env_overseer)
+                .or_default()
+                .push(text);
+        }
+    }
+
+    pub(super) fn report_worker_deleted(&mut self, agent_id: Uuid) {
+        self.auto_watch.forget_agent(agent_id);
+        if self.turn_is_running(agent_id) || self.waits_for_approval(agent_id) {
+            let origin = self
+                .interrupted_origin(agent_id)
+                .unwrap_or(TaskOrigin::USER);
+            self.note_watch_event(agent_id, WatchKind::WorkerDeleted, origin.depth);
+            self.tell_env_overseer(agent_id, origin, "DELETED", WORKER_DELETED);
+        }
+    }
+
+    fn lab_name_of(&self, agent_id: Uuid) -> String {
+        self.agents
+            .iter()
+            .find(|a| a.id == agent_id)
+            .and_then(|a| self.labs.iter().find(|l| l.id == a.lab_id))
+            .map(|l| l.name.clone())
+            .unwrap_or_default()
+    }
+
+    fn remind_blocked_tasks(&mut self, now: Instant) {
+        let due: Vec<(Uuid, String, u8)> = self
+            .blocked_tasks
+            .iter_mut()
+            .filter(|(_, task)| task.remind_at.is_some_and(|at| at <= now))
+            .map(|(id, task)| {
+                task.remind_at = None;
+                (*id, task.reply.clone(), task.depth)
+            })
+            .collect();
+        for (agent_id, reply, depth) in due {
+            self.note_watch_event(agent_id, WatchKind::BlockedTaskWaiting(reply), depth);
+        }
     }
 
     /// Starts one overseer turn for each Lab whose auto-watch window closed.
     pub(super) fn poll_auto_watch(&mut self, now: Instant) {
         use crate::overseer::watch::{compose_watch_prompt, Readiness};
+        self.remind_blocked_tasks(now);
         if self.auto_watch.is_empty() {
             return;
         }

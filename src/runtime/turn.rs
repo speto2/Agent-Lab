@@ -11,7 +11,7 @@ use crate::runtime::browser::preflight_browser;
 use crate::runtime::protocol::{
     classify_tool_station, extract_subagent_spawns, looks_like_permission_block,
     parse_stream_json_line, read_line_lossy, strip_host_hook_env, summarize_tool_call,
-    ParsedStreamItem, RuntimeEvent, SubAgentSpawn, TurnOutcome, TurnRequest,
+    ParsedStreamItem, RuntimeEvent, SubAgentSpawn, TurnOutcome, TurnRequest, TURN_CANCELLED,
 };
 
 struct TurnStream<'a> {
@@ -62,7 +62,7 @@ impl<'a> TurnStream<'a> {
     }
 
     fn apply(&mut self, item: ParsedStreamItem) {
-        let agent_id = self.req.agent.id;
+        let (agent_id, turn_id) = (self.req.agent.id, self.req.turn_id);
         match item {
             ParsedStreamItem::SessionId(sid) => {
                 if self.bound_session.as_deref() != Some(sid.as_str()) {
@@ -71,7 +71,11 @@ impl<'a> TurnStream<'a> {
             }
             ParsedStreamItem::TextDelta(delta) => {
                 self.accumulated_text.push_str(&delta);
-                self.emit(RuntimeEvent::TextDelta { agent_id, delta });
+                self.emit(RuntimeEvent::TextDelta {
+                    agent_id,
+                    turn_id,
+                    delta,
+                });
             }
             ParsedStreamItem::FullAssistantText(full) => self.apply_full_text(full),
             ParsedStreamItem::ToolUse { id, name, args } => self.apply_tool_use(id, name, args),
@@ -90,12 +94,14 @@ impl<'a> TurnStream<'a> {
             ParsedStreamItem::ToolResult { id, ok, summary } => {
                 self.emit(RuntimeEvent::ToolFinished {
                     agent_id,
+                    turn_id,
                     call_id: id,
                     ok,
                     summary,
                 });
                 self.emit(RuntimeEvent::StatusChanged {
                     agent_id,
+                    turn_id,
                     status: AgentStatus::Thinking,
                 });
             }
@@ -147,6 +153,7 @@ impl<'a> TurnStream<'a> {
         self.bound_session = Some(sid.clone());
         self.emit(RuntimeEvent::SessionBound {
             agent_id: self.req.agent.id,
+            turn_id: self.req.turn_id,
             session_id: sid,
         });
     }
@@ -154,6 +161,7 @@ impl<'a> TurnStream<'a> {
     fn emit_permission_blocked(&self, reason: String) {
         self.emit(RuntimeEvent::PermissionBlocked {
             agent_id: self.req.agent.id,
+            turn_id: self.req.turn_id,
             reason,
             pending_prompt: self.req.user_prompt.clone(),
         });
@@ -171,6 +179,7 @@ impl<'a> TurnStream<'a> {
         self.accumulated_text = full;
         self.emit(RuntimeEvent::TextDelta {
             agent_id: self.req.agent.id,
+            turn_id: self.req.turn_id,
             delta,
         });
     }
@@ -180,7 +189,7 @@ impl<'a> TurnStream<'a> {
         // start event with empty input, then the full message). Count it
         // once, and re-announce it only when the later report refines the
         // summary or station so the UI can update its record in place.
-        let agent_id = self.req.agent.id;
+        let (agent_id, turn_id) = (self.req.agent.id, self.req.turn_id);
         let station = classify_tool_station(&name, args.as_ref(), &self.lab_folders);
         let summary = summarize_tool_call(&name, args.as_ref());
         let is_new = id == "call" || !self.seen_tools.contains_key(&id);
@@ -195,6 +204,7 @@ impl<'a> TurnStream<'a> {
         }
         self.emit(RuntimeEvent::StatusChanged {
             agent_id,
+            turn_id,
             status: AgentStatus::RunningTool {
                 tool_name: name.clone(),
                 summary: summary.clone(),
@@ -211,6 +221,7 @@ impl<'a> TurnStream<'a> {
         if is_new || refined {
             self.emit(RuntimeEvent::ToolStarted {
                 agent_id,
+                turn_id,
                 call_id: id,
                 tool_name: name,
                 summary,
@@ -226,6 +237,7 @@ impl<'a> TurnStream<'a> {
         self.seen_subagents.insert(spawn.key.clone(), spawn.clone());
         self.emit(RuntimeEvent::SubAgentSpawned {
             agent_id: self.req.agent.id,
+            turn_id: self.req.turn_id,
             key: spawn.key,
             label: spawn.label,
             kind: spawn.kind,
@@ -294,7 +306,10 @@ pub(crate) async fn run_cli_turn(
     let program = provider.as_str();
     if req.agent.browser_access == BrowserAccess::Attach {
         if let Some(ref browser) = req.browser_mcp {
-            preflight_browser(browser).await?;
+            tokio::select! {
+                res = preflight_browser(browser) => res?,
+                _ = &mut cancel_rx => return Err(TURN_CANCELLED.to_string()),
+            };
         }
     }
 
@@ -339,7 +354,7 @@ pub(crate) async fn run_cli_turn(
         tokio::select! {
             _ = &mut cancel_rx => {
                 let _ = child.kill().await;
-                return Err("Turn cancelled by user".to_string());
+                return Err(TURN_CANCELLED.to_string());
             }
             line_res = read_line_lossy(&mut reader, &mut line_buf) => match line_res {
                 Ok(Some(line)) => {
@@ -358,10 +373,19 @@ pub(crate) async fn run_cli_turn(
         }
     }
 
-    let exit_status = child
-        .wait()
-        .await
-        .map_err(|e| format!("Failed awaiting {program} exit: {e}"))?;
-    let stderr_text = stderr_task.await.unwrap_or_default();
+    let exit = async {
+        let status = child
+            .wait()
+            .await
+            .map_err(|e| format!("Failed awaiting {program} exit: {e}"))?;
+        Ok::<_, String>((status, stderr_task.await.unwrap_or_default()))
+    };
+    let (exit_status, stderr_text) = tokio::select! {
+        res = exit => res?,
+        _ = &mut cancel_rx => {
+            let _ = child.kill().await;
+            return Err(TURN_CANCELLED.to_string());
+        }
+    };
     stream.finish(exit_status, &stderr_text, started.elapsed().as_secs_f64())
 }

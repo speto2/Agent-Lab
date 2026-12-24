@@ -30,7 +30,7 @@ Input is a request that `tailscale serve` forwards to `127.0.0.1:<remote_port>`.
 6. The action runs:
    - **Read:** `remote_overview` or `remote_messages` (`src/app/remote/read.rs`). The reply is `unchanged` when the caller already has that version.
    - **Send:** refused when the agent is busy or has a terminal open. Otherwise `send_prompt_to_agent`, then `Thinking` at once.
-   - **Stop:** `RuntimeCommand::CancelAgent`.
+   - **Stop:** `stop_agent` (`src/app/overseer.rs`), the same path as Stop on the PC. It sends `RuntimeCommand::CancelAgent`, and the overseer is told once.
    - **Overseer action:** `resolve_pending_action`.
    - **Permission block:** the `block` id must match. Then `approve_once`, `switch_permission_mode` or `dismiss_approval` (`src/app/turns.rs`).
 7. Each change adds a `REMOTE` entry with the device name to the agent's activity log, without message text.
