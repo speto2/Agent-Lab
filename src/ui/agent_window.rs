@@ -5,6 +5,7 @@ mod config;
 mod memory;
 mod status;
 mod terminal;
+mod transcript;
 mod usage;
 mod widgets;
 
@@ -31,6 +32,7 @@ use config::show_config_tab;
 use memory::show_memory_tab;
 use status::show_status_tab;
 use terminal::show_terminal_tab;
+pub use transcript::TranscriptLayout;
 use usage::show_usage_tab;
 use widgets::{format_num, paint_agent_avatar, paint_hairline, paint_status_dot};
 
@@ -68,6 +70,7 @@ pub struct AgentWindowState {
     pub memory_delete_armed: Option<i64>,
     pub browser: BrowserViewState,
     pub avatar_picker: Option<ImagePickerState>,
+    pub transcript: TranscriptLayout,
 }
 
 impl Default for AgentWindowState {
@@ -85,6 +88,7 @@ impl Default for AgentWindowState {
             memory_delete_armed: None,
             browser: BrowserViewState::default(),
             avatar_picker: None,
+            transcript: TranscriptLayout::default(),
         }
     }
 }
@@ -181,6 +185,10 @@ pub fn show_agent_window(
 ) -> Vec<AgentWindowAction> {
     let mut actions = Vec::new();
     let mut is_open = true;
+
+    if messages.is_empty() {
+        win_state.transcript = TranscriptLayout::default();
+    }
 
     let lab_name = labs
         .iter()

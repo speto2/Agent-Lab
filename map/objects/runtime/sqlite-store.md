@@ -3,7 +3,7 @@ type: object
 cluster: runtime
 universe: live
 status: verified
-verified_date: 2026-12-21
+verified_date: 2026-12-24
 verified_ref: working-tree
 description: Thread-safe SQLite Store (WAL mode), 10 tables, first-run bootstrap, and write-through CRUD
 entity: src/db/store.rs
@@ -22,7 +22,8 @@ Both the UI thread (`AgentLabApp`) and the background Tokio runtime (`TurnRunner
 - Constructors (`src/db/store.rs`): `Store::open(path)` (creates parent dirs, runs `init_schema`) and `Store::open_in_memory()`.
 - Migrations (`src/db/store.rs`): after the baseline tables, `run_migrations(conn, MIGRATIONS)` applies each not-yet-applied entry in its own transaction and bumps `PRAGMA user_version`; `schema_version()` reads it. `MIGRATIONS[0]` is the v1 baseline (no-op); `MIGRATIONS[1]` (v2) adds nullable `workflows.lab_id`. `add_column_if_missing` is the idempotent `ALTER TABLE ... ADD COLUMN` helper. A DB newer than the build is left untouched with a warning.
 - Overseer & feature migrations: v4 `labs.kind TEXT NOT NULL DEFAULT 'standard'`, v5 `agents.kind TEXT NOT NULL DEFAULT 'worker'` + backfill-pending key, v6 `labs.auto_watch INTEGER` (NULL = global default), v7 `agent_presets` table + `agents.role_id` / `agents.personality_id`, v8 `agent_memories` table (indexed on `agent_id`) + `agents.memory_auto_prune INTEGER NOT NULL DEFAULT 1`, v9 `usage_stats.last_context_tokens INTEGER NOT NULL DEFAULT 0`, v10 `agents.browser_access TEXT NOT NULL DEFAULT 'off'`, v11 nullable `agents.avatar_image BLOB` (256×256 PNG bytes). `tests/db_store.rs` asserts `schema_version() == MIGRATIONS.len()`.
-- Schema: `PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;` and 10 tables:
+- Durability: `PRAGMA synchronous = NORMAL` with WAL, so a commit does not wait for the disk. Commits survive an app crash and the database cannot be corrupted by it, but a power loss or OS crash can roll back the last commits. This covers everything in the database, including settings and paired devices.
+- Schema: `PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;` and 10 tables:
   1. `labs` (room geometry + JSON `extra_dirs`, `accent_rgb`, `pinned_mcps`)
   2. `lab_links` (explicit `LabLink`s)
   3. `agents` (`AgentConfig` + `session_id`, `role_id`, `personality_id`, `memory_auto_prune`, `browser_access`, nullable `avatar_image` BLOB)

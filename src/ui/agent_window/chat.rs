@@ -123,6 +123,7 @@ pub(super) fn show_chat_tab(
     if jump_requested {
         ui.ctx().data_mut(|d| d.insert_temp(jump_req_id, false));
     }
+    let jumping = win_state.transcript.follow_jump(ui, jump_requested);
 
     let spacing_y = ui.spacing().item_spacing.y;
     let show_jump_bar = is_scrolled_up && !messages.is_empty();
@@ -136,29 +137,33 @@ pub(super) fn show_chat_tab(
         .max_height(scroll_h)
         .auto_shrink([false, false])
         .stick_to_bottom(true)
-        .show(ui, |ui| {
+        .show_viewport(ui, |ui, viewport| {
             ui.set_max_width(scroll_inner_w);
             if messages.is_empty() {
                 show_chat_empty_state(ui, agent, role_name);
             } else {
-                for (idx, msg) in messages.iter().enumerate() {
-                    if idx > 0 {
+                win_state.transcript.show(
+                    ui,
+                    viewport.top(),
+                    messages,
+                    |ui| {
                         ui.add_space(4.0);
                         paint_hairline(ui, pal.border_subtle);
                         ui.add_space(6.0);
-                    }
-                    show_chat_message(ui, agent, msg);
-                }
+                    },
+                    |ui, msg| show_chat_message(ui, agent, msg),
+                );
             }
 
             // Invisible bottom anchor for one-click Jump to Latest
             let anchor_w = ui.available_width().clamp(0.0, scroll_inner_w);
             let (_, anchor_resp) =
                 ui.allocate_exact_size(egui::vec2(anchor_w, 1.0), egui::Sense::hover());
-            if jump_requested {
+            if jumping {
                 anchor_resp.scroll_to_me(Some(egui::Align::BOTTOM));
             }
         });
+    win_state.transcript.finish(ui.ctx(), &scroll_out);
 
     // Detect if user scrolled meaningfully away from bottom
     let max_scroll = (scroll_out.content_size.y - scroll_out.inner_rect.height()).max(0.0);
@@ -363,7 +368,13 @@ fn show_chat_message(ui: &mut egui::Ui, agent: &AgentConfig, msg: &ChatMessage) 
                 // Assistant Markdown body or streaming indicator
                 if !msg.content.is_empty() {
                     ui.add_space(5.0);
-                    markdown::show_markdown(ui, ("msg_md", msg.id), &msg.content, chat_size);
+                    markdown::show_markdown(
+                        ui,
+                        ("msg_md", msg.id),
+                        &msg.content,
+                        chat_size,
+                        msg.streaming,
+                    );
                 } else if msg.streaming {
                     ui.add_space(6.0);
                     show_thinking_indicator(ui, typo.scaled_mono(10.5));
@@ -389,7 +400,13 @@ fn show_chat_message(ui: &mut egui::Ui, agent: &AgentConfig, msg: &ChatMessage) 
                     );
                     if !msg.content.is_empty() {
                         ui.add_space(4.0);
-                        markdown::show_markdown(ui, ("msg_md", msg.id), &msg.content, chat_size);
+                        markdown::show_markdown(
+                            ui,
+                            ("msg_md", msg.id),
+                            &msg.content,
+                            chat_size,
+                            msg.streaming,
+                        );
                     }
                 });
         }

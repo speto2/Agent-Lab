@@ -1,9 +1,11 @@
 use eframe::egui::{
-    self, Color32, CornerRadius, FontFamily, FontId, RichText, Stroke, TextFormat,
-    text::LayoutJob,
+    self, text::LayoutJob, text_selection::LabelSelectionState, Color32, CornerRadius, FontFamily,
+    FontId, RichText, Stroke, TextFormat, TextStyle, TextWrapMode, WidgetText,
 };
 
 use crate::ui::theme;
+
+const LINES_PER_CHUNK: usize = 100;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MdBlock {
@@ -467,8 +469,70 @@ fn build_inline_job(text: &str, font_size: f32, base_color: Color32, pal: &theme
     job
 }
 
+fn show_code_text(ui: &mut egui::Ui, code: &str, size: f32, color: Color32, streaming: bool) {
+    let styled = |text: &str| RichText::new(text).monospace().size(size).color(color);
+    let lines: Vec<&str> = if streaming {
+        code.split('\n').collect()
+    } else {
+        Vec::new()
+    };
+    if lines.len() <= LINES_PER_CHUNK || selection_needs_label(ui) {
+        ui.add(egui::Label::new(styled(code)).wrap().selectable(true));
+        return;
+    }
+
+    let width = ui.available_width();
+    let galleys: Vec<_> = lines
+        .chunks(LINES_PER_CHUNK)
+        .map(|chunk| {
+            WidgetText::from(styled(&chunk.join("\n"))).into_galley(
+                ui,
+                Some(TextWrapMode::Wrap),
+                width,
+                TextStyle::Body,
+            )
+        })
+        .collect();
+    let total = galleys.iter().fold(egui::Vec2::ZERO, |sum, galley| {
+        egui::vec2(sum.x.max(galley.size().x), sum.y + galley.size().y)
+    });
+    let sense = if ui.input(|i| i.has_touch_screen()) {
+        egui::Sense::click()
+    } else {
+        egui::Sense::click_and_drag()
+    };
+    let (rect, response) = ui.allocate_exact_size(total, sense - egui::Sense::FOCUSABLE);
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
+    }
+    let mut pos = rect.min;
+    for galley in galleys {
+        let height = galley.size().y;
+        if ui.is_rect_visible(egui::Rect::from_min_size(pos, galley.size())) {
+            ui.painter().galley(pos, galley, color);
+        }
+        pos.y += height;
+    }
+}
+
+fn selection_needs_label(ui: &egui::Ui) -> bool {
+    let pressed = ui.input(|i| i.pointer.any_down() || i.pointer.any_pressed());
+    LabelSelectionState::load(ui.ctx()).has_selection()
+        || pressed
+            && ui
+                .ctx()
+                .read_response(ui.next_auto_id())
+                .is_some_and(|r| r.contains_pointer() || r.is_pointer_button_down_on())
+}
+
 /// Render markdown content inside an `egui::Ui` using Observatory Star-Chart tokens.
-pub fn show_markdown(ui: &mut egui::Ui, id_prefix: impl std::hash::Hash, content: &str, base_size: f32) {
+pub fn show_markdown(
+    ui: &mut egui::Ui,
+    id_prefix: impl std::hash::Hash,
+    content: &str,
+    base_size: f32,
+    streaming: bool,
+) {
     let pal = theme::palette();
     let blocks = parse_blocks(content);
     let base_size = base_size.clamp(10.0, 22.0);
@@ -576,16 +640,7 @@ pub fn show_markdown(ui: &mut egui::Ui, id_prefix: impl std::hash::Hash, content
                             .inner_margin(egui::Margin::symmetric(9, 7))
                             .show(ui, |ui| {
                                 ui.set_min_width(ui.available_width());
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(code)
-                                            .monospace()
-                                            .size(mono_size)
-                                            .color(pal.text_primary),
-                                    )
-                                    .wrap()
-                                    .selectable(true),
-                                );
+                                show_code_text(ui, code, mono_size, pal.text_primary, streaming);
                             });
                     });
                 ui.add_space(5.0);
@@ -656,6 +711,50 @@ pub fn show_markdown(ui: &mut egui::Ui, id_prefix: impl std::hash::Hash, content
                 let job = build_inline_job(text, base_size, pal.text_primary, &pal);
                 ui.add(egui::Label::new(job).wrap().selectable(true));
                 ui.add_space(2.0);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn code_height(code: &str, streaming: bool) -> f32 {
+        let ctx = egui::Context::default();
+        let mut height = 0.0;
+        for _ in 0..2 {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.set_max_width(500.0);
+                    let shown = ui.scope(|ui| {
+                        show_code_text(ui, code, 11.0, Color32::WHITE, streaming);
+                    });
+                    height = shown.response.rect.height();
+                });
+            });
+        }
+        height
+    }
+
+    #[test]
+    fn code_in_chunks_is_as_tall_as_one_label() {
+        let numbered: Vec<String> = (0..350)
+            .map(|i| format!("{i} {}", "word ".repeat(i % 40)))
+            .collect();
+        let mut gaps = numbered.clone();
+        for line in [98, 99, 100, 101, 199, 200, 349] {
+            gaps[line].clear();
+        }
+        let blank = vec![String::new(); 301];
+        for lines in [numbered, gaps, blank] {
+            for count in [99, 100, 101, 201, lines.len()] {
+                let code = lines[..count].join("\n");
+                let (chunked, single) = (code_height(&code, true), code_height(&code, false));
+                assert!(
+                    (chunked - single).abs() <= 1.0,
+                    "{count} lines: {chunked} in chunks, {single} as one label"
+                );
             }
         }
     }
