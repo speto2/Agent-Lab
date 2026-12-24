@@ -727,3 +727,175 @@ fn copy_button_of_streaming_code_copies_the_whole_block() {
         .center();
     assert_eq!(view.click(copy).copied, vec![code.trim_end_matches('\n')]);
 }
+
+fn key(key: egui::Key, modifiers: Modifiers) -> Event {
+    Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers,
+    }
+}
+
+const TAB: Modifiers = Modifiers::NONE;
+const SHIFT_TAB: Modifiers = Modifiers::SHIFT;
+
+impl ChatView {
+    fn focus_composer(&mut self) {
+        let hint = self.frame(vec![]).rect_of("Message Nova");
+        self.click(hint.center());
+        assert!(self.focused().is_some());
+    }
+
+    fn focused(&self) -> Option<egui::Id> {
+        self.ctx.memory(|m| m.focused())
+    }
+
+    fn focused_rect(&self) -> Option<Rect> {
+        let id = self.focused()?;
+        self.ctx.read_response(id).map(|r| r.rect)
+    }
+
+    fn press_tab(&mut self, modifiers: Modifiers) {
+        self.frame(vec![key(egui::Key::Tab, modifiers)]);
+        self.frame(vec![]);
+    }
+
+    fn press_enter(&mut self) -> Vec<String> {
+        self.frame(vec![key(egui::Key::Enter, Modifiers::NONE)])
+            .copied
+    }
+
+    fn copies_while_tabbing(&mut self, modifiers: Modifiers, count: usize) -> Vec<String> {
+        let mut copies = Vec::new();
+        for _ in 0..count * 2 + 10 {
+            self.press_tab(modifiers);
+            copies.extend(self.press_enter());
+            if copies.len() == count {
+                break;
+            }
+        }
+        copies
+    }
+}
+
+fn copies_in_order(messages: &[ChatMessage]) -> Vec<String> {
+    let mut copies = Vec::new();
+    for (i, msg) in messages.iter().enumerate() {
+        copies.push(msg.content.clone());
+        if msg.role == MessageRole::Assistant {
+            copies.push(format!("let a = {i};\nlet b = a;"));
+        }
+    }
+    copies
+}
+
+#[test]
+fn tab_and_shift_tab_reach_every_copy_button_in_order() {
+    let _theme = theme_guard();
+    let mut messages = transcript(40);
+    messages[21].tool_calls = vec![finished_tool(1)];
+    messages[39].tool_calls = vec![finished_tool(1)];
+    let forward = copies_in_order(&messages);
+    let backward: Vec<String> = forward.iter().rev().cloned().collect();
+
+    let mut view = ChatView::new(messages);
+    view.settle();
+    view.focus_composer();
+    assert_eq!(
+        view.copies_while_tabbing(SHIFT_TAB, backward.len()),
+        backward
+    );
+    assert_eq!(
+        view.copies_while_tabbing(TAB, forward.len() - 1),
+        forward[1..]
+    );
+}
+
+#[test]
+fn tab_reaches_the_oldest_message_before_the_history_is_measured() {
+    let _theme = theme_guard();
+    let mut view = ChatView::new(transcript(400));
+    for _ in 0..3 {
+        view.frame(vec![]);
+    }
+    for _ in 0..40 {
+        view.press_tab(TAB);
+        if view.focused_rect().is_some_and(|r| r.bottom() < 0.0) {
+            break;
+        }
+    }
+    assert_eq!(view.press_enter(), vec![body(0)]);
+}
+
+#[test]
+fn focused_widget_keeps_focus_far_outside_the_view() {
+    let _theme = theme_guard();
+    let mut view = ChatView::new(transcript(60));
+    view.settle();
+    view.focus_composer();
+    let copies = view.copies_while_tabbing(SHIFT_TAB, 40);
+    let expected = vec![copies.last().unwrap().clone()];
+    let focused = view.focused();
+
+    view.settle();
+    assert_eq!(view.focused(), focused);
+    assert_eq!(view.press_enter(), expected);
+
+    let agent = view.messages[0].agent_id;
+    let added = ChatMessage::new(agent, MessageRole::User, "APPENDED");
+    view.messages.push(added);
+    view.wheel(1.0e6);
+    view.wheel(-1.0e6);
+    view.set_chat_font_size(15.0);
+    view.settle();
+    assert_eq!(view.focused(), focused);
+    assert_eq!(view.press_enter(), expected);
+}
+
+#[test]
+fn arrow_keys_move_focus_to_copy_buttons_outside_the_view() {
+    let _theme = theme_guard();
+    let agent = uuid::Uuid::new_v4();
+    let tall = |i: usize| format!("MSG-{i:03} {}", "tall message words ".repeat(400));
+    let messages = (0..12)
+        .map(|i| ChatMessage::new(agent, MessageRole::User, tall(i)))
+        .collect();
+    let mut view = ChatView::new(messages);
+    view.settle();
+    view.focus_composer();
+    assert_eq!(view.copies_while_tabbing(SHIFT_TAB, 1), vec![tall(11)]);
+    for i in (4..11).rev() {
+        view.frame(vec![key(egui::Key::ArrowUp, Modifiers::NONE)]);
+        view.frame(vec![]);
+        assert_eq!(view.press_enter(), vec![tall(i)]);
+    }
+    view.frame(vec![key(egui::Key::ArrowDown, Modifiers::NONE)]);
+    view.frame(vec![]);
+    assert_eq!(view.press_enter(), vec![tall(5)]);
+}
+
+#[test]
+fn press_on_a_copy_button_survives_scrolling_away_and_back() {
+    let _theme = theme_guard();
+    let mut view = ChatView::new(transcript(60));
+    let frame = view.settle();
+    let button = frame.rect_of("Copy").center();
+    let expected = view.click(button).copied;
+    assert_eq!(expected.len(), 1);
+
+    view.settle();
+    view.frame(vec![pointer(button, true)]);
+    for dy in [3000.0, -1.0e6] {
+        view.frame(vec![Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0.0, dy),
+            modifiers: Modifiers::NONE,
+        }]);
+        for _ in 0..15 {
+            view.frame(vec![]);
+        }
+    }
+    assert_eq!(view.frame(vec![pointer(button, false)]).copied, expected);
+}

@@ -1,7 +1,8 @@
 use std::collections::{HashMap, HashSet};
 
 use eframe::egui::scroll_area::ScrollAreaOutput;
-use eframe::egui::{self, vec2, Rect, UiBuilder};
+use eframe::egui::text_edit::TextEditState;
+use eframe::egui::{self, vec2, Id, Key, Pos2, Rect, Sense, UiBuilder, WidgetRect};
 use uuid::Uuid;
 
 use crate::model::{ChatMessage, ToolCallStatus};
@@ -70,10 +71,19 @@ impl ContentKey {
 }
 
 #[derive(Debug, Clone, Copy)]
+struct FocusStop {
+    id: Id,
+    rect: Rect,
+    sense: Sense,
+}
+
+#[derive(Debug, Clone)]
 struct Measured {
     key: ContentKey,
     pass: u64,
     height: f32,
+    first_id: Option<Id>,
+    focus_stops: Vec<FocusStop>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -81,6 +91,38 @@ struct Slot {
     height: f32,
     exact: bool,
     due: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct FocusInput {
+    focused: Option<Id>,
+    moving: bool,
+    activating: bool,
+}
+
+impl FocusInput {
+    fn current(ctx: &egui::Context) -> Self {
+        let focused = ctx.memory(|m| m.focused());
+        let editing = focused.is_some_and(|id| TextEditState::load(ctx, id).is_some());
+        let (tab, arrow, activating) = ctx.input(|i| {
+            let pressed = |keys: &[Key]| keys.iter().any(|key| i.key_pressed(*key));
+            (
+                pressed(&[Key::Tab]),
+                pressed(&[
+                    Key::ArrowUp,
+                    Key::ArrowDown,
+                    Key::ArrowLeft,
+                    Key::ArrowRight,
+                ]),
+                pressed(&[Key::Enter, Key::Space]),
+            )
+        });
+        Self {
+            focused,
+            moving: tab || (arrow && focused.is_some() && !editing),
+            activating,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -135,6 +177,8 @@ impl TranscriptLayout {
             key,
             pass: 0,
             height: estimated_height(msg, width),
+            first_id: None,
+            focus_stops: Vec::new(),
         });
         Slot {
             height: known.height,
@@ -164,6 +208,26 @@ impl TranscriptLayout {
         slots
     }
 
+    fn focus_needs_layout(&self, msg: &ChatMessage, first_id: Id, focus: FocusInput) -> bool {
+        let Some(known) = self.measured.get(&msg.id) else {
+            return true;
+        };
+        let holds_focus = || {
+            focus
+                .focused
+                .is_some_and(|id| known.focus_stops.iter().any(|stop| stop.id == id))
+        };
+        let ids_changed = || known.first_id != Some(first_id) || known.key != ContentKey::of(msg);
+        holds_focus() || (focus.moving && (focus.activating || ids_changed()))
+    }
+
+    fn register_focus_stops(&self, ui: &egui::Ui, msg: &ChatMessage, origin: Pos2) {
+        let stops = self.measured.get(&msg.id).map(|known| &known.focus_stops);
+        for stop in stops.into_iter().flatten() {
+            ui.interact(stop.rect.translate(origin.to_vec2()), stop.id, stop.sense);
+        }
+    }
+
     pub(super) fn show(
         &mut self,
         ui: &mut egui::Ui,
@@ -188,38 +252,48 @@ impl TranscriptLayout {
 
         self.settling = slots.iter().any(|slot| !slot.exact);
 
+        let focus = FocusInput::current(ui.ctx());
         let mut unmeasured = false;
         for (idx, (msg, slot)) in messages.iter().zip(slots).enumerate() {
             if idx > 0 {
                 show_separator(ui);
             }
             let planned = Rect::from_min_size(ui.cursor().min, vec2(width, slot.height));
-            if !slot.due && !near_view.intersects(planned.y_range()) {
+            let first_id = ui.next_auto_id();
+            let due = slot.due
+                || near_view.intersects(planned.y_range())
+                || self.focus_needs_layout(msg, first_id, focus);
+            if !due {
                 unmeasured |= !slot.exact;
+                if focus.moving || pointer_down {
+                    self.register_focus_stops(ui, msg, planned.min);
+                }
                 ui.skip_ahead_auto_ids(1);
                 ui.allocate_space(planned.size());
                 continue;
             }
-            let height = if planned.bottom() < view.min {
+            let widgets_before = layer_widget_count(ui);
+            let shown = if planned.bottom() < view.min {
                 let builder = UiBuilder::new().id_salt(msg.id);
                 let mut hidden = ui.new_child(builder);
                 hidden.set_clip_rect(Rect::NOTHING);
                 show_message(&mut hidden, msg);
                 ui.allocate_space(planned.size());
-                let height = hidden.min_rect().height();
-                self.shift_above += height - slot.height;
-                height
+                self.shift_above += hidden.min_rect().height() - slot.height;
+                hidden.min_rect()
             } else {
-                ui.skip_ahead_auto_ids(1);
                 let shown = ui.push_id(msg.id, |ui| show_message(ui, msg));
-                shown.response.rect.height()
+                ui.skip_ahead_auto_ids(1);
+                shown.response.rect
             };
             self.measured.insert(
                 msg.id,
                 Measured {
                     key: ContentKey::of(msg),
                     pass: self.style_pass,
-                    height,
+                    height: shown.height(),
+                    first_id: Some(first_id),
+                    focus_stops: focus_stops_since(ui, widgets_before, planned.min),
                 },
             );
         }
@@ -227,6 +301,32 @@ impl TranscriptLayout {
             ui.ctx().request_repaint();
         }
     }
+}
+
+fn layer_widget_count(ui: &egui::Ui) -> usize {
+    with_layer_widgets(ui, |widgets| widgets.len())
+}
+
+fn focus_stops_since(ui: &egui::Ui, first: usize, origin: Pos2) -> Vec<FocusStop> {
+    with_layer_widgets(ui, |widgets| {
+        widgets[first..]
+            .iter()
+            .filter(|w| w.enabled && w.sense.is_focusable())
+            .map(|w| FocusStop {
+                id: w.id,
+                rect: w.rect.translate(-origin.to_vec2()),
+                sense: w.sense,
+            })
+            .collect()
+    })
+}
+
+fn with_layer_widgets<R>(ui: &egui::Ui, read: impl FnOnce(&[WidgetRect]) -> R) -> R {
+    let layer = ui.layer_id();
+    ui.ctx().viewport(|viewport| {
+        let mut layers = viewport.this_pass.widgets.layers();
+        read(layers.find(|(id, _)| **id == layer).map_or(&[], |(_, w)| w))
+    })
 }
 
 fn estimated_height(msg: &ChatMessage, width: f32) -> f32 {
