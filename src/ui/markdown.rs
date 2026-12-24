@@ -1,6 +1,6 @@
 use eframe::egui::{
-    self, Color32, CornerRadius, FontFamily, FontId, RichText, Stroke, TextFormat, TextStyle,
-    TextWrapMode, WidgetText, text::LayoutJob, text_selection::LabelSelectionState,
+    self, text::LayoutJob, text_selection::LabelSelectionState, Color32, CornerRadius, FontFamily,
+    FontId, RichText, Stroke, TextFormat, TextStyle, TextWrapMode, WidgetText,
 };
 
 use crate::ui::theme;
@@ -471,7 +471,11 @@ fn build_inline_job(text: &str, font_size: f32, base_color: Color32, pal: &theme
 
 fn show_code_text(ui: &mut egui::Ui, code: &str, size: f32, color: Color32, streaming: bool) {
     let styled = |text: &str| RichText::new(text).monospace().size(size).color(color);
-    let lines: Vec<&str> = if streaming { code.split('\n').collect() } else { Vec::new() };
+    let lines: Vec<&str> = if streaming {
+        code.split('\n').collect()
+    } else {
+        Vec::new()
+    };
     if lines.len() <= LINES_PER_CHUNK || selection_needs_label(ui) {
         ui.add(egui::Label::new(styled(code)).wrap().selectable(true));
         return;
