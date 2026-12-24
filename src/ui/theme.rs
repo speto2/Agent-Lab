@@ -151,6 +151,8 @@ pub struct AppSettings {
     pub browser_cdp_host: String,
     pub browser_cdp_port: u16,
     pub browser_profile_dir: Option<PathBuf>,
+    pub remote_enabled: bool,
+    pub remote_port: u16,
 }
 
 impl Default for AppSettings {
@@ -172,6 +174,8 @@ impl Default for AppSettings {
             browser_cdp_host: crate::runtime::browser::DEFAULT_CDP_HOST.to_string(),
             browser_cdp_port: crate::runtime::browser::DEFAULT_CDP_PORT,
             browser_profile_dir: None,
+            remote_enabled: false,
+            remote_port: crate::remote::DEFAULT_REMOTE_PORT,
         }
     }
 }

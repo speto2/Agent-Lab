@@ -1,6 +1,10 @@
+use chrono::Local;
 use eframe::egui::{self, CornerRadius, RichText, Stroke};
 use std::path::PathBuf;
+use uuid::Uuid;
 
+use crate::remote::auth::{PairedDevice, PairingStatus};
+use crate::remote::RemoteStatus;
 use crate::runtime::browser::{
     agy_register_command_display, chrome_launch_command, default_browser_profile_dir,
 };
@@ -12,6 +16,7 @@ pub enum SettingsTab {
     Theme,
     Typography,
     Workspace,
+    Remote,
 }
 
 impl SettingsTab {
@@ -20,11 +25,12 @@ impl SettingsTab {
             Self::Theme => "Theme & Colors",
             Self::Typography => "Typography",
             Self::Workspace => "Workspace",
+            Self::Remote => "Remote",
         }
     }
 
-    pub fn all() -> [Self; 3] {
-        [Self::Theme, Self::Typography, Self::Workspace]
+    pub fn all() -> [Self; 4] {
+        [Self::Theme, Self::Typography, Self::Workspace, Self::Remote]
     }
 }
 
@@ -33,6 +39,11 @@ pub struct SettingsPanelState {
     pub tab: SettingsTab,
     pub browser_register_status: Option<Result<String, String>>,
     pub browser_register_in_flight: bool,
+    pub remote_status: RemoteStatus,
+    pub remote_port_draft: Option<u16>,
+    pub remote_pairing: Option<PairingStatus>,
+    pub remote_devices: Vec<PairedDevice>,
+    pub remote_device_error: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -42,6 +53,9 @@ pub enum SettingsPanelAction {
     SetSchedulerEnabled(bool),
     SetGlobalAutoWatch(bool),
     RegisterBrowserWithAgy,
+    ApplyRemotePort(u16),
+    CreatePairingCode,
+    RemoveRemoteDevice(Uuid),
     Close,
 }
 
@@ -154,6 +168,18 @@ pub fn show_settings_panel(
                             &mut actions,
                         );
                     }
+                    SettingsTab::Remote => {
+                        show_remote_tab(
+                            ui,
+                            state,
+                            app_settings,
+                            &pal,
+                            section_size,
+                            hint_size,
+                            &mut app_changed,
+                            &mut actions,
+                        );
+                    }
                 });
 
             // Footer
@@ -175,6 +201,7 @@ pub fn show_settings_panel(
                 {
                     *theme_cfg = ThemeConfig::default();
                     *app_settings = AppSettings::default();
+                    state.remote_port_draft = None;
                     theme_changed = true;
                     app_changed = true;
                 }
@@ -193,6 +220,7 @@ pub fn show_settings_panel(
         actions.push(SettingsPanelAction::UpdateAppSettings(app_settings.clone()));
     }
     if close_clicked {
+        state.remote_port_draft = None;
         actions.push(SettingsPanelAction::Close);
     }
 
@@ -1017,5 +1045,168 @@ fn show_workspace_tab(
             Err(err) => (err.as_str(), pal.color_error),
         };
         ui.label(RichText::new(msg).size(hint_size).color(color));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn show_remote_tab(
+    ui: &mut egui::Ui,
+    state: &mut SettingsPanelState,
+    settings: &mut AppSettings,
+    pal: &theme::ThemePalette,
+    section_size: f32,
+    hint_size: f32,
+    app_changed: &mut bool,
+    actions: &mut Vec<SettingsPanelAction>,
+) {
+    ui.label(
+        RichText::new("REMOTE ACCESS")
+            .monospace()
+            .size(section_size)
+            .strong()
+            .color(pal.text_muted),
+    );
+    ui.add_space(6.0);
+
+    if ui
+        .checkbox(&mut settings.remote_enabled, "Allow remote access")
+        .changed()
+    {
+        *app_changed = true;
+    }
+    ui.label(
+        RichText::new("Listens on 127.0.0.1 only, so other devices cannot connect directly.")
+            .size(hint_size)
+            .color(pal.text_muted),
+    );
+
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        ui.label("Port");
+        let mut port = state.remote_port_draft.unwrap_or(settings.remote_port);
+        if ui
+            .add(egui::DragValue::new(&mut port).range(1024..=u16::MAX))
+            .changed()
+        {
+            state.remote_port_draft = Some(port);
+        }
+        if ui
+            .button("Apply")
+            .on_hover_text("Save the port and restart the remote server")
+            .clicked()
+        {
+            state.remote_port_draft = None;
+            actions.push(SettingsPanelAction::ApplyRemotePort(port));
+        }
+    });
+
+    ui.add_space(6.0);
+    let (status, color) = match &state.remote_status {
+        RemoteStatus::Off => ("Off. No port is open.".to_string(), pal.text_muted),
+        RemoteStatus::Running(port) => (
+            format!("Running on http://127.0.0.1:{port}"),
+            pal.color_running,
+        ),
+        RemoteStatus::Failed(message) => (message.clone(), pal.color_error),
+    };
+    ui.label(RichText::new(status).size(hint_size).color(color));
+
+    ui.add_space(10.0);
+    show_remote_pairing(ui, state, pal, section_size, hint_size, actions);
+    ui.add_space(10.0);
+    show_remote_devices(ui, state, pal, section_size, hint_size, actions);
+}
+
+fn show_remote_pairing(
+    ui: &mut egui::Ui,
+    state: &SettingsPanelState,
+    pal: &theme::ThemePalette,
+    section_size: f32,
+    hint_size: f32,
+    actions: &mut Vec<SettingsPanelAction>,
+) {
+    ui.label(
+        RichText::new("PAIR A DEVICE")
+            .monospace()
+            .size(section_size)
+            .strong()
+            .color(pal.text_muted),
+    );
+    ui.add_space(4.0);
+    let running = matches!(state.remote_status, RemoteStatus::Running(_));
+    if ui
+        .add_enabled(running, egui::Button::new("Create pairing code"))
+        .on_disabled_hover_text("Turn on remote access first")
+        .clicked()
+    {
+        actions.push(SettingsPanelAction::CreatePairingCode);
+    }
+    let (hint, color) = match &state.remote_pairing {
+        None => ("Each code pairs one device.".to_string(), pal.text_muted),
+        Some(PairingStatus::Ready { code, expires_at }) => {
+            ui.label(
+                RichText::new(code.expose())
+                    .monospace()
+                    .size(section_size * 2.0)
+                    .strong()
+                    .color(pal.accent_brand),
+            );
+            let until = expires_at.with_timezone(&Local).format("%H:%M");
+            (
+                format!("Type this code on the device before {until}."),
+                pal.text_muted,
+            )
+        }
+        Some(PairingStatus::Expired) => (
+            "The code expired. Create a new one.".to_string(),
+            pal.color_warn,
+        ),
+        Some(PairingStatus::Locked) => (
+            "Too many wrong codes. Create a new one.".to_string(),
+            pal.color_error,
+        ),
+    };
+    ui.label(RichText::new(hint).size(hint_size).color(color));
+}
+
+fn show_remote_devices(
+    ui: &mut egui::Ui,
+    state: &SettingsPanelState,
+    pal: &theme::ThemePalette,
+    section_size: f32,
+    hint_size: f32,
+    actions: &mut Vec<SettingsPanelAction>,
+) {
+    ui.label(
+        RichText::new("PAIRED DEVICES")
+            .monospace()
+            .size(section_size)
+            .strong()
+            .color(pal.text_muted),
+    );
+    ui.add_space(4.0);
+    if let Some(error) = &state.remote_device_error {
+        ui.label(RichText::new(error).size(hint_size).color(pal.color_error));
+    }
+    if state.remote_devices.is_empty() {
+        ui.label(
+            RichText::new("No paired devices")
+                .size(hint_size)
+                .color(pal.text_muted),
+        );
+    }
+    for device in &state.remote_devices {
+        ui.horizontal(|ui| {
+            if ui.button("Remove").clicked() {
+                actions.push(SettingsPanelAction::RemoveRemoteDevice(device.id));
+            }
+            ui.label(&device.name);
+            let paired = device.paired_at.with_timezone(&Local).format("%Y-%m-%d");
+            ui.label(
+                RichText::new(format!("paired {paired}"))
+                    .size(hint_size)
+                    .color(pal.text_muted),
+            );
+        });
     }
 }

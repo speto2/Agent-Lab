@@ -19,11 +19,19 @@ pub struct TaskOrigin {
     pub depth: u8,
 }
 
+impl TaskOrigin {
+    pub const USER: Self = Self {
+        sender: None,
+        depth: 0,
+    };
+}
+
 /// App-side bookkeeping of dispatched turns. Lives in `AgentLabApp`; no
 /// runtime change is needed because events are handled on the UI thread.
 #[derive(Debug)]
 pub struct DispatchGuard {
     origins: HashMap<Uuid, TaskOrigin>,
+    blocked_origins: HashMap<Uuid, TaskOrigin>,
     sends: HashMap<Uuid, VecDeque<Instant>>,
     max_depth: u8,
 }
@@ -32,6 +40,7 @@ impl Default for DispatchGuard {
     fn default() -> Self {
         Self {
             origins: HashMap::new(),
+            blocked_origins: HashMap::new(),
             sends: HashMap::new(),
             max_depth: DEFAULT_MAX_CHAIN_DEPTH,
         }
@@ -48,7 +57,23 @@ impl DispatchGuard {
     }
 
     pub fn set_origin(&mut self, agent: Uuid, origin: TaskOrigin) {
+        self.blocked_origins.remove(&agent);
         self.origins.insert(agent, origin);
+    }
+
+    pub fn note_blocked(&mut self, agent: Uuid) {
+        match self.origin(agent) {
+            Some(origin) => self.blocked_origins.insert(agent, origin),
+            None => self.blocked_origins.remove(&agent),
+        };
+    }
+
+    pub fn blocked_origin(&self, agent: Uuid) -> Option<TaskOrigin> {
+        self.blocked_origins.get(&agent).copied()
+    }
+
+    pub fn forget_blocked(&mut self, agent: Uuid) {
+        self.blocked_origins.remove(&agent);
     }
 
     pub fn origin(&self, agent: Uuid) -> Option<TaskOrigin> {
@@ -84,6 +109,7 @@ impl DispatchGuard {
     /// Drops everything kept about a deleted agent.
     pub fn forget(&mut self, agent: Uuid) {
         self.origins.remove(&agent);
+        self.blocked_origins.remove(&agent);
         self.sends.remove(&agent);
     }
 }

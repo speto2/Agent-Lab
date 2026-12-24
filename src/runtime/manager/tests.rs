@@ -1,0 +1,252 @@
+use super::*;
+use crate::model::{AgentConfig, Lab};
+use std::path::PathBuf;
+
+const CRASHED: &str = "the CLI crashed";
+
+struct RunningCli {
+    turn_id: TurnId,
+    session_id: Option<String>,
+    cancelled: oneshot::Receiver<()>,
+    exit: oneshot::Sender<()>,
+}
+
+struct Bench {
+    runner: Arc<TurnRunner>,
+    clis: mpsc::UnboundedReceiver<RunningCli>,
+    events: mpsc::UnboundedReceiver<RuntimeEvent>,
+    request: TurnRequest,
+}
+
+fn cli_that_exits_on_command(started: mpsc::UnboundedSender<RunningCli>) -> CliLauncher {
+    Box::new(move |req, events, cancel_rx| {
+        let (cancelled_tx, cancelled) = oneshot::channel();
+        let (exit, mut exit_rx) = oneshot::channel();
+        let _ = started.send(RunningCli {
+            turn_id: req.turn_id,
+            session_id: req.agent.session_id.clone(),
+            cancelled,
+            exit,
+        });
+        Box::pin(async move {
+            let _events = events;
+            tokio::select! {
+                _ = cancel_rx => {
+                    let _ = cancelled_tx.send(());
+                    let _ = exit_rx.await;
+                    Err(TURN_CANCELLED.to_string())
+                }
+                _ = &mut exit_rx => Err(CRASHED.to_string()),
+            }
+        })
+    })
+}
+
+fn bench() -> Bench {
+    let store = Store::open_in_memory().unwrap();
+    let lab = Lab::new("Lab", PathBuf::from("/tmp/manager-test"), [0.0, 0.0]);
+    let agent = AgentConfig::new(lab.id, "Builder", "Eng", Provider::Claude);
+    store.upsert_lab(&lab).unwrap();
+    store.upsert_agent(&agent).unwrap();
+    let (started, clis) = mpsc::unbounded_channel();
+    let (event_tx, events) = mpsc::unbounded_channel();
+    let runner = TurnRunner {
+        launch_cli: cli_that_exits_on_command(started),
+        store,
+        event_tx,
+        repaint_ctx: Arc::new(Mutex::new(None)),
+        slots: Arc::new(TurnSlots::default()),
+        terminal_agents: Mutex::new(HashSet::new()),
+        session_policy: Mutex::new(SessionPolicy {
+            idle_reset_secs: 300,
+            min_context_tokens: 30_000,
+            auto_compact_tokens: 0,
+        }),
+        compact_cooldowns: Mutex::new(HashMap::new()),
+    };
+    let request = TurnRequest {
+        turn_id: TurnId::default(),
+        agent,
+        lab,
+        linked_dirs: Vec::new(),
+        prompt: "go".to_string(),
+        user_prompt: "go".to_string(),
+        permission_override: None,
+        timeout_secs: None,
+        is_workflow: false,
+        behavior_reminder: None,
+        worker_reminder: None,
+        raw_prompt: false,
+        force_system_prompt: false,
+        auto_compact_window: None,
+        browser_mcp: None,
+    };
+    Bench {
+        runner: Arc::new(runner),
+        clis,
+        events,
+        request,
+    }
+}
+
+impl Bench {
+    fn start(&self, change: impl FnOnce(&mut TurnRequest)) -> TurnId {
+        let mut req = self.request.clone();
+        req.turn_id = TurnId::fresh();
+        change(&mut req);
+        let turn_id = req.turn_id;
+        let runner = self.runner.clone();
+        tokio::spawn(async move { runner.run_turn(req).await });
+        turn_id
+    }
+
+    async fn next_cli(&mut self) -> RunningCli {
+        timeout(Duration::from_secs(5), self.clis.recv())
+            .await
+            .expect("no CLI was started")
+            .unwrap()
+    }
+
+    async fn wait_until_registered(&mut self, turn: TurnId) {
+        let registered = async {
+            while let Some(ev) = self.events.recv().await {
+                if matches!(ev, RuntimeEvent::StatusChanged { turn_id, .. } if turn_id == turn) {
+                    return;
+                }
+            }
+        };
+        timeout(Duration::from_secs(5), registered)
+            .await
+            .expect("the turn never registered");
+    }
+
+    fn seen_events(&mut self) -> Vec<RuntimeEvent> {
+        std::iter::from_fn(|| self.events.try_recv().ok()).collect()
+    }
+
+    fn make_session_stale(&self) {
+        let mut stats = AgentUsageStats::empty(self.request.agent.id);
+        stats.last_active = Some(Utc::now() - chrono::Duration::seconds(600));
+        stats.last_context_tokens = 50_000;
+        self.runner.store.upsert_usage_stats(&stats).unwrap();
+    }
+}
+
+async fn let_other_tasks_run() {
+    for _ in 0..50 {
+        tokio::task::yield_now().await;
+    }
+}
+
+fn failures(events: &[RuntimeEvent]) -> Vec<(TurnId, &str)> {
+    events
+        .iter()
+        .filter_map(|ev| match ev {
+            RuntimeEvent::TurnFailed { turn_id, error, .. } => Some((*turn_id, error.as_str())),
+            _ => None,
+        })
+        .collect()
+}
+
+fn session_resets(events: &[RuntimeEvent]) -> Vec<TurnId> {
+    events
+        .iter()
+        .filter_map(|ev| match ev {
+            RuntimeEvent::SessionReset { turn_id, .. } => Some(*turn_id),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_new_turn_starts_only_after_the_old_cli_has_exited() {
+    let mut b = bench();
+    let first = b.start(|_| {});
+    let old_cli = b.next_cli().await;
+    assert_eq!(old_cli.turn_id, first);
+    b.wait_until_registered(first).await;
+
+    let second = b.start(|_| {});
+    b.wait_until_registered(second).await;
+    old_cli.cancelled.await.expect("the old CLI is cancelled");
+    let_other_tasks_run().await;
+    assert!(b.clis.try_recv().is_err(), "two CLIs run at the same time");
+    assert!(failures(&b.seen_events()).is_empty());
+
+    old_cli.exit.send(()).unwrap();
+    assert_eq!(b.next_cli().await.turn_id, second);
+    assert_eq!(failures(&b.seen_events()), [(first, TURN_CANCELLED)]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_cli_slot_stays_taken_until_the_failure_is_reported() {
+    let mut b = bench();
+    let turn = b.start(|_| {});
+    let cli = b.next_cli().await;
+    b.wait_until_registered(turn).await;
+
+    let repaint_ctx = b.runner.repaint_ctx.clone();
+    let events_stop_here = repaint_ctx.lock().unwrap();
+    cli.exit.send(()).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut seen = Vec::new();
+    while seen.is_empty() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+        seen = b.seen_events();
+    }
+    let next = b.runner.slots.register(b.request.agent.id, TurnId::fresh());
+    drop(events_stop_here);
+
+    assert_eq!(failures(&seen), [(turn, CRASHED)]);
+    assert!(
+        next.unwrap().replaces_running,
+        "the slot was free before the failure was reported"
+    );
+}
+
+#[tokio::test]
+async fn a_stale_session_is_kept_only_when_the_turn_replaces_a_running_one() {
+    let mut b = bench();
+    b.make_session_stale();
+    let resume = |req: &mut TurnRequest| req.agent.session_id = Some("sess-1".to_string());
+    let first = b.start(|_| {});
+    let old_cli = b.next_cli().await;
+    b.wait_until_registered(first).await;
+
+    let replacement = b.start(resume);
+    b.wait_until_registered(replacement).await;
+    old_cli.exit.send(()).unwrap();
+    let cli = b.next_cli().await;
+    assert_eq!(cli.turn_id, replacement);
+    assert_eq!(cli.session_id.as_deref(), Some("sess-1"));
+    cli.exit.send(()).unwrap();
+    let_other_tasks_run().await;
+    let events = b.seen_events();
+    assert!(session_resets(&events).is_empty());
+    assert_eq!(failures(&events).last(), Some(&(replacement, CRASHED)));
+
+    let after_a_pause = b.start(resume);
+    assert_eq!(b.next_cli().await.session_id, None);
+    assert_eq!(session_resets(&b.seen_events()), [after_a_pause]);
+}
+
+#[tokio::test]
+async fn a_timed_out_turn_ends_only_after_its_cli_has_exited() {
+    let mut b = bench();
+    let turn = b.start(|req| req.timeout_secs = Some(1));
+    let cli = b.next_cli().await;
+
+    timeout(Duration::from_secs(5), cli.cancelled)
+        .await
+        .expect("the timeout never fired")
+        .expect("the CLI was dropped instead of awaited");
+    let_other_tasks_run().await;
+    assert!(failures(&b.seen_events()).is_empty());
+
+    cli.exit.send(()).unwrap();
+    let_other_tasks_run().await;
+    assert_eq!(
+        failures(&b.seen_events()),
+        [(turn, "Agent turn timed out after 1s")]
+    );
+}

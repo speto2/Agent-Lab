@@ -1,9 +1,10 @@
 mod events;
 mod overseer;
+mod remote;
 mod terminals;
 mod turns;
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use eframe::egui;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -21,7 +22,7 @@ use crate::runtime::cdp::{self, BrowserConnectionStatus, BrowserTarget};
 use crate::runtime::scheduler::compute_next_run;
 use crate::runtime::slash::{builtin_slash_commands, slash_invocation, SlashCatalog};
 use crate::runtime::terminal::TerminalSession;
-use crate::runtime::{RuntimeCommand, RuntimeEvent, RuntimeHandle};
+use crate::runtime::{RuntimeCommand, RuntimeEvent, RuntimeHandle, TurnId};
 use crate::sim::WorldSim;
 use crate::ui::agent_window::{show_agent_window, AgentTab, AgentWindowAction, AgentWindowState};
 use crate::ui::canvas::{
@@ -92,6 +93,34 @@ pub fn agy_persona_step(
 }
 
 /// The agent a runtime event is about, or `None` for global events.
+pub fn runtime_event_turn(ev: &RuntimeEvent) -> Option<TurnId> {
+    match ev {
+        RuntimeEvent::SessionBound { turn_id, .. }
+        | RuntimeEvent::SessionReset { turn_id, .. }
+        | RuntimeEvent::SessionCompacted { turn_id, .. }
+        | RuntimeEvent::StatusChanged { turn_id, .. }
+        | RuntimeEvent::TextDelta { turn_id, .. }
+        | RuntimeEvent::ToolStarted { turn_id, .. }
+        | RuntimeEvent::ToolFinished { turn_id, .. }
+        | RuntimeEvent::SubAgentSpawned { turn_id, .. }
+        | RuntimeEvent::PermissionBlocked { turn_id, .. }
+        | RuntimeEvent::TurnCompleted { turn_id, .. }
+        | RuntimeEvent::TurnFailed { turn_id, .. }
+        | RuntimeEvent::WorkflowTriggeredMessage { turn_id, .. } => Some(*turn_id),
+        RuntimeEvent::SlashCommandsDiscovered { .. }
+        | RuntimeEvent::DiscoveryUpdated { .. }
+        | RuntimeEvent::ClaudeRateLimitUpdated(_)
+        | RuntimeEvent::WorkflowRunUpdated(_)
+        | RuntimeEvent::HandoffPacketFired { .. }
+        | RuntimeEvent::LabGitStatusesUpdated(_)
+        | RuntimeEvent::AgyBrowserRegistered(_)
+        | RuntimeEvent::BrowserTargets(_)
+        | RuntimeEvent::BrowserStatus(_)
+        | RuntimeEvent::BrowserTargetClosed { .. }
+        | RuntimeEvent::BrowserDecodeError { .. } => None,
+    }
+}
+
 pub fn runtime_event_agent(ev: &RuntimeEvent) -> Option<Uuid> {
     match ev {
         RuntimeEvent::SessionBound { agent_id, .. }
@@ -264,6 +293,7 @@ pub struct AgentLabApp {
     statuses: HashMap<Uuid, AgentStatus>,
     messages: HashMap<Uuid, Vec<ChatMessage>>,
     activities: HashMap<Uuid, Vec<ActivityEntry>>,
+    status_times: HashMap<Uuid, DateTime<Utc>>,
     usage_stats: HashMap<Uuid, AgentUsageStats>,
     workflows: Vec<Workflow>,
     runs: Vec<WorkflowRun>,
@@ -330,6 +360,8 @@ pub struct AgentLabApp {
     dispatch_guard: crate::overseer::guard::DispatchGuard,
     /// Worker events queued for each Lab's overseer (auto-watch).
     auto_watch: crate::overseer::watch::AutoWatch,
+    blocked_tasks: HashMap<Uuid, crate::overseer::watch::BlockedTask>,
+    agent_turns: HashMap<Uuid, turns::AgentTurn>,
     /// Per overseer: length of its streaming reply when its last tool call
     /// started. Actions are read only from the text after it.
     reply_offsets: HashMap<Uuid, usize>,
@@ -349,6 +381,7 @@ pub struct AgentLabApp {
     browser_watcher_paused: bool,
     in_flight_browser_tools: HashMap<Uuid, HashSet<String>>,
     browser_target_owners: HashMap<String, Uuid>,
+    remote: remote::RemoteAccess,
 }
 
 impl AgentLabApp {
@@ -429,6 +462,7 @@ impl AgentLabApp {
         });
         let mut dispatch_guard = crate::overseer::guard::DispatchGuard::default();
         dispatch_guard.set_max_depth(app_settings.max_chain_depth);
+        let remote = remote::RemoteAccess::load(&store);
 
         Self {
             store,
@@ -440,6 +474,7 @@ impl AgentLabApp {
             statuses,
             messages,
             activities: HashMap::new(),
+            status_times: HashMap::new(),
             usage_stats,
             workflows,
             runs,
@@ -481,6 +516,8 @@ impl AgentLabApp {
             pending_feedback: HashMap::new(),
             dispatch_guard,
             auto_watch: Default::default(),
+            blocked_tasks: HashMap::new(),
+            agent_turns: HashMap::new(),
             reply_offsets: HashMap::new(),
             action_log: Vec::new(),
             agent_memories,
@@ -496,6 +533,7 @@ impl AgentLabApp {
             browser_watcher_paused: false,
             in_flight_browser_tools: HashMap::new(),
             browser_target_owners: HashMap::new(),
+            remote,
         }
     }
 
@@ -524,7 +562,11 @@ impl AgentLabApp {
     /// Cancels any running turn for a deleted agent and drops all of its
     /// in-memory state. The caller is responsible for the SQLite delete.
     fn forget_agent(&mut self, agent_id: Uuid) {
-        self.runtime.send(RuntimeCommand::CancelAgent { agent_id });
+        self.runtime.send(RuntimeCommand::CancelAgent {
+            agent_id,
+            through: TurnId::fresh(),
+        });
+        self.report_worker_deleted(agent_id);
         self.agents.retain(|a| a.id != agent_id);
         self.open_agent_windows.retain(|id| *id != agent_id);
         self.agent_window_states.remove(&agent_id);
@@ -532,6 +574,7 @@ impl AgentLabApp {
         self.messages.remove(&agent_id);
         self.statuses.remove(&agent_id);
         self.activities.remove(&agent_id);
+        self.status_times.remove(&agent_id);
         self.usage_stats.remove(&agent_id);
         self.sim.agents.remove(&agent_id);
         self.sim.agent_chips.remove(&agent_id);
@@ -545,7 +588,8 @@ impl AgentLabApp {
         self.agy_persona_pending.remove(&agent_id);
         self.action_log.retain(|e| e.actor != agent_id);
         self.agent_memories.remove(&agent_id);
-        self.auto_watch.forget_agent(agent_id);
+        self.blocked_tasks.remove(&agent_id);
+        self.agent_turns.remove(&agent_id);
         self.in_flight_browser_tools.remove(&agent_id);
         self.browser_target_owners
             .retain(|_, owner| *owner != agent_id);
@@ -644,8 +688,6 @@ impl AgentLabApp {
     /// Drops a deleted Lab from memory: its agents, links, git status, and
     /// references held by workflows and open dialogs. The caller deletes the row.
     fn forget_lab(&mut self, lab_id: Uuid) {
-        self.auto_watch.forget_lab(lab_id);
-        self.labs.retain(|l| l.id != lab_id);
         self.git_statuses.remove(&lab_id);
         self.links
             .retain(|lk| lk.from_lab_id != lab_id && lk.to_lab_id != lab_id);
@@ -658,6 +700,8 @@ impl AgentLabApp {
         for aid in removed_agents {
             self.forget_agent(aid);
         }
+        self.auto_watch.forget_lab(lab_id);
+        self.labs.retain(|l| l.id != lab_id);
         for wf in self.workflows.iter_mut() {
             if wf.lab_id == Some(lab_id) {
                 wf.lab_id = None;
@@ -722,6 +766,8 @@ impl eframe::App for AgentLabApp {
         // 1. Drain background CLI / workflow / discovery events
         self.drain_runtime_events();
         self.poll_terminal_exits();
+        self.sync_remote_access(ctx);
+        self.drain_remote_requests();
         if self.theme_reapply {
             // Set by an overseer SetTheme action (no egui context in the drain).
             self.theme_reapply = false;
@@ -879,6 +925,7 @@ impl eframe::App for AgentLabApp {
 
         // 4b. Collapsible Right Settings Panel (must be added before CentralPanel)
         if self.settings_open {
+            self.refresh_remote_panel();
             let settings_actions = show_settings_panel(
                 ctx,
                 &mut self.settings_panel_state,
@@ -929,6 +976,9 @@ impl eframe::App for AgentLabApp {
                             self.store.set_auto_watch_default(on),
                         );
                     }
+                    SettingsPanelAction::ApplyRemotePort(port) => self.apply_remote_port(port),
+                    SettingsPanelAction::CreatePairingCode => self.create_pairing_code(),
+                    SettingsPanelAction::RemoveRemoteDevice(id) => self.remove_remote_device(id),
                     SettingsPanelAction::RegisterBrowserWithAgy => {
                         match self.app_settings.try_browser_mcp() {
                             Ok(mcp) => {
@@ -1096,28 +1146,20 @@ impl eframe::App for AgentLabApp {
 
         for act in collected_agent_actions {
             match act {
-                AgentWindowAction::SendPrompt {
-                    agent_id,
-                    prompt,
-                    permission_override,
-                } => {
-                    self.send_prompt_to_agent(agent_id, prompt, permission_override);
+                AgentWindowAction::SendPrompt { agent_id, prompt } => {
+                    self.send_prompt_to_agent(agent_id, prompt);
+                }
+                AgentWindowAction::ApproveOnce(agent_id) => {
+                    self.approve_once(agent_id);
                 }
                 AgentWindowAction::CancelTurn(agent_id) => {
-                    self.runtime.send(RuntimeCommand::CancelAgent { agent_id });
+                    self.stop_agent(agent_id);
                 }
                 AgentWindowAction::ResetSession(agent_id) => {
                     self.close_terminal(agent_id);
-                    if let Some(a) = self.agents.iter_mut().find(|a| a.id == agent_id) {
-                        a.session_id = None;
-                    }
-                    log_db(
-                        "clear agent session",
-                        self.store.update_agent_session(agent_id, None),
-                    );
                     log_db("clear messages", self.store.clear_messages(agent_id));
                     self.messages.insert(agent_id, Vec::new());
-                    self.statuses.insert(agent_id, AgentStatus::Idle);
+                    self.reset_session(agent_id);
                     self.set_agy_persona_pending(agent_id, false);
                 }
                 AgentWindowAction::SaveConfig(updated) => {
@@ -1151,14 +1193,10 @@ impl eframe::App for AgentLabApp {
                     self.request_slash_scan(agent_id);
                 }
                 AgentWindowAction::SwitchPermissionMode { agent_id, mode } => {
-                    if let Some(a) = self.agents.iter_mut().find(|a| a.id == agent_id) {
-                        a.permission_mode = mode;
-                        log_db("save agent", self.store.upsert_agent(a));
-                    }
-                    self.statuses.insert(agent_id, AgentStatus::Idle);
+                    self.switch_permission_mode(agent_id, mode);
                 }
                 AgentWindowAction::DismissApproval(agent_id) => {
-                    self.statuses.insert(agent_id, AgentStatus::Idle);
+                    self.dismiss_approval(agent_id);
                 }
                 AgentWindowAction::DeleteAgent(agent_id) => {
                     // A refused delete (e.g. the Environment Overseer) must not
@@ -1659,9 +1697,11 @@ mod tests {
         let (runtime, event_tx) = RuntimeHandle::for_test();
         let mut app = AgentLabApp::new(store, runtime, false, PathBuf::from("/tmp/overseer-test"));
 
+        let turn_id = TurnId::fresh();
         event_tx
             .send(RuntimeEvent::SubAgentSpawned {
                 agent_id,
+                turn_id,
                 key: "toolu_1".to_string(),
                 label: "sub-agent".to_string(),
                 kind: String::new(),
@@ -1671,6 +1711,7 @@ mod tests {
         event_tx
             .send(RuntimeEvent::SubAgentSpawned {
                 agent_id,
+                turn_id,
                 key: "toolu_1".to_string(),
                 label: "List Cargo.toml files".to_string(),
                 kind: "Explore".to_string(),

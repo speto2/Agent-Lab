@@ -8,13 +8,17 @@ use crate::runtime::agy::build_agy_interactive_args;
 use crate::runtime::claude::build_claude_interactive_args;
 use crate::runtime::scheduler::resolve_linked_dirs;
 use crate::runtime::terminal::{GridSize, TerminalSession};
-use crate::runtime::{RuntimeCommand, TurnRequest};
+use crate::runtime::{RuntimeCommand, TurnId, TurnRequest};
 
 impl AgentLabApp {
     pub(super) fn terminal_live(&self, agent_id: Uuid) -> bool {
         self.terminals
             .get(&agent_id)
             .is_some_and(|t| !t.has_exited())
+    }
+
+    pub(super) fn terminal_blocks_turns(&self, agent_id: Uuid) -> bool {
+        self.terminals.contains_key(&agent_id) && !self.terminal_exit_seen.contains(&agent_id)
     }
 
     /// Starts the agent's interactive CLI in a PTY, resuming its stored session.
@@ -57,10 +61,12 @@ impl AgentLabApp {
             }
         };
         let req = TurnRequest {
+            turn_id: TurnId::fresh(),
             agent: turn_agent,
             lab,
             linked_dirs,
             prompt: String::new(),
+            user_prompt: String::new(),
             permission_override: None,
             timeout_secs: None,
             is_workflow: false,

@@ -4,7 +4,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex};
+use tokio::sync::{mpsc, oneshot, OwnedMutexGuard};
 use tokio::time::{interval, timeout, Duration};
 use uuid::Uuid;
 
@@ -13,10 +13,11 @@ use crate::model::{AgentStatus, AgentUsageStats, LabGitStatus, Provider};
 use crate::runtime::agy::{fetch_agy_mcps, fetch_agy_models, fetch_agy_usage, run_agy_turn};
 use crate::runtime::claude::{fetch_claude_mcps, read_claude_local_stats, run_claude_turn};
 use crate::runtime::protocol::{
-    parse_git_status_porcelain, run_discovery_command, RuntimeEvent, SessionPolicy, TurnOutcome,
-    TurnRequest,
+    parse_git_status_porcelain, run_discovery_command, RuntimeEvent, SessionPolicy, TurnId,
+    TurnOutcome, TurnRequest, TURN_CANCELLED,
 };
 use crate::runtime::scheduler::{claim_due_workflows, execute_workflow, StepExecutor};
+use crate::runtime::turn_slots::TurnSlots;
 
 /// Returns `true` when an existing session has been idle at least
 /// `policy.idle_reset_secs` and its last context reached `policy.min_context_tokens`.
@@ -45,6 +46,11 @@ pub enum RuntimeCommand {
     },
     CancelAgent {
         agent_id: Uuid,
+        through: TurnId,
+    },
+    ResetSession {
+        agent_id: Uuid,
+        through: TurnId,
     },
     RefreshDiscovery,
     RefreshGitStatuses,
@@ -127,7 +133,17 @@ pub struct RuntimeHandle {
 impl RuntimeHandle {
     #[cfg(test)]
     pub fn for_test() -> (Self, mpsc::UnboundedSender<RuntimeEvent>) {
-        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let (handle, event_tx, _commands) = Self::for_test_with_commands();
+        (handle, event_tx)
+    }
+
+    #[cfg(test)]
+    pub fn for_test_with_commands() -> (
+        Self,
+        mpsc::UnboundedSender<RuntimeEvent>,
+        mpsc::UnboundedReceiver<RuntimeCommand>,
+    ) {
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         (
             Self {
@@ -137,6 +153,7 @@ impl RuntimeHandle {
                 browser_frame_slot: crate::runtime::cdp::LatestBrowserFrameSlot::new(),
             },
             event_tx,
+            cmd_rx,
         )
     }
 
@@ -162,13 +179,32 @@ impl RuntimeHandle {
 /// Cooldown after a failed or timed-out `agy` auto-compact before retrying.
 const COMPACT_RETRY_COOLDOWN: Duration = Duration::from_secs(300);
 
+const COMPACT_TIMEOUT: Duration = Duration::from_secs(120);
+
+type CliTurn = Pin<Box<dyn Future<Output = Result<TurnOutcome, String>> + Send>>;
+type CliLauncher = Box<
+    dyn Fn(TurnRequest, mpsc::UnboundedSender<RuntimeEvent>, oneshot::Receiver<()>) -> CliTurn
+        + Send
+        + Sync,
+>;
+
+fn launch_cli(
+    req: TurnRequest,
+    events: mpsc::UnboundedSender<RuntimeEvent>,
+    cancel_rx: oneshot::Receiver<()>,
+) -> CliTurn {
+    match req.agent.provider {
+        Provider::Agy => Box::pin(run_agy_turn(req, events, cancel_rx)),
+        Provider::Claude => Box::pin(run_claude_turn(req, events, cancel_rx)),
+    }
+}
+
 struct TurnRunner {
+    launch_cli: CliLauncher,
     store: Store,
     event_tx: mpsc::UnboundedSender<RuntimeEvent>,
     repaint_ctx: Arc<Mutex<Option<eframe::egui::Context>>>,
-    /// Cancel handle of each agent's running turn, tagged with a per-turn token
-    /// so a finishing turn only removes its own entry.
-    active_cancels: AsyncMutex<HashMap<Uuid, (Uuid, oneshot::Sender<()>)>>,
+    slots: Arc<TurnSlots>,
     terminal_agents: Mutex<HashSet<Uuid>>,
     session_policy: Mutex<SessionPolicy>,
     /// Earliest time another auto-compact attempt may run after a failure/timeout.
@@ -206,18 +242,79 @@ impl TurnRunner {
         }
     }
 
-    async fn cancel_agent(&self, agent_id: Uuid) {
-        let tx = {
-            let mut guard = self.active_cancels.lock().await;
-            guard.remove(&agent_id)
+    fn fail_turn(&self, agent_id: Uuid, turn_id: TurnId, error: String) {
+        self.emit(RuntimeEvent::TurnFailed {
+            agent_id,
+            turn_id,
+            error: error.clone(),
+        });
+        self.emit(RuntimeEvent::StatusChanged {
+            agent_id,
+            turn_id,
+            status: AgentStatus::Error(error),
+        });
+    }
+
+    async fn run_cli(
+        &self,
+        req: TurnRequest,
+        events: mpsc::UnboundedSender<RuntimeEvent>,
+        cancel_rx: oneshot::Receiver<()>,
+        limit: Option<Duration>,
+    ) -> Result<TurnOutcome, String> {
+        let (agent_id, turn_id) = (req.agent.id, req.turn_id);
+        let mut turn = (self.launch_cli)(req, events, cancel_rx);
+        let Some(limit) = limit else {
+            return turn.await;
         };
-        if let Some((_, tx)) = tx {
-            let _ = tx.send(());
+        match timeout(limit, &mut turn).await {
+            Ok(result) => result,
+            Err(_) => {
+                self.slots.cancel(agent_id, turn_id);
+                let _ = turn.await;
+                Err(format!("Agent turn timed out after {}s", limit.as_secs()))
+            }
         }
     }
 
-    async fn run_turn(&self, mut req: TurnRequest) -> Result<TurnOutcome, String> {
-        let agent_id = req.agent.id;
+    async fn run_turn(&self, req: TurnRequest) -> Result<TurnOutcome, String> {
+        let (agent_id, turn_id) = (req.agent.id, req.turn_id);
+        let mut cli = None;
+        let result = self.run_when_free(req, &mut cli).await;
+        if let Err(ref error) = result {
+            self.fail_turn(agent_id, turn_id, error.clone());
+        }
+        result
+    }
+
+    async fn run_when_free(
+        &self,
+        req: TurnRequest,
+        cli: &mut Option<OwnedMutexGuard<()>>,
+    ) -> Result<TurnOutcome, String> {
+        let (agent_id, turn_id) = (req.agent.id, req.turn_id);
+        let ticket = self
+            .slots
+            .register(agent_id, turn_id)
+            .ok_or(TURN_CANCELLED)?;
+        self.emit(RuntimeEvent::StatusChanged {
+            agent_id,
+            turn_id,
+            status: AgentStatus::Thinking,
+        });
+        let replaces_running = ticket.replaces_running;
+        let (cancel_rx, free_cli) = ticket.wait_for_cli().await.ok_or(TURN_CANCELLED)?;
+        *cli = Some(free_cli);
+        self.run_alone(req, cancel_rx, replaces_running).await
+    }
+
+    async fn run_alone(
+        &self,
+        mut req: TurnRequest,
+        cancel_rx: oneshot::Receiver<()>,
+        replaces_running: bool,
+    ) -> Result<TurnOutcome, String> {
+        let (agent_id, turn_id) = (req.agent.id, req.turn_id);
         let is_workflow = req.is_workflow;
 
         let terminal_open = self
@@ -226,14 +323,9 @@ impl TurnRunner {
             .map(|g| g.contains(&agent_id))
             .unwrap_or(false);
         if terminal_open {
-            let err = "This agent has an interactive terminal session open. \
-                       Stop the terminal before sending headless turns."
-                .to_string();
-            self.emit(RuntimeEvent::TurnFailed {
-                agent_id,
-                error: err.clone(),
-            });
-            return Err(err);
+            return Err("This agent has an interactive terminal session open. \
+                        Stop the terminal before sending headless turns."
+                .to_string());
         }
 
         let policy = self.session_policy();
@@ -242,8 +334,7 @@ impl TurnRunner {
             .session_id
             .as_deref()
             .is_some_and(|s| !s.is_empty());
-        let is_busy = self.active_cancels.lock().await.contains_key(&agent_id);
-        if !req.raw_prompt && !is_busy && has_session {
+        if !req.raw_prompt && !replaces_running && has_session {
             let stats = self
                 .store
                 .load_all_usage_stats()
@@ -262,39 +353,22 @@ impl TurnRunner {
                 let _ = self.store.update_agent_session(agent_id, None);
                 self.emit(RuntimeEvent::SessionReset {
                     agent_id,
+                    turn_id,
                     idle_secs,
                 });
             }
         }
-
-        // Cancel any lingering run for the same agent before starting
-        self.cancel_agent(agent_id).await;
-
-        let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
-        let turn_token = Uuid::new_v4();
-        {
-            let mut guard = self.active_cancels.lock().await;
-            guard.insert(agent_id, (turn_token, cancel_tx));
-        }
-
-        self.emit(RuntimeEvent::StatusChanged {
-            agent_id,
-            status: AgentStatus::Thinking,
-        });
 
         // Bridge child events so each one triggers UI repaint
         let (inner_tx, mut inner_rx) = mpsc::unbounded_channel::<RuntimeEvent>();
         let ui_tx = self.event_tx.clone();
         let repaint_clone = self.repaint_ctx.clone();
         let store_clone = self.store.clone();
+        let slots = self.slots.clone();
         let forwarder = tokio::spawn(async move {
             while let Some(ev) = inner_rx.recv().await {
-                if let RuntimeEvent::SessionBound {
-                    agent_id,
-                    ref session_id,
-                } = ev
-                {
-                    let _ = store_clone.update_agent_session(agent_id, Some(session_id));
+                if let RuntimeEvent::SessionBound { ref session_id, .. } = ev {
+                    slots.save_session(&store_clone, agent_id, turn_id, session_id);
                 }
                 let _ = ui_tx.send(ev);
                 if let Ok(guard) = repaint_clone.lock() {
@@ -308,6 +382,7 @@ impl TurnRunner {
         let timeout_limit = req.timeout_secs.map(Duration::from_secs);
         let provider = req.agent.provider;
         let is_raw_prompt = req.raw_prompt;
+        let user_prompt = req.user_prompt.clone();
         req.auto_compact_window = (provider == Provider::Claude
             && policy.auto_compact_tokens >= 100_000)
             .then_some(policy.auto_compact_tokens);
@@ -316,166 +391,106 @@ impl TurnRunner {
             && policy.auto_compact_tokens > 0)
             .then(|| req.clone());
 
-        let fut = async {
-            match provider {
-                Provider::Agy => run_agy_turn(req, inner_tx, cancel_rx).await,
-                Provider::Claude => run_claude_turn(req, inner_tx, cancel_rx).await,
-            }
-        };
-
-        let result = match timeout_limit {
-            Some(dur) => match timeout(dur, fut).await {
-                Ok(res) => res,
-                Err(_) => Err(format!("Agent turn timed out after {}s", dur.as_secs())),
-            },
-            None => fut.await,
-        };
+        let result = self.run_cli(req, inner_tx, cancel_rx, timeout_limit).await;
 
         let _ = forwarder.await;
 
-        match &result {
-            Ok(outcome) => {
-                if let Some(ref sid) = outcome.session_id {
-                    let _ = self.store.update_agent_session(agent_id, Some(sid));
-                }
+        let outcome = result?;
 
-                // Update persistent usage stats
-                let mut stats = self
-                    .store
-                    .load_all_usage_stats()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .find(|s| s.agent_id == agent_id)
-                    .unwrap_or_else(|| AgentUsageStats::empty(agent_id));
-                stats.record_turn(&outcome.usage, outcome.duration_secs);
-                let _ = self.store.upsert_usage_stats(&stats);
-
-                self.emit(RuntimeEvent::TurnCompleted {
-                    agent_id,
-                    final_text: outcome.final_text.clone(),
-                    usage: outcome.usage.clone(),
-                    duration_secs: outcome.duration_secs,
-                    is_workflow,
-                });
-
-                // Refresh subscription quota and local usage right after a completed turn
-                spawn_usage_refresh(self.event_tx.clone(), self.repaint_ctx.clone());
-
-                // Runtime-driven agy auto-compact: keep status Thinking and
-                // active_cancels armed while `/compact` runs on a throwaway
-                // event channel so its output never reaches chat or overseers.
-                if let Some(mut compact_req) = compact_base_req {
-                    let sid = outcome.session_id.as_deref().filter(|s| !s.is_empty());
-                    let should_compact = outcome.permission_blocked.is_none()
-                        && sid.is_some()
-                        && outcome.usage.context_tokens >= policy.auto_compact_tokens
-                        && !self.compact_in_cooldown(agent_id);
-                    if should_compact {
-                        let before = outcome.usage.context_tokens;
-                        compact_req.agent.session_id = sid.map(str::to_string);
-                        compact_req.prompt = "/compact".to_string();
-                        compact_req.raw_prompt = true;
-                        compact_req.force_system_prompt = false;
-                        compact_req.timeout_secs = Some(120);
-                        compact_req.browser_mcp = None;
-
-                        let (compact_cancel_tx, compact_cancel_rx) = oneshot::channel::<()>();
-                        let still_owned = {
-                            let mut guard = self.active_cancels.lock().await;
-                            if guard.get(&agent_id).is_some_and(|(t, _)| *t == turn_token) {
-                                guard.insert(agent_id, (turn_token, compact_cancel_tx));
-                                true
-                            } else {
-                                false
-                            }
-                        };
-
-                        if still_owned {
-                            let (throwaway_tx, _throwaway_rx) =
-                                mpsc::unbounded_channel::<RuntimeEvent>();
-                            let compact_res = timeout(
-                                Duration::from_secs(120),
-                                run_agy_turn(compact_req, throwaway_tx, compact_cancel_rx),
-                            )
-                            .await;
-                            match compact_res {
-                                Ok(Ok(_)) => {
-                                    if let Ok(mut g) = self.compact_cooldowns.lock() {
-                                        g.remove(&agent_id);
-                                    }
-                                    // `agy`'s checkpoint step reports the summarization
-                                    // call's pre-compact input size, not the post-compact
-                                    // context size. Reset `last_context_tokens` to 0 so a
-                                    // subsequent idle reset does not fire on stale data,
-                                    // and keep `after: None` until the next turn reports
-                                    // the real context size.
-                                    stats.last_context_tokens = 0;
-                                    let _ = self.store.upsert_usage_stats(&stats);
-                                    self.emit(RuntimeEvent::SessionCompacted {
-                                        agent_id,
-                                        before,
-                                        after: None,
-                                    });
-                                }
-                                Ok(Err(e)) => {
-                                    self.note_compact_failure(agent_id);
-                                    tracing::warn!("agy auto-compact failed for {agent_id}: {e}");
-                                }
-                                Err(_) => {
-                                    self.note_compact_failure(agent_id);
-                                    tracing::warn!("agy auto-compact timed out for {agent_id}");
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // Release cancel handle only after any compaction follow-up ends.
-                let mut guard = self.active_cancels.lock().await;
-                let still_mine = guard.get(&agent_id).is_some_and(|(t, _)| *t == turn_token);
-                if still_mine {
-                    guard.remove(&agent_id);
-                }
-                drop(guard);
-
-                if still_mine {
-                    if let Some(ref reason) = outcome.permission_blocked {
-                        self.emit(RuntimeEvent::StatusChanged {
-                            agent_id,
-                            status: AgentStatus::NeedsApproval {
-                                reason: reason.clone(),
-                                pending_prompt: String::new(),
-                            },
-                        });
-                    } else {
-                        self.emit(RuntimeEvent::StatusChanged {
-                            agent_id,
-                            status: AgentStatus::Idle,
-                        });
-                    }
-                }
-            }
-            Err(err) => {
-                // A newer turn may have replaced our entry; dropping its sender
-                // here would cancel that turn.
-                let mut guard = self.active_cancels.lock().await;
-                if guard.get(&agent_id).is_some_and(|(t, _)| *t == turn_token) {
-                    guard.remove(&agent_id);
-                }
-                drop(guard);
-
-                self.emit(RuntimeEvent::TurnFailed {
-                    agent_id,
-                    error: err.clone(),
-                });
-                self.emit(RuntimeEvent::StatusChanged {
-                    agent_id,
-                    status: AgentStatus::Error(err.clone()),
-                });
-            }
+        if let Some(ref sid) = outcome.session_id {
+            self.slots.save_session(&self.store, agent_id, turn_id, sid);
         }
 
-        result
+        // Update persistent usage stats
+        let mut stats = self
+            .store
+            .load_all_usage_stats()
+            .unwrap_or_default()
+            .into_iter()
+            .find(|s| s.agent_id == agent_id)
+            .unwrap_or_else(|| AgentUsageStats::empty(agent_id));
+        stats.record_turn(&outcome.usage, outcome.duration_secs);
+        let _ = self.store.upsert_usage_stats(&stats);
+
+        self.emit(RuntimeEvent::TurnCompleted {
+            agent_id,
+            turn_id,
+            final_text: outcome.final_text.clone(),
+            usage: outcome.usage.clone(),
+            duration_secs: outcome.duration_secs,
+            is_workflow,
+        });
+
+        // Refresh subscription quota and local usage right after a completed turn
+        spawn_usage_refresh(self.event_tx.clone(), self.repaint_ctx.clone());
+
+        let needs_compact = outcome.permission_blocked.is_none()
+            && outcome.usage.context_tokens >= policy.auto_compact_tokens
+            && !self.compact_in_cooldown(agent_id);
+        if let Some(compact_req) = compact_base_req.filter(|_| needs_compact) {
+            self.compact_session(compact_req, &outcome, stats).await;
+        }
+
+        let status = match outcome.permission_blocked {
+            Some(ref reason) => AgentStatus::NeedsApproval {
+                reason: reason.clone(),
+                pending_prompt: user_prompt,
+            },
+            None => AgentStatus::Idle,
+        };
+        self.emit(RuntimeEvent::StatusChanged {
+            agent_id,
+            turn_id,
+            status,
+        });
+        Ok(outcome)
+    }
+
+    /// Runtime-driven agy auto-compact: the status stays Thinking and the turn
+    /// can still be cancelled while `/compact` runs on a throwaway event
+    /// channel, so its output never reaches chat or overseers.
+    async fn compact_session(
+        &self,
+        mut req: TurnRequest,
+        outcome: &TurnOutcome,
+        mut stats: AgentUsageStats,
+    ) {
+        let (agent_id, turn_id) = (req.agent.id, req.turn_id);
+        let Some(sid) = outcome.session_id.clone().filter(|s| !s.is_empty()) else {
+            return;
+        };
+        let Some(cancel_rx) = self.slots.rearm(agent_id, turn_id) else {
+            return;
+        };
+        req.agent.session_id = Some(sid);
+        req.prompt = "/compact".to_string();
+        req.raw_prompt = true;
+        req.force_system_prompt = false;
+        req.browser_mcp = None;
+
+        let (throwaway_tx, _throwaway_rx) = mpsc::unbounded_channel::<RuntimeEvent>();
+        let limit = Some(COMPACT_TIMEOUT);
+        if let Err(e) = self.run_cli(req, throwaway_tx, cancel_rx, limit).await {
+            self.note_compact_failure(agent_id);
+            tracing::warn!("agy auto-compact failed for {agent_id}: {e}");
+            return;
+        }
+        if let Ok(mut g) = self.compact_cooldowns.lock() {
+            g.remove(&agent_id);
+        }
+        // `agy`'s checkpoint step reports the summarization call's pre-compact
+        // input size, not the post-compact context size. Reset
+        // `last_context_tokens` to 0 so a subsequent idle reset does not fire on
+        // stale data, and keep `after: None` until the next turn reports the
+        // real context size.
+        stats.last_context_tokens = 0;
+        let _ = self.store.upsert_usage_stats(&stats);
+        self.emit(RuntimeEvent::SessionCompacted {
+            agent_id,
+            turn_id,
+            before: outcome.usage.context_tokens,
+            after: None,
+        });
     }
 }
 
@@ -506,10 +521,11 @@ pub fn spawn_runtime(store: Store, initial_scheduler_enabled: bool) -> RuntimeHa
 
             rt.block_on(async move {
                 let runner = Arc::new(TurnRunner {
+                    launch_cli: Box::new(launch_cli),
                     store: store.clone(),
                     event_tx: event_tx.clone(),
                     repaint_ctx: repaint_for_thread.clone(),
-                    active_cancels: AsyncMutex::new(HashMap::new()),
+                    slots: Arc::new(TurnSlots::default()),
                     terminal_agents: Mutex::new(HashSet::new()),
                     session_policy: Mutex::new(SessionPolicy::default()),
                     compact_cooldowns: Mutex::new(HashMap::new()),
@@ -605,8 +621,11 @@ pub fn spawn_runtime(store: Store, initial_scheduler_enabled: bool) -> RuntimeHa
                                 let _ = r.run_turn(*req).await;
                             });
                         }
-                        RuntimeCommand::CancelAgent { agent_id } => {
-                            runner.cancel_agent(agent_id).await;
+                        RuntimeCommand::CancelAgent { agent_id, through } => {
+                            runner.slots.cancel(agent_id, through);
+                        }
+                        RuntimeCommand::ResetSession { agent_id, through } => {
+                            runner.slots.reset_session(&runner.store, agent_id, through);
                         }
                         RuntimeCommand::RefreshDiscovery => {
                             spawn_discovery(event_tx.clone(), repaint_for_thread.clone());
@@ -875,3 +894,6 @@ fn spawn_git_status_poll(
         }
     });
 }
+
+#[cfg(test)]
+mod tests;

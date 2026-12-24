@@ -7,6 +7,7 @@
 - [Overseer Knowledge and Memory](overseer-knowledge-and-memory.md) - Overseer and worker system prompts, embedded knowledge pack, agent memory policy and per-turn snapshots (verified)
 - [Overseer](overseer.md) - Environment Overseer and Lab Overseers - agentlab-actions protocol, executor, scopes, app-side effects, action log and approval (verified)
 - [Provider Adapters](provider-adapters.md) - Local CLI subprocess runners and discovery fetchers for agy and claude subscriptions (verified)
+- [Remote Access](remote-access.md) - Loopback-only HTTP server, device pairing, phone page and the bounded request/reply bridge that lets the UI thread answer it (verified)
 - [Runtime Manager](runtime-manager.md) - Tokio runtime thread, command/event channels, TurnRunner, discovery poller, and scheduler ticker (verified)
 - [SQLite Store](sqlite-store.md) - Thread-safe SQLite Store (WAL mode), 10 tables, first-run bootstrap, and write-through CRUD (verified)
 - [Stream Protocol](stream-protocol.md) - TurnRequest/Outcome, RuntimeEvent bus, stream-json/discovery parsers, and tool-to-station classifier (verified)

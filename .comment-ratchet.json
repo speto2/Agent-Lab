@@ -1,6 +1,6 @@
 {
   "src/app.rs": 108,
-  "src/app/events.rs": 15,
+  "src/app/events.rs": 14,
   "src/app/overseer.rs": 14,
   "src/app/terminals.rs": 6,
   "src/app/turns.rs": 13,
@@ -15,7 +15,7 @@
   "src/overseer/watch.rs": 37,
   "src/runtime/agy.rs": 14,
   "src/runtime/claude.rs": 16,
-  "src/runtime/manager.rs": 42,
+  "src/runtime/manager.rs": 35,
   "src/runtime/protocol.rs": 76,
   "src/runtime/scheduler.rs": 31,
   "src/runtime/slash.rs": 63,

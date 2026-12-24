@@ -1,11 +1,12 @@
 use chrono::Utc;
 use uuid::Uuid;
 
-use super::{runtime_event_agent, upsert_tool_call, AgentLabApp};
+use super::{runtime_event_agent, runtime_event_turn, upsert_tool_call, AgentLabApp};
 use crate::model::{
     ActivityEntry, AgentStatus, AgentUsageStats, ChatMessage, MessageRole, StationKind,
-    ToolCallRecord, ToolCallStatus,
+    ToolCallRecord, ToolCallStatus, TurnUsage,
 };
+use crate::overseer::watch::WatchKind;
 use crate::runtime::cdp;
 use crate::runtime::{RuntimeCommand, RuntimeEvent};
 use crate::ui::agent_window::AgentTab;
@@ -20,11 +21,23 @@ impl AgentLabApp {
                     continue;
                 }
             }
+            if let (Some(agent_id), Some(turn_id)) =
+                (runtime_event_agent(&ev), runtime_event_turn(&ev))
+            {
+                if !self.follow_turn(agent_id, turn_id) {
+                    self.count_replaced_turn(&ev);
+                    continue;
+                }
+            }
             match ev {
                 RuntimeEvent::SessionBound {
                     agent_id,
+                    turn_id,
                     session_id,
                 } => {
+                    if turn_id <= self.turn(agent_id).session_reset_through {
+                        continue;
+                    }
                     if let Some(a) = self.agents.iter_mut().find(|a| a.id == agent_id) {
                         a.session_id = Some(session_id);
                     }
@@ -32,6 +45,7 @@ impl AgentLabApp {
                 RuntimeEvent::SessionReset {
                     agent_id,
                     idle_secs,
+                    ..
                 } => {
                     if let Some(a) = self.agents.iter_mut().find(|a| a.id == agent_id) {
                         a.session_id = None;
@@ -46,10 +60,9 @@ impl AgentLabApp {
                     agent_id,
                     before,
                     after,
+                    ..
                 } => {
-                    if let Some(st) = self.usage_stats.get_mut(&agent_id) {
-                        st.last_context_tokens = after.unwrap_or(0);
-                    }
+                    self.record_compaction(agent_id, after);
                     let fmt_k = |n: u64| {
                         if n >= 1_000 {
                             format!("{}K", n / 1_000)
@@ -68,8 +81,10 @@ impl AgentLabApp {
                     self.push_system_message(agent_id, note.clone());
                     self.push_activity(agent_id, "COMPACT", note, None);
                 }
-                RuntimeEvent::StatusChanged { agent_id, status } => {
-                    self.note_entering_approval(agent_id, &status);
+                RuntimeEvent::StatusChanged {
+                    agent_id, status, ..
+                } => {
+                    let status = self.settle_turn_status(agent_id, status);
                     self.sim.record_status_changed(agent_id, &status);
                     self.push_activity(
                         agent_id,
@@ -79,7 +94,9 @@ impl AgentLabApp {
                     );
                     self.statuses.insert(agent_id, status);
                 }
-                RuntimeEvent::TextDelta { agent_id, delta } => {
+                RuntimeEvent::TextDelta {
+                    agent_id, delta, ..
+                } => {
                     let msg = self.ensure_streaming_assistant_message(agent_id);
                     msg.content.push_str(&delta);
                 }
@@ -89,6 +106,7 @@ impl AgentLabApp {
                     tool_name,
                     summary,
                     station,
+                    ..
                 } => {
                     if let Some(lab_id) = self
                         .agents
@@ -151,6 +169,7 @@ impl AgentLabApp {
                     call_id,
                     ok,
                     summary,
+                    ..
                 } => {
                     self.sim.record_tool_finished(agent_id, &call_id);
                     if let Some(calls) = self.in_flight_browser_tools.get_mut(&agent_id) {
@@ -186,6 +205,7 @@ impl AgentLabApp {
                     label,
                     kind,
                     background,
+                    ..
                 } => match self.sim.record_subagent_spawned(
                     agent_id,
                     key,
@@ -211,7 +231,9 @@ impl AgentLabApp {
                     agent_id,
                     reason,
                     pending_prompt,
+                    ..
                 } => {
+                    self.dispatch_guard.note_blocked(agent_id);
                     self.sim.record_status_changed(agent_id, &AgentStatus::Idle);
                     if let Some(msgs) = self.messages.get_mut(&agent_id) {
                         if let Some(last) = msgs.iter_mut().rev().find(|m| m.streaming) {
@@ -221,11 +243,14 @@ impl AgentLabApp {
                         }
                     }
                     self.push_activity(agent_id, "APPROVAL", reason.clone(), None);
+                    let turn = self.agent_turns.entry(agent_id).or_default();
+                    if !std::mem::replace(&mut turn.block_reported, true) {
+                        self.note_entering_approval(agent_id, reason.clone());
+                    }
                     let status = AgentStatus::NeedsApproval {
                         reason,
                         pending_prompt,
                     };
-                    self.note_entering_approval(agent_id, &status);
                     self.statuses.insert(agent_id, status);
                 }
                 RuntimeEvent::TurnCompleted {
@@ -234,6 +259,7 @@ impl AgentLabApp {
                     usage,
                     duration_secs,
                     is_workflow,
+                    ..
                 } => {
                     self.in_flight_browser_tools.remove(&agent_id);
                     self.sim.record_status_changed(agent_id, &AgentStatus::Idle);
@@ -260,6 +286,7 @@ impl AgentLabApp {
                             crate::overseer::actions::final_reply(&msg_clone.content, offset);
                         self.handle_overseer_reply(agent_id, reply);
                     }
+                    let blocked = self.end_turn(agent_id).block_reported;
                     let origin = self.dispatch_guard.take_origin(agent_id);
                     // A worker finished a task its Lab Overseer sent: tell the LO.
                     if let Some(origin) = origin {
@@ -273,22 +300,18 @@ impl AgentLabApp {
                                         .any(|w| w.id == agent_id && w.lab_id == a.lab_id)
                             })
                         });
-                        if sender_is_lab_lo {
+                        if sender_is_lab_lo && blocked {
+                            self.hold_blocked_task(agent_id, msg_clone.content.clone(), origin);
+                        } else if sender_is_lab_lo {
                             self.note_watch_event(
                                 agent_id,
-                                crate::overseer::watch::WatchKind::TaskDone(
-                                    msg_clone.content.clone(),
-                                ),
+                                WatchKind::TaskDone(msg_clone.content.clone()),
                                 origin.depth,
                             );
                         }
                     }
 
-                    let stats = self
-                        .usage_stats
-                        .entry(agent_id)
-                        .or_insert_with(|| AgentUsageStats::empty(agent_id));
-                    stats.record_turn(&usage, duration_secs);
+                    self.record_usage(agent_id, &usage, duration_secs);
 
                     self.push_activity(
                         agent_id,
@@ -302,21 +325,19 @@ impl AgentLabApp {
                         None,
                     );
                 }
-                RuntimeEvent::TurnFailed { agent_id, error } => {
+                RuntimeEvent::TurnFailed {
+                    agent_id, error, ..
+                } => {
                     self.in_flight_browser_tools.remove(&agent_id);
                     self.reply_offsets.remove(&agent_id);
                     let origin = self.dispatch_guard.take_origin(agent_id);
-                    if let Some(kind) = crate::overseer::watch::WatchKind::from_turn_error(&error) {
+                    if self.end_turn(agent_id).was_stopped() {
+                        self.report_user_stop(agent_id, origin);
+                    } else if let Some(kind) = WatchKind::from_turn_error(&error) {
                         self.note_watch_event(agent_id, kind, origin.map_or(0, |o| o.depth));
                     }
                     self.sim.record_status_changed(agent_id, &AgentStatus::Idle);
-                    // Close any open streaming message first
-                    if let Some(msgs) = self.messages.get_mut(&agent_id) {
-                        if let Some(last) = msgs.iter_mut().rev().find(|m| m.streaming) {
-                            last.streaming = false;
-                            let _ = self.store.upsert_message(last);
-                        }
-                    }
+                    self.close_streaming_message(agent_id);
                     let err_msg = ChatMessage::new(agent_id, MessageRole::System, error.clone());
                     let _ = self.store.upsert_message(&err_msg);
                     self.messages.entry(agent_id).or_default().push(err_msg);
@@ -385,6 +406,7 @@ impl AgentLabApp {
                     agent_id,
                     prompt,
                     workflow_name,
+                    ..
                 } => {
                     let msg = ChatMessage::new(
                         agent_id,
@@ -552,9 +574,13 @@ impl AgentLabApp {
         detail: String,
         station: Option<crate::model::StationKind>,
     ) {
+        let now = Utc::now();
+        if matches!(kind, "STATUS" | "APPROVAL") {
+            self.status_times.insert(agent_id, now);
+        }
         let log = self.activities.entry(agent_id).or_default();
         log.push(ActivityEntry {
-            timestamp: Utc::now(),
+            timestamp: now,
             kind: kind.to_string(),
             detail,
             station,
@@ -564,24 +590,65 @@ impl AgentLabApp {
         }
     }
 
-    /// Queues an auto-watch event when a worker starts waiting for approval
-    /// (not again while it already waits).
-    fn note_entering_approval(&mut self, agent_id: Uuid, status: &AgentStatus) {
-        let AgentStatus::NeedsApproval { reason, .. } = status else {
-            return;
-        };
-        let already = matches!(
-            self.statuses.get(&agent_id),
-            Some(AgentStatus::NeedsApproval { .. })
-        );
-        if !already {
-            let depth = self.dispatch_guard.depth(agent_id);
-            self.note_watch_event(
-                agent_id,
-                crate::overseer::watch::WatchKind::NeedsApproval(reason.clone()),
-                depth,
-            );
+    /// Queues one auto-watch event per blocked turn: a block is reported when
+    /// it happens, not again when the turn ends.
+    fn note_entering_approval(&mut self, agent_id: Uuid, reason: String) {
+        let depth = self
+            .interrupted_origin(agent_id)
+            .map_or(0, |origin| origin.depth);
+        self.note_watch_event(agent_id, WatchKind::NeedsApproval(reason), depth);
+    }
+
+    pub(super) fn close_streaming_message(&mut self, agent_id: Uuid) {
+        let open = self
+            .messages
+            .get_mut(&agent_id)
+            .and_then(|msgs| msgs.iter_mut().rev().find(|m| m.streaming));
+        if let Some(msg) = open {
+            msg.streaming = false;
+            let _ = self.store.upsert_message(msg);
         }
+    }
+
+    pub(super) fn record_usage(&mut self, agent_id: Uuid, usage: &TurnUsage, duration_secs: f64) {
+        self.usage_stats
+            .entry(agent_id)
+            .or_insert_with(|| AgentUsageStats::empty(agent_id))
+            .record_turn(usage, duration_secs);
+    }
+
+    pub(super) fn record_compaction(&mut self, agent_id: Uuid, after: Option<u64>) {
+        if let Some(stats) = self.usage_stats.get_mut(&agent_id) {
+            stats.last_context_tokens = after.unwrap_or(0);
+        }
+    }
+
+    fn settle_turn_status(&mut self, agent_id: Uuid, status: AgentStatus) -> AgentStatus {
+        if status.is_busy() {
+            return status;
+        }
+        let turn = self.agent_turns.entry(agent_id).or_default();
+        let stopped = turn.was_stopped();
+        let block_reported = std::mem::take(&mut turn.block_reported);
+        let AgentStatus::NeedsApproval { reason, .. } = &status else {
+            self.close_blocked_task(agent_id);
+            self.dispatch_guard.forget_blocked(agent_id);
+            return status;
+        };
+        if stopped {
+            self.report_user_stop(agent_id, self.interrupted_origin(agent_id));
+            return AgentStatus::Idle;
+        }
+        let already_dismissed =
+            block_reported && self.statuses.get(&agent_id) == Some(&AgentStatus::Idle);
+        if already_dismissed {
+            self.dismiss_approval(agent_id);
+            return AgentStatus::Idle;
+        }
+        if !block_reported {
+            self.note_entering_approval(agent_id, reason.clone());
+        }
+        status
     }
 
     pub(super) fn push_system_message(&mut self, agent_id: Uuid, text: String) {

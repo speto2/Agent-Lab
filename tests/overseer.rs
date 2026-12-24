@@ -1220,6 +1220,35 @@ mod auto_watch {
             report_prompt.contains("reports: parser done"),
             "{report_prompt}"
         );
+        for (kind, expected) in [
+            (
+                WatchKind::BlockedTaskWaiting("no shell".into()),
+                "has not finished your task: it still waits for the user's approval",
+            ),
+            (
+                WatchKind::BlockedTaskClosed("no shell".into()),
+                "did not finish your task: its approval request was closed",
+            ),
+        ] {
+            let mut blocked = AutoWatch::default();
+            blocked.record(lab, ev(a, kind, 1), t0);
+            let due = blocked.take_due(t0 + AUTO_WATCH_DEBOUNCE, |_| Readiness::Ready);
+            let prompt = compose_watch_prompt(&due[0]);
+            assert!(prompt.contains(expected), "{prompt}");
+            assert!(prompt.contains("no shell"), "{prompt}");
+            assert!(!prompt.contains("finished your task: no"), "{prompt}");
+        }
+        for (kind, expected) in [
+            (WatchKind::StoppedByUser, "was stopped by the user"),
+            (WatchKind::WorkerDeleted, "was deleted before it finished"),
+        ] {
+            let mut ended = AutoWatch::default();
+            ended.record(lab, ev(a, kind, 1), t0);
+            let due = ended.take_due(t0 + AUTO_WATCH_DEBOUNCE, |_| Readiness::Ready);
+            let prompt = compose_watch_prompt(&due[0]);
+            assert!(prompt.contains(expected), "{prompt}");
+            assert!(prompt.contains("again unless the user asks"), "{prompt}");
+        }
         // The other Lab's window is still open.
         assert!(!w.is_empty());
         let later = w.take_due(t0 + Duration::from_secs(35), |_| Readiness::Ready);

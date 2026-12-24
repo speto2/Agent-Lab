@@ -2,6 +2,7 @@ use chrono::{DateTime, Duration, Local, NaiveDate, TimeZone, Utc};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt};
 use uuid::Uuid;
 
@@ -34,12 +35,26 @@ impl Default for SessionPolicy {
     }
 }
 
+pub const TURN_CANCELLED: &str = "Turn cancelled by user";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct TurnId(u64);
+
+impl TurnId {
+    pub fn fresh() -> Self {
+        static LAST: AtomicU64 = AtomicU64::new(0);
+        Self(LAST.fetch_add(1, Ordering::Relaxed) + 1)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct TurnRequest {
+    pub turn_id: TurnId,
     pub agent: AgentConfig,
     pub lab: Lab,
     pub linked_dirs: Vec<PathBuf>,
     pub prompt: String,
+    pub user_prompt: String,
     pub permission_override: Option<PermissionMode>,
     pub timeout_secs: Option<u64>,
     pub is_workflow: bool,
@@ -109,27 +124,33 @@ pub struct TurnOutcome {
 pub enum RuntimeEvent {
     SessionBound {
         agent_id: Uuid,
+        turn_id: TurnId,
         session_id: String,
     },
     SessionReset {
         agent_id: Uuid,
+        turn_id: TurnId,
         idle_secs: u64,
     },
     SessionCompacted {
         agent_id: Uuid,
+        turn_id: TurnId,
         before: u64,
         after: Option<u64>,
     },
     StatusChanged {
         agent_id: Uuid,
+        turn_id: TurnId,
         status: AgentStatus,
     },
     TextDelta {
         agent_id: Uuid,
+        turn_id: TurnId,
         delta: String,
     },
     ToolStarted {
         agent_id: Uuid,
+        turn_id: TurnId,
         call_id: String,
         tool_name: String,
         summary: String,
@@ -137,12 +158,14 @@ pub enum RuntimeEvent {
     },
     ToolFinished {
         agent_id: Uuid,
+        turn_id: TurnId,
         call_id: String,
         ok: bool,
         summary: String,
     },
     SubAgentSpawned {
         agent_id: Uuid,
+        turn_id: TurnId,
         key: String,
         label: String,
         kind: String,
@@ -150,11 +173,13 @@ pub enum RuntimeEvent {
     },
     PermissionBlocked {
         agent_id: Uuid,
+        turn_id: TurnId,
         reason: String,
         pending_prompt: String,
     },
     TurnCompleted {
         agent_id: Uuid,
+        turn_id: TurnId,
         final_text: String,
         usage: TurnUsage,
         duration_secs: f64,
@@ -162,6 +187,7 @@ pub enum RuntimeEvent {
     },
     TurnFailed {
         agent_id: Uuid,
+        turn_id: TurnId,
         error: String,
     },
     DiscoveryUpdated {
@@ -181,6 +207,7 @@ pub enum RuntimeEvent {
     },
     WorkflowTriggeredMessage {
         agent_id: Uuid,
+        turn_id: TurnId,
         prompt: String,
         workflow_name: String,
     },
