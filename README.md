@@ -18,9 +18,10 @@ A native Linux desktop multi-agent workspace harness written in **Rust (`eframe`
   - **Lab Overseers (LOs).** Every Standard Lab gets an LO. You pick its CLI (`claude` or `agy`) when you create the Lab, and you can change the CLI of the EO and of any LO in its Config tab.
   - **Actions.** Overseers act by ending a reply with a fenced `agentlab-actions` JSON block. The EO can create and edit Labs and agents, link Labs, send tasks, create and trigger workflows, and change the scheduler or theme. An LO sends tasks to its own workers and reports to the EO. A worker can send its LO a report the same way (`ReportToOverseer`, its only allowed action); the worker's system prompt names its Lab and LO and shows the block. Reports work in chat turns only, not in workflow steps or the interactive terminal.
   - **Approvals.** Deletes, unlinks and switches to `bypass` wait in the overseer's **Actions** tab until you approve them. The top bar and the Command Lab header show how many are waiting.
-  - **Loop guard.** A dispatch chain stops after 3 hops, and each overseer can send at most 10 tasks per minute.
+  - **Loop guard.** A dispatch chain stops after 10 hops by default (1 to 20, in Settings), and each overseer can send at most 10 tasks per minute.
   - **Auto-watch.** An LO reacts on its own when a worker fails, waits for approval, finishes a task the LO sent, or sends the LO a report. Events are batched for 20 s. Turn this on or off for all Labs in the Command Lab dialog, or for one Lab in that Lab's dialog.
   - **Knowledge pack.** `CLAUDE.md`, `.claude/skills/agent-lab/SKILL.md` and `memory.md` are written to the Command Lab folder (`~/.local/share/agentlab/overseer`).
+- **Remote Access**: Check on agents, message them, stop turns and approve requests from your own phone or laptop. Off by default. See [Remote Access](#remote-access).
 
 ## Quick Start
 ```bash
@@ -31,6 +32,22 @@ cargo run
 cargo build --release
 ./target/release/agent-lab
 ```
+
+## Remote Access
+Agent Lab can serve a small web page to your own devices over [Tailscale](https://tailscale.com). Agent Lab must be running and the PC awake.
+
+1. In the Tailscale admin console, turn on MagicDNS and HTTPS certificates. This publishes the PC's machine name in public certificate logs.
+2. In Agent Lab, open **Settings**, then **Remote**, and switch remote access on.
+3. Share the page with your Tailscale network. The first command must show nothing on port 443:
+   ```bash
+   tailscale serve status
+   sudo tailscale serve --bg --https=443 http://127.0.0.1:47600
+   ```
+4. Open the address it prints on your phone or laptop. Create a pairing code in **Settings > Remote** and enter it on that device.
+
+To cut off one device, use **Remove** next to it. To stop sharing, run `sudo tailscale serve --https=443 off`.
+
+Never use `tailscale funnel` (it publishes the page to the internet) or `tailscale set --operator` (it lets any local program change what is shared). A program running as your user on the PC can still take over the port and read a device's token; [ADR 0008](docs/adr/0008-remote-web-access.md) explains this accepted risk.
 
 ## Local Data
 All Labs, Agents, chat transcripts, usage stats, workflows, and run history are stored locally in SQLite at:

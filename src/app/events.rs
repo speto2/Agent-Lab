@@ -212,6 +212,7 @@ impl AgentLabApp {
                     reason,
                     pending_prompt,
                 } => {
+                    self.dispatch_guard.note_blocked(agent_id);
                     self.sim.record_status_changed(agent_id, &AgentStatus::Idle);
                     if let Some(msgs) = self.messages.get_mut(&agent_id) {
                         if let Some(last) = msgs.iter_mut().rev().find(|m| m.streaming) {

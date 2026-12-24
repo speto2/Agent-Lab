@@ -94,8 +94,8 @@ pub enum AgentWindowAction {
     SendPrompt {
         agent_id: Uuid,
         prompt: String,
-        permission_override: Option<PermissionMode>,
     },
+    ApproveOnce(Uuid),
     CancelTurn(Uuid),
     ResetSession(Uuid),
     SaveConfig(Box<AgentConfig>),

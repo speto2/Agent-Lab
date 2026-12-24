@@ -24,6 +24,7 @@ Overseers can send tasks to agents whose results wake overseers, so without a de
   - A dispatch is rejected when the depth would exceed `guard.max_depth()` (default 10), or after `MAX_TASKS_PER_MINUTE` (10) tasks per overseer.
   - A task is never sent back to its sender, or to a busy, approval-waiting or terminal-open target.
   - The origin is taken on `TurnCompleted` / `TurnFailed` (`src/app/events.rs`).
+  - `PermissionBlocked` keeps a copy (`note_blocked`). `approve_once` (`src/app/turns.rs`) resends with it, so the LO still hears about the finished task and the depth does not restart at 0. The agent's next `set_origin` clears the copy.
 - **Auto-watch** (`src/overseer/watch.rs`, app side `note_watch_event` `src/app/overseer.rs`, `poll_auto_watch` `src/app/overseer.rs`):
   - **Triggers.** An event is queued for a Lab's overseer in four cases:
     - a worker's turn fails (`TurnFailed`, except `Turn cancelled by user`);

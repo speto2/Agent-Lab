@@ -90,11 +90,7 @@ pub(super) fn show_chat_tab(
                 ui.add_space(5.0);
                 ui.horizontal_wrapped(|ui| {
                     if !pending_prompt.is_empty() && ui.button("Approve Once (Auto)").clicked() {
-                        actions.push(AgentWindowAction::SendPrompt {
-                            agent_id: agent.id,
-                            prompt: pending_prompt.clone(),
-                            permission_override: Some(PermissionMode::Auto),
-                        });
+                        actions.push(AgentWindowAction::ApproveOnce(agent.id));
                     }
                     if ui.button("Switch Agent to Auto").clicked() {
                         actions.push(AgentWindowAction::SwitchPermissionMode {

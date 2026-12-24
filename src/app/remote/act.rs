@@ -63,7 +63,7 @@ impl AgentLabApp {
                 self.remote_messages(*agent_id, seen.as_deref())
             }
             RemoteAction::Send { agent_id, text } => {
-                self.start_remote_turn(*agent_id, text.expose(), None)?;
+                self.start_remote_turn(*agent_id, text.expose())?;
                 self.audit_remote(*agent_id, &device, "sent a message");
                 Ok(RemoteReply::Done("Sent".to_string()))
             }
@@ -95,16 +95,18 @@ impl AgentLabApp {
             .ok_or(Refusal::UnknownAgent)
     }
 
-    fn start_remote_turn(
-        &mut self,
-        agent_id: Uuid,
-        text: &str,
-        permission_override: Option<PermissionMode>,
-    ) -> Result<(), Refusal> {
+    fn start_remote_turn(&mut self, agent_id: Uuid, text: &str) -> Result<(), Refusal> {
         self.require_agent(agent_id)?;
         if text.trim().is_empty() {
             return Err(Refusal::EmptyMessage);
         }
+        self.require_free_agent(agent_id)?;
+        self.send_prompt_to_agent(agent_id, text.trim().to_string());
+        self.statuses.insert(agent_id, AgentStatus::Thinking);
+        Ok(())
+    }
+
+    fn require_free_agent(&self, agent_id: Uuid) -> Result<(), Refusal> {
         if self.terminal_blocks_turns(agent_id) {
             return Err(Refusal::TerminalOpen);
         }
@@ -112,8 +114,6 @@ impl AgentLabApp {
         if turn_requested || self.statuses.get(&agent_id).is_some_and(|s| s.is_busy()) {
             return Err(Refusal::AgentBusy);
         }
-        self.send_prompt_to_agent(agent_id, text.trim().to_string(), permission_override);
-        self.statuses.insert(agent_id, AgentStatus::Thinking);
         Ok(())
     }
 
@@ -167,11 +167,11 @@ impl AgentLabApp {
         }
         let (what, outcome) = match choice {
             PermissionChoice::Once => {
-                let prompt = pending_prompt.clone();
-                if prompt.trim().is_empty() {
+                if pending_prompt.trim().is_empty() {
                     return Err(Refusal::NothingToResend);
                 }
-                self.start_remote_turn(agent_id, &prompt, Some(PermissionMode::Auto))?;
+                self.require_free_agent(agent_id)?;
+                self.approve_once(agent_id);
                 ("allowed a blocked request once", "Running once in Auto")
             }
             PermissionChoice::Switch => {

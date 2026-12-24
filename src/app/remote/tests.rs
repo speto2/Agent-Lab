@@ -8,10 +8,12 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use super::*;
 use crate::model::{
     AgentConfig, AgentKind, AgentStatus, Lab, LabKind, PermissionMode, Provider, RunStatus,
-    StationKind, StepRun, WorkflowRun,
+    StationKind, StepRun, TurnUsage, WorkflowRun,
 };
 use crate::overseer::actions::OverseerAction;
+use crate::overseer::guard::TaskOrigin;
 use crate::overseer::log::{ActionLogEntry, ActionStatus};
+use crate::overseer::watch::{Readiness, WatchEvent, WatchKind, AUTO_WATCH_DEBOUNCE};
 use crate::remote::auth::{PairingStatus, Secret, MAX_WRONG_CODES, PAIRING_MINUTES};
 use crate::remote::view::{Overview, StallReason};
 use crate::remote::{PermissionChoice, Refusal, RemoteAction, RemoteCommand, RemoteReply};
@@ -236,6 +238,105 @@ impl Bench {
         })
     }
 
+    fn dispatched_by_lab_overseer(&mut self, depth: u8) -> TaskOrigin {
+        let overseer = AgentConfig::new_lab_overseer(self.lab_id, Provider::Claude);
+        let origin = TaskOrigin {
+            sender: Some(overseer.id),
+            depth,
+        };
+        self.app.agents.push(overseer);
+        self.app.auto_watch_default = true;
+        self.app
+            .start_turn(self.agent_id, "overseer task".to_string(), None, origin);
+        origin
+    }
+
+    fn emit(&mut self, event: RuntimeEvent) {
+        self.events.send(event).unwrap();
+        self.app.drain_runtime_events();
+    }
+
+    fn complete_turn(&mut self, reply: &str) {
+        self.emit(RuntimeEvent::TurnCompleted {
+            agent_id: self.agent_id,
+            final_text: reply.to_string(),
+            usage: TurnUsage::default(),
+            duration_secs: 1.0,
+            is_workflow: false,
+        });
+    }
+
+    fn report_blocked(&mut self, prompt: &str) {
+        self.emit(RuntimeEvent::PermissionBlocked {
+            agent_id: self.agent_id,
+            reason: "needs shell".to_string(),
+            pending_prompt: prompt.to_string(),
+        });
+    }
+
+    fn open_terminal(&mut self) {
+        let term = TerminalSession::spawn(
+            "sleep",
+            &["30".into()],
+            &std::env::temp_dir(),
+            GridSize { cols: 80, rows: 24 },
+            egui::Context::default(),
+        )
+        .unwrap();
+        self.app.terminals.insert(self.agent_id, term);
+    }
+
+    fn frame(
+        &mut self,
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+    ) -> Vec<(String, egui::Pos2)> {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1400.0, 900.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let output = ctx.run(input, |ctx| {
+            eframe::App::update(&mut self.app, ctx, &mut eframe::Frame::_new_kittest());
+        });
+        output
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some((
+                    t.galley.text().to_string(),
+                    t.visual_bounding_rect().center(),
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn block_running_turn(&mut self, prompt: &str) {
+        let agent_id = self.agent_id;
+        self.report_blocked(prompt);
+        self.complete_turn("I was blocked");
+        self.emit(RuntimeEvent::StatusChanged {
+            agent_id,
+            status: AgentStatus::NeedsApproval {
+                reason: "needs shell".to_string(),
+                pending_prompt: prompt.to_string(),
+            },
+        });
+    }
+
+    fn take_watch_events(&mut self) -> Vec<WatchEvent> {
+        self.app
+            .auto_watch
+            .take_due(Instant::now() + AUTO_WATCH_DEBOUNCE, |_| Readiness::Ready)
+            .into_iter()
+            .flat_map(|batch| batch.events)
+            .collect()
+    }
+
     fn block(&mut self, reason: &str, prompt: &str) -> String {
         self.app.statuses.insert(
             self.agent_id,
@@ -244,6 +345,10 @@ impl Bench {
                 pending_prompt: prompt.to_string(),
             },
         );
+        self.permission_block()
+    }
+
+    fn permission_block(&mut self) -> String {
         self.overview()
             .stalls
             .into_iter()
@@ -630,7 +735,7 @@ fn send_never_cancels_a_running_step() {
 fn send_never_replaces_a_turn_that_was_just_requested() {
     let mut b = bench();
     b.app
-        .send_prompt_to_agent(b.agent_id, "from the PC".to_string(), None);
+        .send_prompt_to_agent(b.agent_id, "from the PC".to_string());
     assert_eq!(b.app.statuses[&b.agent_id], AgentStatus::Idle);
 
     assert_eq!(refused(b.send("hi")), Refusal::AgentBusy);
@@ -656,15 +761,7 @@ fn empty_message_is_refused() {
 #[test]
 fn send_waits_until_the_runtime_knows_a_terminal_closed() {
     let mut b = bench();
-    let term = TerminalSession::spawn(
-        "sleep",
-        &["30".into()],
-        &std::env::temp_dir(),
-        GridSize { cols: 80, rows: 24 },
-        egui::Context::default(),
-    )
-    .unwrap();
-    b.app.terminals.insert(b.agent_id, term);
+    b.open_terminal();
 
     assert!(b.overview().agents[0].terminal_open);
     assert_eq!(refused(b.send("hi")), Refusal::TerminalOpen);
@@ -870,6 +967,287 @@ fn allowing_a_block_once_resends_the_prompt_with_auto() {
     let agent = &b.app.agents[0];
     assert_ne!(agent.permission_mode, PermissionMode::Auto);
     assert_eq!(b.remote_audit().len(), 1);
+}
+
+#[test]
+fn allowing_an_overseer_task_once_still_reports_back_to_the_overseer() {
+    let mut b = bench();
+    let origin = b.dispatched_by_lab_overseer(3);
+    b.block_running_turn("run it");
+    b.sent();
+
+    let block = b.permission_block();
+    done(b.permission(PermissionChoice::Once, &block));
+    assert_eq!(b.app.dispatch_guard.origin(b.agent_id), Some(origin));
+
+    b.take_watch_events();
+    b.complete_turn("All built");
+    let events = b.take_watch_events();
+    assert_eq!(events.len(), 1, "got: {events:?}");
+    assert_eq!(events[0].kind, WatchKind::TaskDone("All built".to_string()));
+    assert_eq!(events[0].depth, 3);
+}
+
+#[test]
+fn allowing_once_on_the_pc_keeps_the_overseer_link_too() {
+    let mut b = bench();
+    let origin = b.dispatched_by_lab_overseer(3);
+    b.block_running_turn("run it");
+    b.sent();
+
+    b.app.approve_once(b.agent_id);
+
+    assert_eq!(b.app.dispatch_guard.origin(b.agent_id), Some(origin));
+    assert_eq!(
+        b.sent_prompts(),
+        [("run it".to_string(), Some(PermissionMode::Auto))]
+    );
+}
+
+#[test]
+fn a_block_of_the_users_own_message_does_not_reuse_an_older_overseer_link() {
+    let mut b = bench();
+    b.dispatched_by_lab_overseer(3);
+    b.block_running_turn("overseer task");
+    let block = b.permission_block();
+    done(b.permission(PermissionChoice::Dismiss, &block));
+
+    done(b.send("my own message"));
+    b.block_running_turn("my own message");
+    b.app.approve_once(b.agent_id);
+
+    assert_eq!(
+        b.app.dispatch_guard.origin(b.agent_id),
+        Some(TaskOrigin::USER)
+    );
+}
+
+#[test]
+fn a_blocked_turn_without_an_origin_drops_an_older_overseer_link() {
+    let mut b = bench();
+    b.dispatched_by_lab_overseer(3);
+    b.block_running_turn("overseer task");
+    b.block_running_turn("later turn");
+    b.app.approve_once(b.agent_id);
+
+    assert_eq!(
+        b.app.dispatch_guard.origin(b.agent_id),
+        Some(TaskOrigin::USER)
+    );
+}
+
+#[test]
+fn double_clicking_approve_once_on_the_pc_starts_one_linked_turn() {
+    let mut b = bench();
+    let origin = b.dispatched_by_lab_overseer(3);
+    b.block_running_turn("run it");
+    b.sent();
+
+    b.app.approve_once(b.agent_id);
+    b.app.approve_once(b.agent_id);
+
+    assert_eq!(b.sent_prompts().len(), 1);
+    assert_eq!(b.app.dispatch_guard.origin(b.agent_id), Some(origin));
+}
+
+#[test]
+fn approving_once_never_cancels_a_blocked_turn_that_still_runs() {
+    let mut b = bench();
+    let origin = b.dispatched_by_lab_overseer(3);
+    b.sent();
+    b.report_blocked("run it");
+
+    b.app.approve_once(b.agent_id);
+
+    assert!(b.sent().is_empty());
+    assert_eq!(b.app.dispatch_guard.origin(b.agent_id), Some(origin));
+    let last = b.app.messages[&b.agent_id].last().unwrap();
+    assert!(last.content.contains("still running"), "{}", last.content);
+}
+
+#[test]
+fn a_phone_cannot_allow_a_blocked_turn_that_still_runs() {
+    let mut b = bench();
+    let origin = b.dispatched_by_lab_overseer(3);
+    b.sent();
+    b.report_blocked("run it");
+    let block = b.permission_block();
+
+    assert_eq!(
+        refused(b.permission(PermissionChoice::Once, &block)),
+        Refusal::AgentBusy
+    );
+    assert!(b.sent().is_empty());
+    assert_eq!(b.app.dispatch_guard.origin(b.agent_id), Some(origin));
+    assert!(b.remote_audit().is_empty());
+}
+
+#[test]
+fn a_double_tap_on_allow_once_starts_one_linked_turn() {
+    let mut b = bench();
+    let origin = b.dispatched_by_lab_overseer(3);
+    b.block_running_turn("run it");
+    b.sent();
+    let block = b.permission_block();
+
+    done(b.permission(PermissionChoice::Once, &block));
+    assert_eq!(
+        refused(b.permission(PermissionChoice::Once, &block)),
+        Refusal::StaleRequest
+    );
+
+    assert_eq!(b.sent_prompts().len(), 1);
+    assert_eq!(b.app.dispatch_guard.origin(b.agent_id), Some(origin));
+    assert_eq!(b.remote_audit().len(), 1);
+}
+
+#[test]
+fn an_approved_run_that_is_blocked_again_keeps_the_overseer_link() {
+    let mut b = bench();
+    let origin = b.dispatched_by_lab_overseer(3);
+    b.block_running_turn("run it");
+    b.app.approve_once(b.agent_id);
+    b.block_running_turn("run it");
+    assert_eq!(b.app.dispatch_guard.origin(b.agent_id), None);
+
+    b.app.approve_once(b.agent_id);
+
+    assert_eq!(b.app.dispatch_guard.origin(b.agent_id), Some(origin));
+}
+
+#[test]
+fn approving_once_does_not_lift_the_chain_depth_limit() {
+    let mut b = bench();
+    let worker = b.add_agent("Tester");
+    b.app.agents[0].kind = AgentKind::LabOverseer;
+    b.app.dispatch_guard.set_max_depth(3);
+    let origin = TaskOrigin {
+        sender: Some(Uuid::new_v4()),
+        depth: 3,
+    };
+    b.app
+        .start_turn(b.agent_id, "coordinate".to_string(), None, origin);
+    b.block_running_turn("coordinate");
+    b.app.approve_once(b.agent_id);
+    b.sent();
+
+    b.complete_turn(
+        "```agentlab-actions\n{\"action\":\"SendTask\",\"target\":\"Tester\",\"prompt\":\"go\"}\n```",
+    );
+
+    assert!(b.sent_prompts().is_empty());
+    assert_eq!(b.app.dispatch_guard.origin(worker), None);
+    let entry = b.app.action_log.last().unwrap();
+    assert!(
+        matches!(&entry.status, ActionStatus::Rejected(m) if m.contains("chain too deep")),
+        "got: {:?}",
+        entry.status
+    );
+}
+
+#[test]
+fn approving_once_on_the_pc_waits_for_an_open_terminal() {
+    let mut b = bench();
+    let origin = b.dispatched_by_lab_overseer(3);
+    b.block_running_turn("run it");
+    b.sent();
+    b.open_terminal();
+
+    b.app.approve_once(b.agent_id);
+    assert!(b.sent().is_empty());
+    assert!(matches!(
+        b.app.statuses[&b.agent_id],
+        AgentStatus::NeedsApproval { .. }
+    ));
+    let last = b.app.messages[&b.agent_id].last().unwrap();
+    assert!(last.content.contains("terminal"), "{}", last.content);
+
+    b.app.close_terminal(b.agent_id);
+    b.app.approve_once(b.agent_id);
+    assert_eq!(b.app.dispatch_guard.origin(b.agent_id), Some(origin));
+}
+
+#[test]
+fn deleting_a_blocked_agent_forgets_its_overseer_link() {
+    let mut b = bench();
+    let origin = b.dispatched_by_lab_overseer(3);
+    b.block_running_turn("run it");
+    assert_eq!(
+        b.app.dispatch_guard.blocked_origin(b.agent_id),
+        Some(origin)
+    );
+
+    b.app.forget_agent(b.agent_id);
+
+    assert_eq!(b.app.dispatch_guard.blocked_origin(b.agent_id), None);
+}
+
+#[test]
+fn clicking_approve_once_in_the_chat_window_resends_the_blocked_turn() {
+    let mut b = bench();
+    let origin = b.dispatched_by_lab_overseer(3);
+    b.block_running_turn("run it");
+    b.sent();
+    b.app.open_agent_window(b.agent_id);
+    let ctx = egui::Context::default();
+    for _ in 0..3 {
+        b.frame(&ctx, vec![]);
+    }
+    let button = b
+        .frame(&ctx, vec![])
+        .into_iter()
+        .find_map(|(text, center)| (text == "Approve Once (Auto)").then_some(center))
+        .expect("the approve button is drawn");
+
+    b.frame(&ctx, vec![egui::Event::PointerMoved(button)]);
+    for pressed in [true, false] {
+        let click = egui::Event::PointerButton {
+            pos: button,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        b.frame(&ctx, vec![click]);
+    }
+
+    assert_eq!(
+        b.sent_prompts(),
+        [("run it".to_string(), Some(PermissionMode::Auto))]
+    );
+    assert_eq!(b.app.dispatch_guard.origin(b.agent_id), Some(origin));
+}
+
+#[test]
+fn approving_once_on_the_pc_sends_nothing_without_a_kept_prompt() {
+    for prompt in ["", " \n "] {
+        let mut b = bench();
+        let origin = b.dispatched_by_lab_overseer(3);
+        b.block_running_turn(prompt);
+        b.sent();
+        let messages = b.app.messages[&b.agent_id].len();
+
+        b.app.approve_once(b.agent_id);
+
+        assert!(b.sent().is_empty(), "{prompt:?}");
+        assert_eq!(b.app.messages[&b.agent_id].len(), messages, "{prompt:?}");
+        assert!(matches!(
+            b.app.statuses[&b.agent_id],
+            AgentStatus::NeedsApproval { .. }
+        ));
+        assert_eq!(
+            b.app.dispatch_guard.blocked_origin(b.agent_id),
+            Some(origin)
+        );
+    }
+}
+
+#[test]
+fn approving_once_does_nothing_when_nothing_is_blocked() {
+    let mut b = bench();
+    b.app.approve_once(b.agent_id);
+
+    assert!(b.sent().is_empty());
+    assert_eq!(b.app.dispatch_guard.origin(b.agent_id), None);
 }
 
 #[test]

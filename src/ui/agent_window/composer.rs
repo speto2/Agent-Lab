@@ -214,7 +214,6 @@ pub(super) fn show_command_dock(
                             actions.push(AgentWindowAction::SendPrompt {
                                 agent_id: agent.id,
                                 prompt,
-                                permission_override: None,
                             });
                         }
                     }

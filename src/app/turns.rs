@@ -3,26 +3,42 @@ use uuid::Uuid;
 
 use super::{agy_persona_step, log_db, sends_prompt_unchanged, AgentLabApp};
 use crate::model::{AgentStatus, BrowserAccess, ChatMessage, Lab, MessageRole, PermissionMode};
+use crate::overseer::guard::TaskOrigin;
 use crate::runtime::scheduler::resolve_linked_dirs;
 use crate::runtime::{RuntimeCommand, TurnRequest};
 
 impl AgentLabApp {
     /// A user prompt from the chat: a fresh chain (depth 0, no sender).
-    pub(super) fn send_prompt_to_agent(
-        &mut self,
-        agent_id: Uuid,
-        prompt: String,
-        permission_override: Option<PermissionMode>,
-    ) {
-        self.start_turn(
-            agent_id,
-            prompt,
-            permission_override,
-            crate::overseer::guard::TaskOrigin {
-                sender: None,
-                depth: 0,
-            },
-        );
+    pub(super) fn send_prompt_to_agent(&mut self, agent_id: Uuid, prompt: String) {
+        self.start_turn(agent_id, prompt, None, TaskOrigin::USER);
+    }
+
+    pub(super) fn approve_once(&mut self, agent_id: Uuid) {
+        let Some(AgentStatus::NeedsApproval { pending_prompt, .. }) = self.statuses.get(&agent_id)
+        else {
+            return;
+        };
+        if pending_prompt.trim().is_empty() {
+            return;
+        }
+        let prompt = pending_prompt.clone();
+        if self.dispatch_guard.origin(agent_id).is_some() {
+            self.push_system_message(
+                agent_id,
+                "Not sent: the blocked turn is still running. \
+                 Approve again when it ends."
+                    .to_string(),
+            );
+            return;
+        }
+        let origin = self
+            .dispatch_guard
+            .blocked_origin(agent_id)
+            .unwrap_or(TaskOrigin::USER);
+        self.start_turn(agent_id, prompt, Some(PermissionMode::Auto), origin);
+        if self.dispatch_guard.origin(agent_id).is_some() {
+            self.statuses.insert(agent_id, AgentStatus::Thinking);
+        }
     }
 
     /// Records the user message and sends a headless turn. `origin` says who
@@ -32,7 +48,7 @@ impl AgentLabApp {
         agent_id: Uuid,
         prompt: String,
         permission_override: Option<PermissionMode>,
-        origin: crate::overseer::guard::TaskOrigin,
+        origin: TaskOrigin,
     ) {
         let Some(agent) = self.agents.iter().find(|a| a.id == agent_id).cloned() else {
             return;

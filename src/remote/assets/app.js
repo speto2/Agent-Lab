@@ -1,6 +1,7 @@
 const POLL_MS = 2000;
 const REQUEST_MS = 8000;
 const NOTICE_MS = 6000;
+const CONFIRM_CHARS = 300;
 const TOKEN_KEY = 'agent-lab-token';
 
 const $ = (id) => document.getElementById(id);
@@ -145,6 +146,13 @@ function stallCard(stall, linked) {
   return card;
 }
 
+function clip(text) {
+  const chars = [...text];
+  return chars.length > CONFIRM_CHARS
+    ? `${chars.slice(0, CONFIRM_CHARS).join('')}... (full text under "Blocked prompt")`
+    : text;
+}
+
 function stallActions(stall) {
   if (stall.kind === 'pending_action') {
     const path = `/api/actions/${stall.action_id}`;
@@ -159,8 +167,11 @@ function stallActions(stall) {
   if (stall.kind === 'permission_block') {
     const path = `/api/agents/${stall.agent_id}/permission`;
     const resolve = (choice) => act('POST', path, { choice, block: stall.block });
+    const onceQuestion = `Run this message again in Auto for ${stall.agent}?\n\nBlocked: ${stall.message}\n\nMessage: ${clip(stall.prompt ?? '')}`;
     return [
-      stall.prompt ? button('Approve once (Auto)', 'primary', () => resolve('once')) : null,
+      stall.prompt ? button('Approve once (Auto)', 'primary', () => {
+        if (confirm(onceQuestion)) resolve('once');
+      }) : null,
       button('Switch agent to Auto', 'danger', () => {
         if (confirm(`Switch ${stall.agent} to Auto for all later turns?`)) resolve('switch');
       }),

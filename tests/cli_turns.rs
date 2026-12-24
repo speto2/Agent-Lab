@@ -423,6 +423,7 @@ fn fake_bin_dir() -> &'static Path {
         let mut paths = vec![dir.clone()];
         paths.extend(std::env::split_paths(&old));
         std::env::set_var("PATH", std::env::join_paths(paths).unwrap());
+        std::env::remove_var("CLAUDE_CODE_AUTO_COMPACT_WINDOW");
         dir
     })
 }

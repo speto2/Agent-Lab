@@ -4,4 +4,5 @@
 - [discover-and-poll-usage](discover-and-poll-usage.md) - Periodic and post-turn discovery of MCP servers, agy models/quotas, and Claude local/stream usage limits (verified)
 - [execute-workflow](execute-workflow.md) - Manual or Night Shift trigger -> sequential template handoffs across agents/labs -> animated conduit packets and run history (verified)
 - [persist-and-hydrate](persist-and-hydrate.md) - Startup SQLite schema/bootstrap/hydration and write-through persistence from UI and Tokio threads (verified)
+- [remote-request](remote-request.md) - Phone or laptop request -> loopback server -> UI thread -> reply, including pairing, sends and approvals (verified)
 - [run-agent-turn](run-agent-turn.md) - User or workflow prompt -> CLI subprocess -> stream-json events -> avatar motion, chat transcript, and SQLite stats (verified)

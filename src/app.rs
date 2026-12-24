@@ -1109,12 +1109,11 @@ impl eframe::App for AgentLabApp {
 
         for act in collected_agent_actions {
             match act {
-                AgentWindowAction::SendPrompt {
-                    agent_id,
-                    prompt,
-                    permission_override,
-                } => {
-                    self.send_prompt_to_agent(agent_id, prompt, permission_override);
+                AgentWindowAction::SendPrompt { agent_id, prompt } => {
+                    self.send_prompt_to_agent(agent_id, prompt);
+                }
+                AgentWindowAction::ApproveOnce(agent_id) => {
+                    self.approve_once(agent_id);
                 }
                 AgentWindowAction::CancelTurn(agent_id) => {
                     self.runtime.send(RuntimeCommand::CancelAgent { agent_id });
