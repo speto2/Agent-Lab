@@ -3,7 +3,7 @@ use agent_lab::model::{
     StationKind, ToolCallRecord, ToolCallStatus,
 };
 use agent_lab::ui::agent_window::{show_agent_window, AgentWindowState};
-use agent_lab::ui::theme::{self, AppSettings, ThemeConfig};
+use agent_lab::ui::theme::{self, AppSettings, ThemeConfig, UiDensity};
 use eframe::egui::{self, pos2, vec2, Event, Modifiers, PointerButton, Pos2, Rect};
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
@@ -543,21 +543,34 @@ fn view_stays_at_the_bottom_when_the_window_is_resized() {
 #[test]
 fn jump_to_latest_reaches_the_bottom_while_the_history_is_measured() {
     let _theme = theme_guard();
-    let mut view = ChatView::new(transcript(400));
-    for _ in 0..3 {
-        view.frame(vec![]);
+    for density in UiDensity::all() {
+        let mut settings = AppSettings {
+            density,
+            ..Default::default()
+        };
+        let mut view = ChatView::new(transcript(3000));
+        theme::apply_all(&view.ctx, &ThemeConfig::default(), &settings);
+        view.settle();
+        view.wheel_now(6000.0);
+        for _ in 0..20 {
+            view.frame(vec![]);
+        }
+        settings.typography.chat_font_size = 15.0;
+        theme::apply_all(&view.ctx, &ThemeConfig::default(), &settings);
+        let up = view.frame(vec![]);
+        assert!(up.repaint_now && up.visible("END-2999").is_none());
+
+        view.click(up.rect_of("Jump to latest").center());
+        let back = view.settle();
+        assert!(back.visible("END-2999").is_some(), "{density:?}");
+        assert!(back.visible("Jump to latest").is_none(), "{density:?}");
+        for _ in 0..200 {
+            view.frame(vec![]);
+        }
+        let end = view.frame(vec![]);
+        assert!(end.visible("END-2999").is_some(), "{density:?}");
+        assert!(!end.repaint_now, "{density:?} never stops repainting");
     }
-    view.wheel_now(6000.0);
-    for _ in 0..20 {
-        view.frame(vec![]);
-    }
-    view.set_chat_font_size(15.0);
-    let up = view.frame(vec![]);
-    assert!(up.visible("END-399").is_none());
-    view.click(up.rect_of("Jump to latest").center());
-    let back = view.settle();
-    assert!(back.visible("END-399").is_some());
-    assert!(back.visible("Jump to latest").is_none());
 }
 
 #[test]
