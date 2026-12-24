@@ -28,7 +28,7 @@ A native Linux desktop multi-agent workspace harness written in **Rust (`eframe`
 # Development run
 cargo run
 
-# Release build
+# Release build (fastest; use this one for daily use)
 cargo build --release
 ./target/release/agent-lab
 ```
