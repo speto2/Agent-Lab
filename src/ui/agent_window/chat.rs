@@ -141,14 +141,16 @@ pub(super) fn show_chat_tab(
             if messages.is_empty() {
                 show_chat_empty_state(ui, agent, role_name);
             } else {
-                for (idx, msg) in messages.iter().enumerate() {
-                    if idx > 0 {
+                win_state.transcript.show(
+                    ui,
+                    messages,
+                    |ui| {
                         ui.add_space(4.0);
                         paint_hairline(ui, pal.border_subtle);
                         ui.add_space(6.0);
-                    }
-                    show_chat_message(ui, agent, msg);
-                }
+                    },
+                    |ui, msg| show_chat_message(ui, agent, msg),
+                );
             }
 
             // Invisible bottom anchor for one-click Jump to Latest
