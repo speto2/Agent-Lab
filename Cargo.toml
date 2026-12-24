@@ -30,6 +30,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 thiserror = "2"
 alacritty_terminal = "0.26"
+rustix-openpty = "0.2"
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
 sha2 = "0.10"
 

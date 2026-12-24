@@ -65,6 +65,41 @@ fn pty_output_reaches_grid_and_exit_is_reported() {
 }
 
 #[test]
+fn output_of_a_process_that_exits_while_the_screen_is_being_drawn_is_kept() {
+    let dir = std::env::temp_dir().join(format!("agent-lab-pty-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    let printed = dir.join("printed");
+    let session = spawn_sh(&format!(
+        "cd '{}'; while [ ! -e go ]; do sleep 0.02; done; \
+         printf 'last words'; : > printed; exit 3",
+        dir.display()
+    ));
+
+    let drawing = session.term().lock();
+    std::fs::write(dir.join("go"), "").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !printed.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(printed.exists(), "nothing was printed");
+    std::thread::sleep(Duration::from_millis(300));
+    drop(drawing);
+    std::fs::remove_dir_all(&dir).unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !session.has_exited() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(session.has_exited());
+    assert_eq!(session.exit_code(), Some(3));
+    assert!(
+        wait_for(&session, "last words"),
+        "output was lost: {:?}",
+        screen_text(&session).trim()
+    );
+}
+
+#[test]
 fn typed_bytes_reach_the_process_and_kill_marks_exited() {
     let session = spawn_sh("read line; echo \"got:$line\"; sleep 30");
     session.write(b"abc\r".to_vec());
@@ -72,6 +107,28 @@ fn typed_bytes_reach_the_process_and_kill_marks_exited() {
     assert!(!session.has_exited());
     session.kill();
     assert!(session.has_exited());
+}
+
+fn process_runs(pid: &str) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .is_ok_and(|stat| !stat.rsplit(')').next().unwrap().starts_with(" Z"))
+}
+
+#[test]
+fn killing_a_session_ends_the_processes_the_cli_started() {
+    let session = spawn_sh("sleep 30 & echo \"pid:$!:\"; wait");
+    assert!(wait_for(&session, "pid:"), "{}", screen_text(&session));
+    let screen = screen_text(&session);
+    let pid = screen.split(':').nth(1).unwrap();
+    assert!(process_runs(pid), "no process {pid}");
+
+    session.kill();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while process_runs(pid) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!process_runs(pid), "process {pid} is still running");
 }
 
 #[test]

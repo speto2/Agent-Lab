@@ -7,6 +7,7 @@
 
 use std::collections::HashMap;
 use std::ffi::OsString;
+use std::os::fd::OwnedFd;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -17,6 +18,7 @@ use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::{Config, Term};
 use alacritty_terminal::tty;
+use rustix_openpty::rustix::termios::Winsize;
 
 use crate::runtime::protocol::host_hook_env_keys;
 
@@ -105,6 +107,7 @@ pub struct TerminalSession {
     shared: Arc<Shared>,
     size: GridSize,
     cell_px: (u16, u16),
+    _pty_user_side: OwnedFd,
     /// Command line shown in the UI (program and arguments).
     pub command_line: String,
 }
@@ -139,7 +142,7 @@ impl TerminalSession {
             rows: size.rows.max(2),
         };
         let cell_px = (8, 16);
-        let pty = tty::new(&options, window_size(size, cell_px), 0)
+        let (pty, pty_user_side) = open_pty(&options, window_size(size, cell_px))
             .map_err(|e| format!("Failed to open terminal for `{program}`: {e}"))?;
 
         let shared = Arc::new(Shared::default());
@@ -172,6 +175,7 @@ impl TerminalSession {
             shared,
             size,
             cell_px,
+            _pty_user_side: pty_user_side,
             command_line,
         })
     }
@@ -230,6 +234,19 @@ impl Drop for TerminalSession {
     fn drop(&mut self) {
         self.kill();
     }
+}
+
+fn open_pty(options: &tty::Options, window: WindowSize) -> std::io::Result<(tty::Pty, OwnedFd)> {
+    let winsize = Winsize {
+        ws_row: window.num_lines,
+        ws_col: window.num_cols,
+        ws_xpixel: window.num_cols.saturating_mul(window.cell_width),
+        ws_ypixel: window.num_lines.saturating_mul(window.cell_height),
+    };
+    let ends = rustix_openpty::openpty(None, Some(&winsize))?;
+    let kept_user_side = ends.user.try_clone()?;
+    let pty = tty::from_fd(options, 0, ends.controller, ends.user)?;
+    Ok((pty, kept_user_side))
 }
 
 fn window_size(size: GridSize, cell_px: (u16, u16)) -> WindowSize {

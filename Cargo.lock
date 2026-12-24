@@ -38,6 +38,7 @@ dependencies = [
  "futures-util",
  "image",
  "rusqlite",
+ "rustix-openpty",
  "serde",
  "serde_json",
  "sha2",
