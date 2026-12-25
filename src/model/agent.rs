@@ -124,6 +124,8 @@ impl PermissionMode {
     }
 }
 
+pub const BROWSER_MCP_NAME: &str = "labbrowser";
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, Default)]
 pub enum BrowserAccess {
     #[default]
@@ -296,6 +298,8 @@ pub struct AgentConfig {
     pub memory_auto_prune: bool,
     #[serde(default)]
     pub browser_access: BrowserAccess,
+    #[serde(default)]
+    pub capability_profile_id: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -331,6 +335,7 @@ impl AgentConfig {
             kind: AgentKind::Worker,
             memory_auto_prune: true,
             browser_access: BrowserAccess::Off,
+            capability_profile_id: None,
         }
     }
 

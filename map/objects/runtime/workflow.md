@@ -3,7 +3,7 @@ type: object
 cluster: runtime
 universe: live
 status: verified
-verified_date: 2026-12-22
+verified_date: 2026-12-25
 verified_ref: working-tree
 description: Multi-step Workflow definitions, cron/interval triggers, WorkflowRun history, and execution engine
 entity: src/model/workflow.rs
@@ -28,6 +28,7 @@ Abstracting step execution behind the `StepExecutor` trait (`src/runtime/schedul
 - `WorkflowRun` & `StepRun` (`src/model/workflow.rs`): `RunStatus` (`Queued | Running | Succeeded | Failed | Cancelled`), per-step rendered prompt, output, error, token count, timestamps.
 - Template engine `render_prompt_template` (`src/runtime/scheduler.rs`): single pass (substituted text is never re-scanned; unknown or out-of-range tokens stay literal), substitutes `{{input}}`, `{{workflow.input}}`, `{{prev.output}}` (falls back to initial input on step 1), and 1-indexed `{{step.N.output}}`.
 - `claim_due_workflows()` (`src/runtime/scheduler.rs`): one Night Shift tick; returns due enabled workflows after advancing and persisting their `next_run_at`.
+- Capability profiles: `execute_workflow` loads the profiles and catalog from `Store` once per run (`load_capability_state`) and sets `TurnRequest.capability_limits` for each step, so a profile change applies from the next run.
 - Overlap: a trigger for a workflow already running is skipped by `RunningWorkflowGuard` in [runtime-manager.md](runtime-manager.md); a skipped scheduled tick is dropped (its `next_run_at` was already advanced).
 - Run end state: steps never reached after an aborting failure are `Cancelled`; `last_run_at`/`next_run_at` are written onto a fresh copy of the workflow from SQLite, never the run's starting snapshot.
 

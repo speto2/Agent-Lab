@@ -360,7 +360,10 @@ fn detects_claude_and_agy_skills_and_routes_to_skill_station() {
 
     // Normal file reads are not skills
     assert_eq!(
-        extract_skill_name("read_file", Some(&json!({ "Path": "/home/ty/project/README.md" }))),
+        extract_skill_name(
+            "read_file",
+            Some(&json!({ "Path": "/home/ty/project/README.md" }))
+        ),
         None
     );
 }
@@ -442,6 +445,38 @@ fn parses_claude_init_slash_commands_and_skills() {
             ("design-sync", true),
         ]
     );
+}
+
+fn capabilities(line: &str) -> Option<agent_lab::model::CapabilityCatalog> {
+    parse_stream_json_line(line)
+        .into_iter()
+        .find_map(|item| match item {
+            ParsedStreamItem::Capabilities(found) => Some(found),
+            _ => None,
+        })
+}
+
+#[test]
+fn a_claude_init_line_yields_its_capabilities() {
+    let line = r#"{"type":"system","subtype":"init","session_id":"s1","skills":["caveman"],"agents":["Explore"],"mcp_servers":[{"name":"claude.ai Gmail","status":"connected"}],"plugins":[{"name":"ecc","path":"/p","source":"ecc@ecc"},{"name":"x","path":"/p","source":"x@builtin"},{"name":"y","path":"/p","source":"y@inline"}]}"#;
+    let found = capabilities(line).expect("capabilities");
+    let list =
+        |names: &std::collections::BTreeSet<String>| names.iter().cloned().collect::<Vec<_>>();
+    assert_eq!(list(&found.skills), ["caveman"]);
+    assert_eq!(list(&found.subagents), ["Explore"]);
+    assert_eq!(list(&found.mcp_servers), ["claude.ai Gmail"]);
+    assert_eq!(list(&found.plugins), ["ecc@ecc"]);
+}
+
+#[test]
+fn other_lines_yield_no_capabilities() {
+    for line in [
+        r#"{"type":"system","subtype":"init","session_id":"s1"}"#,
+        r#"{"type":"system","subtype":"hook_started","skills":["x"]}"#,
+        r#"{"event":"init","conversation_id":"c","init":{"skills":["ponytail"]}}"#,
+    ] {
+        assert_eq!(capabilities(line), None, "{line}");
+    }
 }
 
 #[test]

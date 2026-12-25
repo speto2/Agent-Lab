@@ -7,6 +7,7 @@ pub mod image_picker;
 pub mod lab_dialog;
 pub mod markdown;
 pub mod persona_dialog;
+pub mod profile_dialog;
 pub mod settings_panel;
 pub mod sidebar;
 pub mod slash_popup;

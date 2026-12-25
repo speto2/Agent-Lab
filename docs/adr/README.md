@@ -12,3 +12,4 @@ Non-obvious architectural and behavioral decisions extracted from code comments 
 | [0006](0006-browser-watcher-frame-coalescing-and-single-active-tab.md) | Browser watcher frame coalescing and single-active watch tab | `src/runtime/cdp.rs`, `src/runtime/manager.rs`, `src/ui/browser_view.rs`, `src/app.rs` |
 | [0007](0007-local-time-cron-and-startup-resync.md) | Local-time cron matching and startup resync | `src/runtime/scheduler.rs`, `src/main.rs` |
 | [0008](0008-remote-web-access.md) | Remote web access, device pairing and accepted port risk | `src/remote/`, `src/app/remote.rs`, `src/app/turns.rs` |
+| [0009](0009-capability-profiles.md) | Capability profiles, one `--settings` flag and the fail-open catalog | `src/model/capability.rs`, `src/runtime/claude.rs`, `src/runtime/capabilities.rs` |

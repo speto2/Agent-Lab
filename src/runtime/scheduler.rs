@@ -14,6 +14,7 @@ use crate::model::{
     AgentConfig, BrowserAccess, Lab, LabLink, RunStatus, StepRun, Workflow, WorkflowRun,
     WorkflowTrigger,
 };
+use crate::runtime::capabilities::load_capability_state;
 use crate::runtime::protocol::{RuntimeEvent, TurnId, TurnOutcome, TurnRequest};
 use crate::ui::theme::{AppSettings, APP_SETTINGS_KEY};
 
@@ -276,6 +277,7 @@ pub async fn execute_workflow<E: StepExecutor>(
         .collect();
     let links = store.load_all_links().unwrap_or_default();
     let custom_presets = store.load_custom_presets().unwrap_or_default();
+    let capabilities = load_capability_state(&store);
 
     let mut step_outputs: Vec<String> = Vec::new();
     let mut prev_agent_lab: Option<(Uuid, Uuid)> = None;
@@ -372,6 +374,7 @@ pub async fn execute_workflow<E: StepExecutor>(
             force_system_prompt: false,
             auto_compact_window: None,
             browser_mcp,
+            capability_limits: capabilities.limits_for(&agent),
         };
 
         let result = executor.execute_step(req).await;

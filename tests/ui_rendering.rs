@@ -1768,8 +1768,14 @@ fn persona_manager_and_add_agent_dialogs_render_finite_geometry() {
         };
         let out = ctx.run(raw_input, |ctx| {
             let _ = show_persona_dialog(ctx, &mut dlg, &custom, std::slice::from_ref(&agent));
-            let _ =
-                show_add_agent_dialog(ctx, &mut add_dlg, std::slice::from_ref(&lab), &[], &custom);
+            let _ = show_add_agent_dialog(
+                ctx,
+                &mut add_dlg,
+                std::slice::from_ref(&lab),
+                &[],
+                &custom,
+                &[],
+            );
         });
         for prim in ctx.tessellate(out.shapes, out.pixels_per_point) {
             assert!(prim.clip_rect.is_finite());
@@ -3326,8 +3332,14 @@ fn config_tab_and_add_agent_dialog_render_custom_color_and_image_controls() {
     let mut add_state = agent_lab::ui::lab_dialog::AddAgentDialogState::new(lab.id);
     add_state.agent.avatar_color = [99, 44, 188];
     let add_text = frame_texts(&ctx, |ctx| {
-        let _ =
-            agent_lab::ui::lab_dialog::show_add_agent_dialog(ctx, &mut add_state, &labs, &[], &[]);
+        let _ = agent_lab::ui::lab_dialog::show_add_agent_dialog(
+            ctx,
+            &mut add_state,
+            &labs,
+            &[],
+            &[],
+            &[],
+        );
     })
     .join("\n");
     assert!(add_text.contains("Custom"), "{add_text}");
@@ -4001,4 +4013,502 @@ fn remote_settings_tab_shows_the_pairing_code_and_paired_devices() {
     assert_eq!(listed.matches("Remove").count(), 2, "got: {listed}");
     assert!(listed.contains("Not saved"), "got: {listed}");
     assert!(!listed.contains(&devices[0].token_hash));
+}
+
+fn capability_names(prefix: &str, count: usize) -> std::collections::BTreeSet<String> {
+    (0..count).map(|i| format!("{prefix}-{i:03}")).collect()
+}
+
+fn large_capability_catalog() -> agent_lab::model::CapabilityCatalog {
+    let mut skills = capability_names("skill", 200);
+    skills.insert("ecc:plan".to_string());
+    agent_lab::model::CapabilityCatalog {
+        skills,
+        plugins: ["ecc@ecc".to_string()].into(),
+        subagents: capability_names("agent", 200),
+        mcp_servers: capability_names("server", 200),
+        rule_referenced: ["skill-000".to_string(), "agent-000".to_string()].into(),
+    }
+}
+
+fn placed_texts(
+    ctx: &egui::Context,
+    events: Vec<egui::Event>,
+    ui: impl FnMut(&egui::Context),
+) -> Vec<(String, egui::Pos2)> {
+    fn collect(shape: &egui::Shape, out: &mut Vec<(String, egui::Pos2)>) {
+        match shape {
+            egui::Shape::Text(t) => {
+                let rect = t.galley.rect.translate(t.pos.to_vec2());
+                out.push((t.galley.text().to_string(), rect.center()));
+            }
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| collect(s, out)),
+            _ => {}
+        }
+    }
+    let raw_input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1400.0, 1100.0),
+        )),
+        events,
+        ..Default::default()
+    };
+    let out = ctx.run(raw_input, ui);
+    let mut texts = Vec::new();
+    for clipped in &out.shapes {
+        collect(&clipped.shape, &mut texts);
+    }
+    for prim in ctx.tessellate(out.shapes, out.pixels_per_point) {
+        assert!(prim.clip_rect.is_finite());
+        if let egui::epaint::Primitive::Mesh(mesh) = prim.primitive {
+            assert!(mesh.vertices.iter().all(|v| v.pos.is_finite()));
+        }
+    }
+    texts
+}
+
+fn click_text(ctx: &egui::Context, label: &str, mut ui: impl FnMut(&egui::Context)) {
+    placed_texts(ctx, Vec::new(), &mut ui);
+    let texts = placed_texts(ctx, Vec::new(), &mut ui);
+    let pos = texts
+        .iter()
+        .find(|(text, _)| text == label)
+        .unwrap_or_else(|| panic!("no {label:?} in {texts:?}"))
+        .1;
+    let button = |pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::default(),
+    };
+    placed_texts(ctx, vec![egui::Event::PointerMoved(pos)], &mut ui);
+    placed_texts(ctx, vec![button(true)], &mut ui);
+    placed_texts(ctx, vec![button(false)], &mut ui);
+}
+
+fn joined(texts: &[(String, egui::Pos2)]) -> String {
+    let texts: Vec<&str> = texts.iter().map(|(text, _)| text.as_str()).collect();
+    texts.join("\n")
+}
+
+#[test]
+fn profile_manager_and_add_agent_dialog_render_with_many_items_and_with_none() {
+    use agent_lab::model::{CapabilityCatalog, CapabilityProfile, CapabilityState};
+    use agent_lab::ui::lab_dialog::{show_add_agent_dialog, AddAgentDialogState};
+    use agent_lab::ui::profile_dialog::{show_profile_dialog, ProfileDialogState};
+
+    let _theme = theme_guard();
+    let lab = Lab::new("Main", PathBuf::from("/tmp"), [0.0, 0.0]);
+    for catalog in [large_capability_catalog(), CapabilityCatalog::default()] {
+        let ctx = egui::Context::default();
+        let state = CapabilityState {
+            profiles: vec![CapabilityProfile::new_lean("Lean", &catalog)],
+            catalog,
+            ..CapabilityState::default()
+        };
+        let mut agent = AgentConfig::new(lab.id, "A", "Eng", Provider::Claude);
+        agent.capability_profile_id = Some(state.profiles[0].id.clone());
+        let mut dialog = ProfileDialogState::default();
+        let mut add_dialog = AddAgentDialogState::new(lab.id);
+        add_dialog.agent.provider = Provider::Claude;
+        for step in 0..4 {
+            if step == 2 {
+                dialog.start_new(&state.catalog);
+            }
+            let texts = placed_texts(&ctx, Vec::new(), |ctx| {
+                let _ = show_profile_dialog(ctx, &mut dialog, &state, std::slice::from_ref(&agent));
+                let _ = show_add_agent_dialog(
+                    ctx,
+                    &mut add_dialog,
+                    std::slice::from_ref(&lab),
+                    &[],
+                    &[],
+                    &state.profiles,
+                );
+            });
+            if step == 0 {
+                continue;
+            }
+            let text = joined(&texts);
+            assert!(text.contains("Lean (1)"), "{text}");
+            assert!(text.contains("Capabilities:"), "{text}");
+        }
+    }
+}
+
+#[test]
+fn profile_editor_marks_rule_items_and_lists_skills_under_their_plugin() {
+    use agent_lab::model::{CapabilityState, Selection};
+    use agent_lab::ui::profile_dialog::{show_profile_dialog, ProfileDialogState};
+
+    let _theme = theme_guard();
+    let state = CapabilityState {
+        catalog: large_capability_catalog(),
+        ..CapabilityState::default()
+    };
+    let ctx = egui::Context::default();
+    let mut dialog = ProfileDialogState::default();
+    dialog.start_new(&state.catalog);
+    if let Some(draft) = dialog.editing.as_mut() {
+        draft.plugins = Selection::Only(state.catalog.plugins.clone());
+        draft.subagents = Selection::All;
+        draft.mcp_servers = Selection::All;
+    }
+    let mut show = |ctx: &egui::Context| {
+        let _ = show_profile_dialog(ctx, &mut dialog, &state, &[]);
+    };
+    placed_texts(&ctx, Vec::new(), &mut show);
+    let text = joined(&placed_texts(&ctx, Vec::new(), &mut show));
+    assert!(text.contains("skill-000 (used by your rules)"), "{text}");
+    assert!(text.contains("skill-001"), "{text}");
+    assert!(!text.contains("skill-150"), "rows are virtual: {text}");
+    assert!(text.contains("1 of 200"), "{text}");
+    assert!(text.contains("Skills: ecc:plan"), "{text}");
+}
+
+#[test]
+fn deleting_a_profile_first_shows_how_many_agents_use_it() {
+    use agent_lab::model::{CapabilityProfile, CapabilityState};
+    use agent_lab::ui::profile_dialog::{
+        show_profile_dialog, ProfileDialogAction, ProfileDialogState,
+    };
+
+    let _theme = theme_guard();
+    let profile = CapabilityProfile::new("Lean");
+    let state = CapabilityState {
+        profiles: vec![profile.clone()],
+        ..CapabilityState::default()
+    };
+    let mut agent = AgentConfig::new(uuid::Uuid::new_v4(), "A", "Eng", Provider::Claude);
+    agent.capability_profile_id = Some(profile.id.clone());
+    let ctx = egui::Context::default();
+    let mut dialog = ProfileDialogState::default();
+    let mut deleted = Vec::new();
+    let mut show = |ctx: &egui::Context| {
+        let action = show_profile_dialog(ctx, &mut dialog, &state, std::slice::from_ref(&agent));
+        if let Some(ProfileDialogAction::DeleteProfile(id)) = action {
+            deleted.push(id);
+        }
+    };
+    click_text(&ctx, "Delete", &mut show);
+    let text = joined(&placed_texts(&ctx, Vec::new(), &mut show));
+    assert!(text.contains("1 agent uses this profile"), "{text}");
+    click_text(&ctx, "Delete profile", &mut show);
+    assert_eq!(deleted, [profile.id]);
+}
+
+#[test]
+fn saving_a_profile_needs_a_unique_name() {
+    use agent_lab::model::{CapabilityProfile, CapabilityState};
+    use agent_lab::ui::profile_dialog::{
+        show_profile_dialog, ProfileDialogAction, ProfileDialogState,
+    };
+
+    let _theme = theme_guard();
+    let state = CapabilityState {
+        profiles: vec![CapabilityProfile::new("Lean")],
+        ..CapabilityState::default()
+    };
+    for (name, error) in [
+        ("  ", Some("Name cannot be empty.")),
+        ("lean", Some("A profile named \"lean\" already exists.")),
+        (" Other ", None),
+    ] {
+        let ctx = egui::Context::default();
+        let mut dialog = ProfileDialogState::default();
+        dialog.start_new(&state.catalog);
+        dialog.editing.as_mut().unwrap().name = name.to_string();
+        let mut saved = Vec::new();
+        click_text(&ctx, "Save", |ctx| {
+            let action = show_profile_dialog(ctx, &mut dialog, &state, &[]);
+            if let Some(ProfileDialogAction::SaveProfile(profile)) = action {
+                saved.push(profile.name.clone());
+            }
+        });
+        assert_eq!(dialog.error.as_deref(), error);
+        let expected: &[&str] = if error.is_none() { &["Other"] } else { &[] };
+        assert_eq!(saved, expected);
+    }
+}
+
+#[test]
+fn the_profile_picker_is_disabled_for_agy() {
+    use agent_lab::model::CapabilityProfile;
+    use agent_lab::ui::profile_dialog::show_profile_picker;
+
+    let _theme = theme_guard();
+    let profiles = [CapabilityProfile::new("Lean")];
+    for (provider, enabled) in [(Provider::Claude, true), (Provider::Agy, false)] {
+        let ctx = egui::Context::default();
+        let mut selected = Some(profiles[0].id.clone());
+        let mut manage_clicks = 0;
+        let mut show = |ctx: &egui::Context| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                if show_profile_picker(ui, "picker", provider, &mut selected, &profiles) {
+                    manage_clicks += 1;
+                }
+            });
+        };
+        let text = joined(&placed_texts(&ctx, Vec::new(), &mut show));
+        assert_eq!(text.contains("Claude only for now"), !enabled, "{text}");
+        assert_eq!(text.contains("Lean"), enabled, "{text}");
+        click_text(&ctx, "Manage", &mut show);
+        assert_eq!(manage_clicks, usize::from(enabled));
+        assert_eq!(selected, Some(profiles[0].id.clone()));
+    }
+}
+
+#[test]
+fn config_tab_explains_a_profile_during_a_session() {
+    use agent_lab::model::{CapabilityCatalog, CapabilityProfile, CapabilityState};
+    use agent_lab::ui::agent_window::AgentWindowAction;
+
+    let _theme = theme_guard();
+    let catalog = CapabilityCatalog {
+        skills: ["caveman".to_string(), "vue-review".to_string()].into(),
+        ..CapabilityCatalog::default()
+    };
+    let lean = CapabilityProfile::new_lean("Lean", &catalog);
+    let lab = Lab::new("Lab", PathBuf::from("/tmp"), [0.0, 0.0]);
+    let mut agent = AgentConfig::new(lab.id, "Atlas", "Engineer", Provider::Claude);
+    agent.system_prompt = "Always use `caveman`.".to_string();
+    agent.capability_profile_id = Some(lean.id.clone());
+    agent.session_id = Some("sess-1".to_string());
+    let stats = AgentUsageStats::empty(agent.id);
+    let unsaved = AgentConfig {
+        capability_profile_id: None,
+        ..agent.clone()
+    };
+
+    for (saved, status, fresh_sessions) in [
+        (&agent, AgentStatus::Idle, 1),
+        (&agent, AgentStatus::Thinking, 0),
+        (&unsaved, AgentStatus::Idle, 0),
+    ] {
+        let ctx = egui::Context::default();
+        let mut window = AgentWindowState {
+            active_tab: AgentTab::Config,
+            capabilities: std::sync::Arc::new(CapabilityState {
+                profiles: vec![lean.clone()],
+                catalog: catalog.clone(),
+                ..CapabilityState::default()
+            }),
+            config_draft: Some(agent.clone()),
+            config_baseline: Some(saved.clone()),
+            ..AgentWindowState::default()
+        };
+        let mut started = Vec::new();
+        let mut show = |ctx: &egui::Context| {
+            let actions = show_agent_window(
+                ctx,
+                saved,
+                std::slice::from_ref(&lab),
+                &status,
+                &[],
+                &[],
+                &stats,
+                None,
+                &[],
+                None,
+                &mut window,
+                None,
+                &[],
+                &[],
+                &[],
+                &[],
+            );
+            for action in actions {
+                if let AgentWindowAction::StartFreshSession(id) = action {
+                    started.push(id);
+                }
+            }
+        };
+        placed_texts(&ctx, Vec::new(), &mut show);
+        let tab = placed_texts(&ctx, Vec::new(), &mut show);
+        let pos = tab.iter().find(|(t, _)| t == "IDENTITY").unwrap().1;
+        let scroll = egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -300.0),
+            modifiers: egui::Modifiers::default(),
+        };
+        placed_texts(&ctx, vec![egui::Event::PointerMoved(pos)], &mut show);
+        placed_texts(&ctx, vec![scroll], &mut show);
+        for _ in 0..30 {
+            placed_texts(&ctx, Vec::new(), &mut show);
+        }
+        let text = joined(&placed_texts(&ctx, Vec::new(), &mut show));
+        assert!(
+            text.contains("context that is already loaded stays"),
+            "{text}"
+        );
+        assert!(text.contains("leaves out: caveman"), "{text}");
+        click_text(&ctx, "Start fresh session", &mut show);
+        assert_eq!(started.len(), fresh_sessions, "{status:?}");
+    }
+}
+
+#[test]
+fn a_fresh_session_is_not_offered_for_a_session_of_the_other_cli() {
+    use agent_lab::model::{CapabilityProfile, CapabilityState};
+
+    let _theme = theme_guard();
+    let lean = CapabilityProfile::new("Lean");
+    let lab = Lab::new("Lab", PathBuf::from("/tmp"), [0.0, 0.0]);
+    let mut saved = AgentConfig::new(lab.id, "Atlas", "Engineer", Provider::Agy);
+    saved.capability_profile_id = Some(lean.id.clone());
+    saved.session_id = Some("agy-session".to_string());
+    let stats = AgentUsageStats::empty(saved.id);
+    for (saved_provider, offered) in [(Provider::Agy, false), (Provider::Claude, true)] {
+        saved.provider = saved_provider;
+        let mut draft = saved.clone();
+        draft.provider = Provider::Claude;
+        let ctx = egui::Context::default();
+        let mut window = AgentWindowState {
+            active_tab: AgentTab::Config,
+            capabilities: std::sync::Arc::new(CapabilityState {
+                profiles: vec![lean.clone()],
+                ..CapabilityState::default()
+            }),
+            config_draft: Some(draft),
+            config_baseline: Some(saved.clone()),
+            ..AgentWindowState::default()
+        };
+        let mut show = |ctx: &egui::Context| {
+            show_agent_window(
+                ctx,
+                &saved,
+                std::slice::from_ref(&lab),
+                &AgentStatus::Idle,
+                &[],
+                &[],
+                &stats,
+                None,
+                &[],
+                None,
+                &mut window,
+                None,
+                &[],
+                &[],
+                &[],
+                &[],
+            );
+        };
+        placed_texts(&ctx, Vec::new(), &mut show);
+        let tab = placed_texts(&ctx, Vec::new(), &mut show);
+        let pos = tab.iter().find(|(t, _)| t == "IDENTITY").unwrap().1;
+        let scroll = egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -300.0),
+            modifiers: egui::Modifiers::default(),
+        };
+        placed_texts(&ctx, vec![egui::Event::PointerMoved(pos)], &mut show);
+        placed_texts(&ctx, vec![scroll], &mut show);
+        for _ in 0..30 {
+            placed_texts(&ctx, Vec::new(), &mut show);
+        }
+        let text = joined(&placed_texts(&ctx, Vec::new(), &mut show));
+        assert!(text.contains("Capabilities:"), "{text}");
+        assert_eq!(text.contains("Start fresh session"), offered, "{text}");
+    }
+}
+
+#[test]
+fn an_unreadable_profile_is_saved_only_after_replacing_its_data_on_purpose() {
+    use agent_lab::model::{CapabilityProfile, CapabilityState};
+    use agent_lab::ui::profile_dialog::{
+        show_profile_dialog, ProfileDialogAction, ProfileDialogState,
+    };
+
+    let _theme = theme_guard();
+    let broken = CapabilityProfile {
+        unreadable: true,
+        ..CapabilityProfile::new("Broken")
+    };
+    let state = CapabilityState {
+        profiles: vec![broken.clone()],
+        ..CapabilityState::default()
+    };
+    let ctx = egui::Context::default();
+    let mut dialog = ProfileDialogState::default();
+    let mut saved = Vec::new();
+    let mut show = |ctx: &egui::Context| {
+        let action = show_profile_dialog(ctx, &mut dialog, &state, &[]);
+        if let Some(ProfileDialogAction::SaveProfile(profile)) = action {
+            saved.push(profile);
+        }
+    };
+    placed_texts(&ctx, Vec::new(), &mut show);
+    let text = joined(&placed_texts(&ctx, Vec::new(), &mut show));
+    assert!(text.contains("Broken (unreadable)"), "{text}");
+    assert!(text.contains("cannot be read"), "{text}");
+    click_text(&ctx, "Save", &mut show);
+    click_text(&ctx, "Duplicate", &mut show);
+    click_text(&ctx, "Replace stored data", &mut show);
+    click_text(&ctx, "Cancel", &mut show);
+    click_text(&ctx, "Save", &mut show);
+    click_text(&ctx, "Replace stored data", &mut show);
+    let text = joined(&placed_texts(&ctx, Vec::new(), &mut show));
+    assert!(text.contains("Save replaces the stored data"), "{text}");
+    click_text(&ctx, "Save", &mut show);
+    assert_eq!(
+        saved,
+        [CapabilityProfile {
+            unreadable: false,
+            ..broken
+        }]
+    );
+}
+
+#[test]
+fn the_profile_picker_warns_about_an_unreadable_profile() {
+    use agent_lab::model::CapabilityProfile;
+    use agent_lab::ui::profile_dialog::show_profile_picker;
+
+    let _theme = theme_guard();
+    let mut profile = CapabilityProfile::new("Lean");
+    for unreadable in [false, true] {
+        profile.unreadable = unreadable;
+        let profiles = [profile.clone()];
+        let ctx = egui::Context::default();
+        let mut selected = Some(profile.id.clone());
+        let text = joined(&placed_texts(&ctx, Vec::new(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                show_profile_picker(ui, "picker", Provider::Claude, &mut selected, &profiles);
+            });
+        }));
+        assert_eq!(text.contains("Lean (unreadable)"), unreadable, "{text}");
+        assert_eq!(text.contains("the agent loads everything"), unreadable);
+    }
+}
+
+#[test]
+fn the_profile_manager_shows_load_and_save_problems() {
+    use agent_lab::model::CapabilityState;
+    use agent_lab::ui::profile_dialog::{show_profile_dialog, ProfileDialogState};
+
+    let _theme = theme_guard();
+    let state = CapabilityState {
+        load_problems: vec!["profiles are broken".to_string()],
+        save_problem: Some("disk full".to_string()),
+        ..CapabilityState::default()
+    };
+    let ctx = egui::Context::default();
+    let mut dialog = ProfileDialogState::default();
+    let mut show = |ctx: &egui::Context| {
+        let _ = show_profile_dialog(ctx, &mut dialog, &state, &[]);
+    };
+    placed_texts(&ctx, Vec::new(), &mut show);
+    let text = joined(&placed_texts(&ctx, Vec::new(), &mut show));
+    assert!(text.contains("profiles are broken"), "{text}");
+    assert!(text.contains("disk full"), "{text}");
+}
+
+#[test]
+fn changing_the_profile_makes_the_config_dirty() {
+    let live = AgentConfig::new(uuid::Uuid::new_v4(), "A", "Eng", Provider::Claude);
+    let mut draft = live.clone();
+    assert!(!agent_lab::ui::agent_window::is_config_dirty(&live, &draft));
+    draft.capability_profile_id = Some("profile:x".to_string());
+    assert!(agent_lab::ui::agent_window::is_config_dirty(&live, &draft));
 }

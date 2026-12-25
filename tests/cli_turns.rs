@@ -2,7 +2,8 @@
 //! driven against fake `claude` / `agy` scripts placed first on `PATH`.
 
 use agent_lab::model::{
-    AgentConfig, AgentStatus, EffortLevel, Lab, PermissionMode, Provider, StationKind,
+    AgentConfig, AgentStatus, CapabilityLimits, EffortLevel, Lab, PermissionMode, Provider,
+    StationKind,
 };
 use agent_lab::runtime::agy::{build_agy_args, build_agy_interactive_args, run_agy_turn};
 use agent_lab::runtime::claude::{
@@ -37,6 +38,7 @@ fn request(provider: Provider, root: PathBuf) -> TurnRequest {
         force_system_prompt: false,
         auto_compact_window: None,
         browser_mcp: None,
+        capability_limits: None,
     }
 }
 
@@ -284,6 +286,181 @@ fn env_wrapper_removes_listed_keys() {
     );
 }
 
+fn some_limits() -> CapabilityLimits {
+    let set = |names: &[&str]| names.iter().map(|s| s.to_string()).collect();
+    CapabilityLimits {
+        skills: set(&["vue-review", "anthropic-skills:learn"]),
+        plugins: set(&["kotlin-lsp@claude-plugins-official"]),
+        subagents: set(&["vue-reviewer"]),
+        mcp_servers: set(&["claude.ai Gmail", "github"]),
+        all_claude_ai_connectors: false,
+    }
+}
+
+fn only_settings(args: &[String]) -> serde_json::Value {
+    let flags = args.iter().filter(|a| *a == "--settings").count();
+    assert_eq!(flags, 1, "exactly one --settings flag: {args:?}");
+    let at = args.iter().position(|a| a == "--settings").unwrap();
+    serde_json::from_str(&args[at + 1]).unwrap()
+}
+
+#[test]
+fn claude_arguments_without_limits_are_unchanged() {
+    let cases: &[(PermissionMode, &[&str])] = &[
+        (PermissionMode::Plan, &["--permission-mode", "plan"]),
+        (
+            PermissionMode::AcceptEdits,
+            &["--permission-mode", "acceptEdits"],
+        ),
+        (PermissionMode::Auto, &["--permission-mode", "auto"]),
+        (
+            PermissionMode::Sandbox,
+            &[
+                "--settings",
+                r#"{"sandbox":{"enabled":true}}"#,
+                "--permission-mode",
+                "auto",
+            ],
+        ),
+        (PermissionMode::Bypass, &["--dangerously-skip-permissions"]),
+    ];
+    for (mode, mode_args) in cases {
+        for limits in [None, Some(CapabilityLimits::default())] {
+            let mut req = request(Provider::Claude, PathBuf::from("/tmp"));
+            req.agent.permission_mode = *mode;
+            req.agent.model = Some("opus".into());
+            req.capability_limits = limits;
+
+            let session = [&["--model", "opus"], *mode_args].concat();
+            let headless = [
+                &[
+                    "-p",
+                    "--output-format",
+                    "stream-json",
+                    "--verbose",
+                    "--include-partial-messages",
+                ],
+                session.as_slice(),
+                &["--", "do the thing"],
+            ]
+            .concat();
+            assert_eq!(strings(&build_claude_args(&req)), headless);
+            assert_eq!(strings(&build_claude_interactive_args(&req, None)), session);
+        }
+    }
+}
+
+#[test]
+fn sandbox_and_limits_share_one_settings_flag() {
+    let mut req = request(Provider::Claude, PathBuf::from("/tmp"));
+    req.agent.permission_mode = PermissionMode::Sandbox;
+    req.capability_limits = Some(some_limits());
+    for args in [
+        strings(&build_claude_args(&req)),
+        strings(&build_claude_interactive_args(&req, None)),
+    ] {
+        let settings = only_settings(&args);
+        assert_eq!(settings["sandbox"], serde_json::json!({"enabled": true}));
+        assert_eq!(
+            settings["skillOverrides"]["vue-review"],
+            "user-invocable-only"
+        );
+        assert!(has_pair(&args, "--permission-mode", "auto"));
+    }
+}
+
+#[test]
+fn limits_become_the_matching_claude_settings() {
+    for mode in [
+        PermissionMode::Plan,
+        PermissionMode::AcceptEdits,
+        PermissionMode::Auto,
+        PermissionMode::Bypass,
+    ] {
+        let mut req = request(Provider::Claude, PathBuf::from("/tmp"));
+        req.agent.permission_mode = mode;
+        req.capability_limits = Some(some_limits());
+        assert_eq!(
+            only_settings(&strings(&build_claude_args(&req))),
+            serde_json::json!({
+                "skillOverrides": {
+                    "vue-review": "user-invocable-only",
+                    "anthropic-skills:learn": "user-invocable-only"
+                },
+                "permissions": {"deny": ["Agent(vue-reviewer)"]},
+                "enabledPlugins": {"kotlin-lsp@claude-plugins-official": false},
+                "deniedMcpServers": [
+                    {"serverName": "claude.ai Gmail"},
+                    {"serverName": "github"}
+                ]
+            }),
+            "{mode:?}"
+        );
+    }
+}
+
+#[test]
+fn a_kind_without_limits_adds_no_settings_key() {
+    let mut req = request(Provider::Claude, PathBuf::from("/tmp"));
+    req.capability_limits = Some(CapabilityLimits {
+        subagents: some_limits().subagents,
+        ..CapabilityLimits::default()
+    });
+    assert_eq!(
+        only_settings(&strings(&build_claude_args(&req))),
+        serde_json::json!({"permissions": {"deny": ["Agent(vue-reviewer)"]}})
+    );
+}
+
+#[test]
+fn denying_every_connector_uses_the_connector_switch() {
+    let mut req = request(Provider::Claude, PathBuf::from("/tmp"));
+    req.capability_limits = Some(CapabilityLimits {
+        mcp_servers: some_limits().mcp_servers,
+        all_claude_ai_connectors: true,
+        ..CapabilityLimits::default()
+    });
+    assert_eq!(
+        only_settings(&strings(&build_claude_args(&req))),
+        serde_json::json!({
+            "deniedMcpServers": [{"serverName": "github"}],
+            "disableClaudeAiConnectors": true
+        })
+    );
+}
+
+#[test]
+fn limits_keep_the_browser_config_and_prompt_order() {
+    use agent_lab::model::BrowserAccess;
+    use agent_lab::runtime::browser::BrowserMcp;
+
+    let mut req = request(Provider::Claude, PathBuf::from("/tmp"));
+    req.agent.browser_access = BrowserAccess::Attach;
+    req.browser_mcp = Some(BrowserMcp::try_new("127.0.0.1", 4444, None).unwrap());
+    let plain = strings(&build_claude_args(&req));
+    req.capability_limits = Some(some_limits());
+    let limited = strings(&build_claude_args(&req));
+
+    only_settings(&limited);
+    let at = limited.iter().position(|a| a == "--settings").unwrap();
+    let mut without_settings = limited.clone();
+    without_settings.drain(at..at + 2);
+    assert_eq!(without_settings, plain);
+    let position = |flag: &str| limited.iter().position(|a| a == flag).unwrap();
+    assert!(position("--settings") < position("--mcp-config"));
+    assert!(position("--mcp-config") < position("--"));
+}
+
+#[test]
+fn agy_arguments_ignore_capability_limits() {
+    let mut req = request(Provider::Agy, PathBuf::from("/tmp"));
+    let headless = build_agy_args(&req);
+    let interactive = build_agy_interactive_args(&req);
+    req.capability_limits = Some(some_limits());
+    assert_eq!(build_agy_args(&req), headless);
+    assert_eq!(build_agy_interactive_args(&req), interactive);
+}
+
 // --- Full turns against fake CLIs ---
 
 fn scratch_dir(tag: &str) -> PathBuf {
@@ -308,6 +485,10 @@ case "$last" in
     echo '{"type":"result","subtype":"success","is_error":false,"result":"other CLI alive: '$alive'","session_id":"s-overlap"}'
     exit 0 ;;
   HANG) echo $$ > "$(dirname "$0")/claude.pid"; exec sleep 30 ;;
+  CAPABILITIES)
+    echo '{"type":"system","subtype":"init","session_id":"s-caps","skills":["caveman"],"agents":["Explore"]}'
+    echo '{"type":"result","subtype":"success","is_error":false,"result":"ok","session_id":"s-caps"}'
+    exit 0 ;;
   BADUTF8)
     printf '\377\376 not utf-8\n'
     echo '{"type":"result","subtype":"success","is_error":false,"result":"survived","session_id":"s-bad"}'
@@ -511,6 +692,21 @@ async fn claude_turn_streams_events_and_returns_outcome() {
     let args = read_args(&bin.join("claude.args"));
     assert!(has_pair(&args, "--settings", CLAUDE_SANDBOX_SETTINGS));
     assert!(has_pair(&args, "--output-format", "stream-json"));
+}
+
+#[tokio::test]
+async fn a_claude_turn_reports_the_capabilities_of_its_init_line() {
+    fake_bin_dir();
+    let mut req = request(Provider::Claude, scratch_dir("caps-lab"));
+    req.prompt = "CAPABILITIES".into();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (_cancel_tx, cancel_rx) = oneshot::channel();
+    run_claude_turn(req, tx, cancel_rx).await.expect("turn ok");
+    assert!(drain(&mut rx).iter().any(|e| matches!(
+        e,
+        RuntimeEvent::CapabilitiesDiscovered { found, rule_mentions: None }
+            if found.skills.contains("caveman") && found.subagents.contains("Explore")
+    )));
 }
 
 #[tokio::test]
@@ -1334,7 +1530,9 @@ fn runtime_auto_compacts_agy_silently_and_stays_busy_until_done() {
         "agent must stay Thinking until compaction finishes"
     );
     assert!(
-        !events.iter().any(|e| matches!(e, RuntimeEvent::TextDelta { delta, .. } if delta.contains("COMPACT_LEAK"))),
+        !events.iter().any(
+            |e| matches!(e, RuntimeEvent::TextDelta { delta, .. } if delta.contains("COMPACT_LEAK"))
+        ),
         "compaction output must not leak into chat"
     );
     let compact_args = read_args(&compact_args_file);
@@ -1446,7 +1644,10 @@ fn runtime_backs_off_after_failed_agy_compaction() {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(ended, "the turn never ended");
-        assert!(!saw_compacted, "failed compaction must not emit SessionCompacted");
+        assert!(
+            !saw_compacted,
+            "failed compaction must not emit SessionCompacted"
+        );
     }
 
     let attempts = std::fs::read_to_string(&count_file)
@@ -1573,8 +1774,12 @@ fn claude_browser_attach_passes_mcp_config_allowed_tools_and_separator_in_order(
     attach_req.agent.browser_access = BrowserAccess::Attach;
     attach_req.agent.system_prompt = "Be concise.".into();
     attach_req.browser_mcp = Some(
-        BrowserMcp::try_new("127.0.0.1", 4444, Some(PathBuf::from("/tmp/agent-lab-chrome")))
-            .unwrap(),
+        BrowserMcp::try_new(
+            "127.0.0.1",
+            4444,
+            Some(PathBuf::from("/tmp/agent-lab-chrome")),
+        )
+        .unwrap(),
     );
     let attach_args = strings(&build_claude_args(&attach_req));
     let expected_json = claude_mcp_config_json("127.0.0.1", 4444).unwrap();
@@ -1654,8 +1859,12 @@ fn agy_browser_off_passes_deny_rule_and_attach_omits_it() {
     let mut attach_req = request(Provider::Agy, PathBuf::from("/tmp"));
     attach_req.agent.browser_access = BrowserAccess::Attach;
     attach_req.browser_mcp = Some(
-        BrowserMcp::try_new("127.0.0.1", 4444, Some(PathBuf::from("/tmp/agent-lab-chrome")))
-            .unwrap(),
+        BrowserMcp::try_new(
+            "127.0.0.1",
+            4444,
+            Some(PathBuf::from("/tmp/agent-lab-chrome")),
+        )
+        .unwrap(),
     );
     let attach_args = strings(&build_agy_args(&attach_req));
     assert!(!attach_args.iter().any(|a| a == "--settings"));
@@ -1814,7 +2023,10 @@ fn browser_cdp_host_restricts_to_loopback_and_fails_closed() {
         );
         assert!(claude_mcp_config_json(raw, 4444).is_ok(), "host={raw}");
         assert!(agy_register_args(raw, 4444).is_ok(), "host={raw}");
-        assert!(agy_register_command_display(raw, 4444).is_ok(), "host={raw}");
+        assert!(
+            agy_register_command_display(raw, 4444).is_ok(),
+            "host={raw}"
+        );
     }
 
     let ipv6_args = browser_mcp_args("::1", 4444).unwrap();
@@ -1823,7 +2035,10 @@ fn browser_cdp_host_restricts_to_loopback_and_fails_closed() {
         "{ipv6_args:?}"
     );
     let ipv6_cmd = chrome_launch_command("::1", 4444, Path::new("/tmp/p")).unwrap();
-    assert!(ipv6_cmd.contains("--remote-debugging-address=::1"), "{ipv6_cmd}");
+    assert!(
+        ipv6_cmd.contains("--remote-debugging-address=::1"),
+        "{ipv6_cmd}"
+    );
 
     for rejected in [
         "0.0.0.0",
@@ -1887,9 +2102,18 @@ fn claude_session_flags_refuses_mcp_when_browser_access_is_off_or_host_invalid()
     off_with_mcp.agent.browser_access = BrowserAccess::Off;
     off_with_mcp.browser_mcp = Some(BrowserMcp::try_new("127.0.0.1", 4444, None).unwrap());
     let headless = strings(&build_claude_args(&off_with_mcp));
-    assert!(!headless.iter().any(|a| a == "--mcp-config"), "{headless:?}");
-    assert!(!headless.iter().any(|a| a == "--allowedTools"), "{headless:?}");
-    assert!(!headless.iter().any(|a| a.contains("new_page")), "{headless:?}");
+    assert!(
+        !headless.iter().any(|a| a == "--mcp-config"),
+        "{headless:?}"
+    );
+    assert!(
+        !headless.iter().any(|a| a == "--allowedTools"),
+        "{headless:?}"
+    );
+    assert!(
+        !headless.iter().any(|a| a.contains("new_page")),
+        "{headless:?}"
+    );
     let interactive = strings(&build_claude_interactive_args(&off_with_mcp, Some("s-1")));
     assert!(
         !interactive.iter().any(|a| a == "--mcp-config"),
@@ -1904,7 +2128,10 @@ fn claude_session_flags_refuses_mcp_when_browser_access_is_off_or_host_invalid()
     bad_host.agent.browser_access = BrowserAccess::Attach;
     bad_host.browser_mcp = Some(BrowserMcp::from_raw("0.0.0.0", 4444, None));
     let bad_args = strings(&build_claude_args(&bad_host));
-    assert!(!bad_args.iter().any(|a| a == "--mcp-config"), "{bad_args:?}");
+    assert!(
+        !bad_args.iter().any(|a| a == "--mcp-config"),
+        "{bad_args:?}"
+    );
     assert!(
         !bad_args.iter().any(|a| a == "--allowedTools"),
         "{bad_args:?}"
@@ -1958,7 +2185,8 @@ async fn terminal_and_agy_raw_prompt_enforce_browser_preflight() {
     raw_unreachable.agent.browser_access = BrowserAccess::Attach;
     raw_unreachable.raw_prompt = true;
     raw_unreachable.prompt = "/some-skill".to_string();
-    raw_unreachable.browser_mcp = Some(BrowserMcp::try_new("127.0.0.1", closed_port, None).unwrap());
+    raw_unreachable.browser_mcp =
+        Some(BrowserMcp::try_new("127.0.0.1", closed_port, None).unwrap());
     let (tx2, _rx2) = mpsc::unbounded_channel();
     let (_cancel_tx2, cancel_rx2) = oneshot::channel();
     let raw_err2 = run_agy_turn(raw_unreachable, tx2, cancel_rx2)

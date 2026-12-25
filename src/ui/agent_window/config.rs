@@ -1,22 +1,25 @@
 use eframe::egui::{self, Color32, CornerRadius, RichText, Stroke};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use super::widgets::{paint_hairline, paint_status_dot};
 use super::{AgentWindowAction, AgentWindowState};
 use crate::model::{
-    AgentConfig, AgentKind, AvatarShape, BehaviorPreset, BrowserAccess, EffortLevel, Lab,
-    ModelOption, PermissionMode, PresetKind, Provider,
+    AgentConfig, AgentKind, AvatarShape, BehaviorPreset, BrowserAccess, CapabilityState,
+    EffortLevel, Lab, ModelOption, PermissionMode, PresetKind, Provider,
 };
 use crate::overseer::memory::MEMORY_TTL_DAYS;
 use crate::ui::image_picker::ImagePickerState;
-use crate::ui::{avatar_editor, persona_dialog, theme};
+use crate::ui::{avatar_editor, persona_dialog, profile_dialog, theme};
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn show_config_tab(
     ui: &mut egui::Ui,
     agent: &AgentConfig,
     labs: &[Lab],
     agy_models: &[ModelOption],
     custom_presets: &[BehaviorPreset],
+    busy: bool,
     win_state: &mut AgentWindowState,
     actions: &mut Vec<AgentWindowAction>,
 ) {
@@ -27,6 +30,7 @@ pub(super) fn show_config_tab(
         win_state.custom_model_input = agent.model.clone().unwrap_or_default();
     }
     let mut open_avatar_picker = false;
+    let capabilities = Arc::clone(&win_state.capabilities);
     let draft = win_state.config_draft.get_or_insert_with(|| agent.clone());
 
     let spacing_y = ui.spacing().item_spacing.y;
@@ -229,7 +233,20 @@ pub(super) fn show_config_tab(
                                 }
                             });
                         ui.end_row();
+
+                        ui.label("Capabilities:");
+                        if profile_dialog::show_profile_picker(
+                            ui,
+                            ("cfg_profile", agent.id),
+                            draft.provider,
+                            &mut draft.capability_profile_id,
+                            &capabilities.profiles,
+                        ) {
+                            actions.push(AgentWindowAction::OpenProfileManager);
+                        }
+                        ui.end_row();
                     });
+                show_profile_notes(ui, agent, draft, &capabilities, busy, actions);
             });
 
             ui.add_space(8.0);
@@ -441,6 +458,67 @@ pub(super) fn show_config_tab(
     });
 }
 
+fn show_profile_notes(
+    ui: &mut egui::Ui,
+    agent: &AgentConfig,
+    draft: &AgentConfig,
+    capabilities: &CapabilityState,
+    busy: bool,
+    actions: &mut Vec<AgentWindowAction>,
+) {
+    if draft.provider != Provider::Claude {
+        return;
+    }
+    let pal = theme::palette();
+    let note_size = theme::typography().scaled_ui(11.0);
+    let unsaved = agent.capability_profile_id != draft.capability_profile_id;
+    let has_profile = agent.capability_profile_id.is_some() || unsaved;
+    let has_session = agent.session_id.as_deref().is_some_and(|s| !s.is_empty());
+    if has_profile && has_session && agent.provider == Provider::Claude {
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(
+                "A change applies from the next turn, but context that is already loaded stays \
+                 until a fresh session starts. The chat is kept.",
+            )
+            .size(note_size)
+            .color(pal.text_secondary),
+        );
+        let hint = if unsaved {
+            "Save the changes first"
+        } else {
+            "Wait until the agent is idle and its terminal is closed"
+        };
+        if ui
+            .add_enabled(!busy && !unsaved, egui::Button::new("Start fresh session"))
+            .on_disabled_hover_text(hint)
+            .clicked()
+        {
+            actions.push(AgentWindowAction::StartFreshSession(agent.id));
+        }
+    }
+    let profile = draft
+        .capability_profile_id
+        .as_deref()
+        .and_then(|id| capabilities.profile(id));
+    let Some(profile) = profile else {
+        return;
+    };
+    let missing = profile.left_out_mentions(&capabilities.catalog, &draft.system_prompt);
+    if !missing.is_empty() {
+        let names: Vec<&str> = missing.iter().map(String::as_str).collect();
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(format!(
+                "This agent's instructions mention items that the profile leaves out: {}",
+                names.join(", ")
+            ))
+            .size(note_size)
+            .color(pal.color_warn),
+        );
+    }
+}
+
 fn config_section(ui: &mut egui::Ui, title: &str, add_contents: impl FnOnce(&mut egui::Ui)) {
     let pal = theme::palette();
     let typo = theme::typography();
@@ -482,4 +560,5 @@ pub fn is_config_dirty(live: &AgentConfig, draft: &AgentConfig) -> bool {
         || live.extra_dirs != draft.extra_dirs
         || live.memory_auto_prune != draft.memory_auto_prune
         || live.browser_access != draft.browser_access
+        || live.capability_profile_id != draft.capability_profile_id
 }

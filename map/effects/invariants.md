@@ -10,6 +10,7 @@ Cross-cutting rules that no single card owns, and what outside the repository th
 - **Protected rows:** `Store::delete_lab` refuses the Command Lab and `Store::delete_agent` refuses the Environment Overseer (`DbError::Protected`); UI delete arms must skip in-memory cleanup on `Err` (`AgentLabApp::forget_lab`). Any new path that lists Labs for user choice (pickers, linking, `--add-dir`, git polling, shared-folder detection) must decide whether the Command Lab (`Lab::is_command()`) belongs there; by default it does not.
 - **Stale drafts must not clobber live fields:** editor drafts (agent Config, workflow, Lab dialog) are snapshots; on save, `merge_saved_agent` keeps live `session_id`/`permission_mode`, workflow save keeps `last_run_at`, Lab save keeps canvas geometry. A new field changed outside the editor needs the same merge.
 - **Single-owner UI mutation:** Background tasks never mutate `AgentLabApp` directly; every state change crosses `RuntimeEvent` -> `drain_runtime_events` (`src/app/events.rs`). Remote HTTP requests are the one other way in: they cross `RemoteInbox` -> `drain_remote_requests` (`src/app/remote.rs`), and a request whose caller already timed out must never run.
+- **One `--settings` flag for `claude`:** only the last flag counts, so a second one silently drops the sandbox. Add new inline settings to `claude_settings_json` (`src/runtime/claude.rs`), never as another flag.
 - **Overseer actions never auto-apply destructive changes:** `DeleteLab`, `DeleteAgent`, `UnlinkLabs` and any switch to `bypass` return `ActionOutcome::Pending` from `overseer::executor::execute_action` and apply only with `approved = true` (user Approve, on the PC or from a paired device through `run_remote_action`). Keep any new destructive action on that path, and keep every remote route except ping and pairing behind a device token: agents can call the port too.
 
 ## Backwards walk (outside consumers & runtime boundaries)
@@ -19,5 +20,6 @@ Cross-cutting rules that no single card owns, and what outside the repository th
   - SQLite DB (WAL): `ProjectDirs::from("dev", "agent-lab", "AgentLab")` -> `~/.local/share/agentlab/agent_lab.db` on Linux, fallback `.agent_lab.db` (`src/main.rs`).
   - Local CLIs on `PATH`: `agy` (`--output-format stream-json`, `models`, `quota`, `mcp list`) and `claude` (`-p --output-format stream-json`).
   - Local files read for discovery/usage: `~/.gemini/antigravity-cli/mcp/` (`src/runtime/agy.rs`), `~/.claude/history.jsonl` and `~/.claude/stats-cache.json` (`src/runtime/claude.rs`).
+  - Capability scan: `~/.claude/{skills,commands,agents}` and `~/.claude/CLAUDE.md`, plus the same folders in each Lab's `.claude` (`src/runtime/capabilities.rs`). Read only.
   - Loopback HTTP port `127.0.0.1:47600` (`remote_port`), open only while `remote_enabled` is on (`src/remote/server.rs`).
   - Workspace directories configured in `Lab.folders` (passed via `--add-dir` / `cwd` to spawned CLI agents).

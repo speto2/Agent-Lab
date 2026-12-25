@@ -3,8 +3,8 @@ use uuid::Uuid;
 
 use super::{runtime_event_agent, runtime_event_turn, upsert_tool_call, AgentLabApp};
 use crate::model::{
-    ActivityEntry, AgentStatus, AgentUsageStats, ChatMessage, MessageRole, StationKind,
-    ToolCallRecord, ToolCallStatus, TurnUsage,
+    ActivityEntry, AgentStatus, AgentUsageStats, CapabilityCatalog, ChatMessage, MessageRole,
+    Provider, StationKind, ToolCallRecord, ToolCallStatus, TurnUsage,
 };
 use crate::overseer::watch::WatchKind;
 use crate::runtime::cdp;
@@ -356,6 +356,15 @@ impl AgentLabApp {
                         self.agy_models = agy_models;
                     }
                     if !mcps.is_empty() {
+                        let found = CapabilityCatalog {
+                            mcp_servers: mcps
+                                .iter()
+                                .filter(|m| m.provider == Provider::Claude)
+                                .map(|m| m.name.clone())
+                                .collect(),
+                            ..CapabilityCatalog::default()
+                        };
+                        self.merge_capabilities(&found, None);
                         self.mcps = mcps;
                     }
                     if let Some(mut cs) = claude_stats {
@@ -452,6 +461,10 @@ impl AgentLabApp {
                         self.request_slash_scan(agent_id);
                     }
                 }
+                RuntimeEvent::CapabilitiesDiscovered {
+                    found,
+                    rule_mentions,
+                } => self.merge_capabilities(&found, rule_mentions.as_ref()),
                 RuntimeEvent::AgyBrowserRegistered(res) => {
                     self.settings_panel_state.browser_register_in_flight = false;
                     let ok = res.is_ok();

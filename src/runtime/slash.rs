@@ -17,7 +17,8 @@
 //! `init` stream command list if the CLI provides one.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 
 use crate::model::Provider;
 
@@ -361,13 +362,26 @@ fn scan_agy_plugin_skills(
     out
 }
 
+pub(super) fn dir_paths(dir: &Path) -> Vec<PathBuf> {
+    let log = |e: std::io::Error| tracing::warn!("Cannot scan {}: {e}", dir.display());
+    match std::fs::read_dir(dir) {
+        Ok(entries) => entries
+            .filter_map(|entry| entry.map_err(log).ok())
+            .map(|entry| entry.path())
+            .collect(),
+        Err(e) => {
+            if e.kind() != ErrorKind::NotFound {
+                log(e);
+            }
+            Vec::new()
+        }
+    }
+}
+
 fn scan_skills(dir: &Path) -> Vec<SlashCommandInfo> {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let mut dirs: Vec<(String, std::path::PathBuf)> = entries
-        .filter_map(Result::ok)
-        .map(|entry| (entry.file_name().to_string_lossy().to_string(), entry.path()))
+    let mut dirs: Vec<(String, PathBuf)> = dir_paths(dir)
+        .into_iter()
+        .filter_map(|path| Some((path.file_name()?.to_string_lossy().to_string(), path)))
         .collect();
     dirs.sort_by(|a, b| a.0.cmp(&b.0));
 
@@ -390,13 +404,9 @@ fn scan_skills(dir: &Path) -> Vec<SlashCommandInfo> {
 }
 
 fn scan_commands(dir: &Path) -> Vec<SlashCommandInfo> {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let mut files: Vec<(String, std::path::PathBuf)> = entries
-        .filter_map(Result::ok)
-        .filter_map(|entry| {
-            let path = entry.path();
+    let mut files: Vec<(String, PathBuf)> = dir_paths(dir)
+        .into_iter()
+        .filter_map(|path| {
             if path.extension().and_then(|e| e.to_str()) != Some("md") {
                 return None;
             }
@@ -418,8 +428,16 @@ fn scan_commands(dir: &Path) -> Vec<SlashCommandInfo> {
         .collect()
 }
 
-fn read_definition(path: &Path) -> Option<String> {
-    let meta = std::fs::metadata(path).ok()?;
+pub(super) fn read_definition(path: &Path) -> Option<String> {
+    let meta = match std::fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(e) => {
+            if e.kind() != ErrorKind::NotFound {
+                tracing::warn!("Cannot read {}: {e}", path.display());
+            }
+            return None;
+        }
+    };
     if !meta.is_file() || meta.len() > MAX_DEFINITION_BYTES {
         return None;
     }
@@ -433,15 +451,15 @@ fn read_definition(path: &Path) -> Option<String> {
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
-struct Frontmatter {
-    name: Option<String>,
+pub(super) struct Frontmatter {
+    pub(super) name: Option<String>,
     description: Option<String>,
 }
 
 /// Reads `name` and `description` from a leading `---` YAML block (a UTF-8
 /// BOM before it is allowed). Handles plain (also multi-line), quoted and
 /// block (`>` / `|`) scalars; anything else is ignored.
-fn parse_frontmatter(text: &str) -> Frontmatter {
+pub(super) fn parse_frontmatter(text: &str) -> Frontmatter {
     let mut lines = text.trim_start_matches('\u{feff}').lines();
     if lines.next().map(str::trim) != Some("---") {
         return Frontmatter::default();

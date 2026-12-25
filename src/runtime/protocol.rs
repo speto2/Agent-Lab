@@ -1,15 +1,16 @@
 use chrono::{DateTime, Duration, Local, NaiveDate, TimeZone, Utc};
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt};
 use uuid::Uuid;
 
 use crate::model::{
-    AgentConfig, AgentStatus, AgyQuotaSnapshot, ClaudeDailyActivity, ClaudeRateLimitWindow,
-    ClaudeUsageSnapshot, DiscoveredMcp, Lab, LabGitStatus, McpStatus, ModelOption, PermissionMode,
-    Provider, QuotaBucket, QuotaGroup, StationKind, TurnUsage, WorkflowRun,
+    AgentConfig, AgentStatus, AgyQuotaSnapshot, CapabilityCatalog, CapabilityLimits,
+    ClaudeDailyActivity, ClaudeRateLimitWindow, ClaudeUsageSnapshot, DiscoveredMcp, Lab,
+    LabGitStatus, McpStatus, ModelOption, PermissionMode, Provider, QuotaBucket, QuotaGroup,
+    StationKind, TurnUsage, WorkflowRun,
 };
 use crate::runtime::browser::{is_browser_mcp_server, BrowserMcp};
 use crate::runtime::cdp::{BrowserConnectionStatus, BrowserTarget};
@@ -75,6 +76,7 @@ pub struct TurnRequest {
     /// (values below 100_000 are ignored).
     pub auto_compact_window: Option<u64>,
     pub browser_mcp: Option<BrowserMcp>,
+    pub capability_limits: Option<CapabilityLimits>,
 }
 
 impl TurnRequest {
@@ -223,6 +225,10 @@ pub enum RuntimeEvent {
         /// for a CLI list.
         scan_id: Option<u64>,
     },
+    CapabilitiesDiscovered {
+        found: CapabilityCatalog,
+        rule_mentions: Option<BTreeSet<String>>,
+    },
     AgyBrowserRegistered(Result<String, String>),
     BrowserTargets(Vec<BrowserTarget>),
     BrowserStatus(BrowserConnectionStatus),
@@ -262,6 +268,7 @@ pub enum ParsedStreamItem {
     ContextTokens(u64),
     /// Commands listed by a CLI `init` line.
     SlashCommands(Vec<crate::runtime::slash::SlashCommandInfo>),
+    Capabilities(CapabilityCatalog),
     FinalResult {
         text: Option<String>,
         session_id: Option<String>,
@@ -768,6 +775,10 @@ pub fn parse_stream_json_line(line: &str) -> Vec<ParsedStreamItem> {
                 let commands = crate::runtime::slash::commands_from_init(&v);
                 if !commands.is_empty() {
                     items.push(ParsedStreamItem::SlashCommands(commands));
+                }
+                let found = crate::runtime::capabilities::catalog_from_init(&v);
+                if !found.is_empty() {
+                    items.push(ParsedStreamItem::Capabilities(found));
                 }
             }
         }

@@ -80,6 +80,7 @@ fn bench() -> Bench {
         force_system_prompt: false,
         auto_compact_window: None,
         browser_mcp: None,
+        capability_limits: None,
     };
     Bench {
         runner: Arc::new(runner),

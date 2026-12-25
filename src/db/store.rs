@@ -1,5 +1,6 @@
 use chrono::{DateTime, Datelike, NaiveDate, TimeZone, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -8,9 +9,10 @@ use uuid::Uuid;
 
 use crate::model::{
     AgentConfig, AgentKind, AgentUsageStats, AvatarImage, AvatarShape, BehaviorPreset,
-    BrowserAccess, ChatMessage, EffortLevel, Lab, LabKind, LabLink, LinkKind, MemoryEntry,
-    MemorySource, MessageRole, PermissionMode, PresetKind, Provider, RunStatus, StepRun,
-    ToolCallRecord, Workflow, WorkflowRun, WorkflowStep, WorkflowTrigger,
+    BrowserAccess, CapabilityCatalog, CapabilityProfile, ChatMessage, EffortLevel, Lab, LabKind,
+    LabLink, LinkKind, MemoryEntry, MemorySource, MessageRole, PermissionMode, PresetKind,
+    Provider, RunStatus, Selection, StepRun, ToolCallRecord, Workflow, WorkflowRun, WorkflowStep,
+    WorkflowTrigger,
 };
 
 #[derive(Debug, Error)]
@@ -27,6 +29,16 @@ pub enum DbError {
 
 pub const AUTO_WATCH_DEFAULT_KEY: &str = "overseer.auto_watch_default";
 pub const LO_BACKFILL_PENDING_KEY: &str = "overseer.lo_backfill_pending";
+pub const CAPABILITY_CATALOG_KEY: &str = "claude_capability_catalog_json";
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct StoredSelections {
+    skills: Selection,
+    plugins: Selection,
+    subagents: Selection,
+    mcp_servers: Selection,
+}
 
 #[derive(Debug, Clone)]
 pub struct OverseerBootstrap {
@@ -157,6 +169,13 @@ impl Store {
                 finished_at TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_wf_runs_started ON workflow_runs(started_at DESC);
+
+            CREATE TABLE IF NOT EXISTS capability_profiles (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                selections_json TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
 
             CREATE TABLE IF NOT EXISTS app_settings (
                 key TEXT PRIMARY KEY,
@@ -426,7 +445,8 @@ impl Store {
         let mut stmt = conn.prepare(
             "SELECT id, lab_id, name, role, provider, model, permission_mode, effort,
                     system_prompt, extra_dirs_json, avatar_rgb_json, avatar_shape, session_id, created_at, kind,
-                    role_id, personality_id, memory_auto_prune, browser_access, avatar_image
+                    role_id, personality_id, memory_auto_prune, browser_access, avatar_image,
+                    capability_profile_id
              FROM agents ORDER BY created_at ASC",
         )?;
         let rows = stmt.query_map([], |row| {
@@ -450,6 +470,7 @@ impl Store {
             let memory_auto_prune: bool = row.get::<_, i64>(17).unwrap_or(1) != 0;
             let browser_access_s: String = row.get(18).unwrap_or_else(|_| "off".to_string());
             let avatar_image_bytes: Option<Vec<u8>> = row.get(19)?;
+            let capability_profile_id: Option<String> = row.get(20)?;
             let avatar_image = avatar_image_bytes
                 .filter(|b| !b.is_empty())
                 .map(AvatarImage::from_png);
@@ -482,6 +503,7 @@ impl Store {
                 kind: AgentKind::from_str_lossy(&kind_s),
                 memory_auto_prune,
                 browser_access: BrowserAccess::from_str_lossy(&browser_access_s),
+                capability_profile_id,
             })
         })?;
 
@@ -503,8 +525,9 @@ impl Store {
             "INSERT INTO agents (
                 id, lab_id, name, role, provider, model, permission_mode, effort,
                 system_prompt, extra_dirs_json, avatar_rgb_json, avatar_shape, session_id, created_at, kind,
-                role_id, personality_id, memory_auto_prune, browser_access, avatar_image
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
+                role_id, personality_id, memory_auto_prune, browser_access, avatar_image,
+                capability_profile_id
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)
              ON CONFLICT(id) DO UPDATE SET
                 lab_id=excluded.lab_id,
                 name=excluded.name,
@@ -523,7 +546,8 @@ impl Store {
                 personality_id=excluded.personality_id,
                 memory_auto_prune=excluded.memory_auto_prune,
                 browser_access=excluded.browser_access,
-                avatar_image=excluded.avatar_image",
+                avatar_image=excluded.avatar_image,
+                capability_profile_id=excluded.capability_profile_id",
             params![
                 agent.id.to_string(),
                 agent.lab_id.to_string(),
@@ -545,6 +569,7 @@ impl Store {
                 if agent.memory_auto_prune { 1i64 } else { 0i64 },
                 agent.browser_access.as_str(),
                 agent.avatar_image.as_ref().map(|img| img.png.as_ref()),
+                agent.capability_profile_id,
             ],
         )?;
         Ok(())
@@ -1153,6 +1178,104 @@ impl Store {
         Ok(())
     }
 
+    pub fn load_capability_profiles(&self) -> Result<Vec<CapabilityProfile>, DbError> {
+        let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
+        let mut stmt = conn.prepare(
+            "SELECT id, name, selections_json, created_at
+             FROM capability_profiles ORDER BY name COLLATE NOCASE ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let id: String = row.get(0)?;
+            let name: String = row.get(1)?;
+            let stored = row
+                .get::<_, String>(2)
+                .map_err(DbError::from)
+                .and_then(|json| Ok(serde_json::from_str::<StoredSelections>(&json)?));
+            let created_s: String = row.get(3)?;
+            let unreadable = stored.is_err();
+            let selections = stored.unwrap_or_else(|e| {
+                tracing::warn!(
+                    profile = %name,
+                    "Unreadable capability profile; its agents load everything: {e}"
+                );
+                StoredSelections::default()
+            });
+            Ok(CapabilityProfile {
+                id,
+                name,
+                skills: selections.skills,
+                plugins: selections.plugins,
+                subagents: selections.subagents,
+                mcp_servers: selections.mcp_servers,
+                created_at: DateTime::parse_from_rfc3339(&created_s)
+                    .map(|dt| dt.with_timezone(&Utc))
+                    .unwrap_or_else(|_| Utc::now()),
+                unreadable,
+            })
+        })?;
+        let mut profiles = Vec::new();
+        for row in rows {
+            profiles.push(row?);
+        }
+        Ok(profiles)
+    }
+
+    pub fn upsert_capability_profile(&self, profile: &CapabilityProfile) -> Result<(), DbError> {
+        if profile.unreadable {
+            return Err(DbError::Protected(
+                "The stored data of an unreadable profile is kept until it is replaced on purpose"
+                    .to_string(),
+            ));
+        }
+        let selections = serde_json::to_string(&StoredSelections {
+            skills: profile.skills.clone(),
+            plugins: profile.plugins.clone(),
+            subagents: profile.subagents.clone(),
+            mcp_servers: profile.mcp_servers.clone(),
+        })?;
+        let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
+        conn.execute(
+            "INSERT INTO capability_profiles (id, name, selections_json, created_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(id) DO UPDATE SET
+                name=excluded.name,
+                selections_json=excluded.selections_json",
+            params![
+                profile.id,
+                profile.name,
+                selections,
+                profile.created_at.to_rfc3339(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_capability_profile(&self, profile_id: &str) -> Result<(), DbError> {
+        let mut conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM capability_profiles WHERE id = ?1",
+            params![profile_id],
+        )?;
+        tx.execute(
+            "UPDATE agents SET capability_profile_id = NULL WHERE capability_profile_id = ?1",
+            params![profile_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn load_capability_catalog(&self) -> Result<CapabilityCatalog, DbError> {
+        match self.get_setting(CAPABILITY_CATALOG_KEY)? {
+            Some(raw) => Ok(serde_json::from_str(&raw)?),
+            None => Ok(CapabilityCatalog::default()),
+        }
+    }
+
+    pub fn save_capability_catalog(&self, catalog: &CapabilityCatalog) -> Result<(), DbError> {
+        self.set_setting(CAPABILITY_CATALOG_KEY, &serde_json::to_string(catalog)?)
+    }
+
     pub fn list_memories(&self, agent_id: Uuid) -> Result<Vec<MemoryEntry>, DbError> {
         let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
         let mut stmt = conn.prepare(
@@ -1566,6 +1689,17 @@ pub const MIGRATIONS: &[Migration] = &[
     },
     |c| add_column_if_missing(c, "agents", "browser_access", "TEXT NOT NULL DEFAULT 'off'"),
     |c| add_column_if_missing(c, "agents", "avatar_image", "BLOB"),
+    |c| {
+        c.execute_batch(
+            "CREATE TABLE IF NOT EXISTS capability_profiles (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                selections_json TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );",
+        )?;
+        add_column_if_missing(c, "agents", "capability_profile_id", "TEXT")
+    },
 ];
 
 fn read_user_version(conn: &Connection) -> rusqlite::Result<u32> {

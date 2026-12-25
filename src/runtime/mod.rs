@@ -1,5 +1,6 @@
 pub mod agy;
 pub mod browser;
+pub mod capabilities;
 pub mod cdp;
 pub mod claude;
 pub mod manager;

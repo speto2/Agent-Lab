@@ -1,5 +1,6 @@
 pub mod agent;
 pub mod avatar;
+pub mod capability;
 pub mod chat;
 pub mod lab;
 pub mod memory;
@@ -9,6 +10,7 @@ pub mod workflow;
 
 pub use agent::*;
 pub use avatar::*;
+pub use capability::*;
 pub use chat::*;
 pub use lab::*;
 pub use memory::*;

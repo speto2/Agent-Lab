@@ -1368,3 +1368,249 @@ fn wrong_typed_avatar_image_column_surfaces_error_instead_of_none() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn names(list: &[&str]) -> std::collections::BTreeSet<String> {
+    list.iter().map(|s| s.to_string()).collect()
+}
+
+#[test]
+fn v11_database_gains_capability_profiles_and_keeps_its_agents() {
+    use rusqlite::Connection;
+
+    let dir = std::env::temp_dir().join(format!("agent-lab-v11-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("agent_lab.db");
+    let lab = Lab::new("Profile Lab", PathBuf::from("/tmp/plab"), [0.0, 0.0]);
+    let legacy_id = uuid::Uuid::new_v4();
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE agents (
+                id TEXT PRIMARY KEY,
+                lab_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                role TEXT NOT NULL,
+                provider TEXT NOT NULL,
+                model TEXT,
+                permission_mode TEXT NOT NULL,
+                effort TEXT,
+                system_prompt TEXT NOT NULL,
+                extra_dirs_json TEXT NOT NULL,
+                avatar_rgb_json TEXT NOT NULL,
+                avatar_shape TEXT NOT NULL,
+                session_id TEXT,
+                created_at TEXT NOT NULL,
+                kind TEXT NOT NULL DEFAULT 'worker',
+                role_id TEXT,
+                personality_id TEXT,
+                memory_auto_prune INTEGER NOT NULL DEFAULT 1,
+                browser_access TEXT NOT NULL DEFAULT 'off',
+                avatar_image BLOB
+            );
+            PRAGMA user_version = 11;",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO agents (
+                id, lab_id, name, role, provider, model, permission_mode, effort,
+                system_prompt, extra_dirs_json, avatar_rgb_json, avatar_shape,
+                session_id, created_at
+             ) VALUES (?1, ?2, 'Legacy', 'Worker', 'claude', NULL, 'accept_edits', NULL,
+                       '', '[]', '[96,165,250]', '\"Circle\"', NULL, '2026-12-01T00:00:00Z')",
+            rusqlite::params![legacy_id.to_string(), lab.id.to_string()],
+        )
+        .unwrap();
+    }
+
+    let store = Store::open(&db_path).unwrap();
+    assert_eq!(
+        store.schema_version().unwrap() as usize,
+        agent_lab::db::MIGRATIONS.len()
+    );
+    assert!(store.load_capability_profiles().unwrap().is_empty());
+    let loaded = store.load_all_agents().unwrap();
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0].id, legacy_id);
+    assert_eq!(loaded[0].capability_profile_id, None);
+
+    let mut lean = loaded[0].clone();
+    lean.capability_profile_id = Some("profile:x".to_string());
+    store.upsert_agent(&lean).unwrap();
+    assert_eq!(store.load_all_agents().unwrap()[0], lean);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn capability_profiles_round_trip_and_update_in_place() {
+    use agent_lab::model::{CapabilityProfile, Selection};
+
+    let store = Store::open_in_memory().unwrap();
+    let mut profile = CapabilityProfile {
+        skills: Selection::Only(names(&["caveman"])),
+        subagents: Selection::Only(names(&[])),
+        mcp_servers: Selection::Only(names(&["claude.ai Gmail", "context7"])),
+        ..CapabilityProfile::new("Lean")
+    };
+    store.upsert_capability_profile(&profile).unwrap();
+    assert_eq!(
+        store.load_capability_profiles().unwrap(),
+        vec![profile.clone()]
+    );
+
+    profile.name = "Leaner".to_string();
+    profile.plugins = Selection::Only(names(&["ecc@ecc"]));
+    store.upsert_capability_profile(&profile).unwrap();
+    assert_eq!(store.load_capability_profiles().unwrap(), vec![profile]);
+}
+
+#[test]
+fn deleting_a_capability_profile_puts_its_agents_back_on_full() {
+    use agent_lab::model::CapabilityProfile;
+
+    let store = Store::open_in_memory().unwrap();
+    let (gone, kept) = (
+        CapabilityProfile::new("Gone"),
+        CapabilityProfile::new("Kept"),
+    );
+    store.upsert_capability_profile(&gone).unwrap();
+    store.upsert_capability_profile(&kept).unwrap();
+    let lab = Lab::new("Lab", PathBuf::from("/tmp/plab"), [0.0, 0.0]);
+    store.upsert_lab(&lab).unwrap();
+    for (name, profile) in [("A", &gone), ("B", &kept)] {
+        let mut agent = AgentConfig::new(lab.id, name, "Worker", Provider::Claude);
+        agent.capability_profile_id = Some(profile.id.clone());
+        store.upsert_agent(&agent).unwrap();
+    }
+
+    store.delete_capability_profile(&gone.id).unwrap();
+
+    assert_eq!(
+        store.load_capability_profiles().unwrap(),
+        vec![kept.clone()]
+    );
+    let profile_of = |name: &str| {
+        let agents = store.load_all_agents().unwrap();
+        let agent = agents.into_iter().find(|a| a.name == name).unwrap();
+        agent.capability_profile_id
+    };
+    assert_eq!(profile_of("A"), None);
+    assert_eq!(profile_of("B"), Some(kept.id));
+}
+
+#[test]
+fn unreadable_profile_selections_load_as_full() {
+    use agent_lab::model::{CapabilityProfile, Selection};
+    use rusqlite::Connection;
+
+    let dir = std::env::temp_dir().join(format!("agent-lab-badsel-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("agent_lab.db");
+    let store = Store::open(&db_path).unwrap();
+    let profile = CapabilityProfile {
+        skills: Selection::Only(names(&["caveman"])),
+        ..CapabilityProfile::new("Broken")
+    };
+    store.upsert_capability_profile(&profile).unwrap();
+    Connection::open(&db_path)
+        .unwrap()
+        .execute(
+            "UPDATE capability_profiles SET selections_json = '{oops'",
+            [],
+        )
+        .unwrap();
+
+    let loaded = store.load_capability_profiles().unwrap();
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0].name, "Broken");
+    for selection in [
+        &loaded[0].skills,
+        &loaded[0].plugins,
+        &loaded[0].subagents,
+        &loaded[0].mcp_servers,
+    ] {
+        assert_eq!(selection, &Selection::All);
+    }
+    assert!(loaded[0].unreadable);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn unreadable_profile_data_is_kept_until_it_is_replaced_on_purpose() {
+    use agent_lab::model::{CapabilityProfile, Selection};
+    use rusqlite::{types::Value, Connection};
+
+    let dir = std::env::temp_dir().join(format!("agent-lab-keepsel-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("agent_lab.db");
+    let store = Store::open(&db_path).unwrap();
+    let other = Connection::open(&db_path).unwrap();
+    let good = CapabilityProfile::new("Good");
+    store.upsert_capability_profile(&good).unwrap();
+    let stored = |id: &str| -> Value {
+        other
+            .query_row(
+                "SELECT selections_json FROM capability_profiles WHERE id = ?1",
+                [id],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+
+    for broken in [Value::Text("{oops".into()), Value::Blob(vec![0xff, 0x00])] {
+        let profile = CapabilityProfile::new("Broken");
+        store.upsert_capability_profile(&profile).unwrap();
+        other
+            .execute(
+                "UPDATE capability_profiles SET selections_json = ?1 WHERE id = ?2",
+                rusqlite::params![broken, profile.id],
+            )
+            .unwrap();
+
+        let loaded = store.load_capability_profiles().unwrap();
+        let unreadable: Vec<&str> = loaded
+            .iter()
+            .filter(|p| p.unreadable)
+            .map(|p| p.name.as_str())
+            .collect();
+        assert_eq!(unreadable, ["Broken"]);
+
+        let mut draft = loaded.into_iter().find(|p| p.unreadable).unwrap();
+        draft.skills = Selection::Only(names(&["caveman"]));
+        let refused = store.upsert_capability_profile(&draft);
+        assert!(matches!(refused, Err(DbError::Protected(_))), "{refused:?}");
+        assert_eq!(stored(&profile.id), broken);
+
+        draft.unreadable = false;
+        store.upsert_capability_profile(&draft).unwrap();
+        assert!(store.load_capability_profiles().unwrap().contains(&draft));
+        store.delete_capability_profile(&draft.id).unwrap();
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_capability_catalog_round_trips_and_a_broken_one_is_an_error() {
+    use agent_lab::db::CAPABILITY_CATALOG_KEY;
+    use agent_lab::model::CapabilityCatalog;
+
+    let store = Store::open_in_memory().unwrap();
+    assert_eq!(
+        store.load_capability_catalog().unwrap(),
+        CapabilityCatalog::default()
+    );
+    let catalog = CapabilityCatalog {
+        skills: names(&["caveman"]),
+        plugins: names(&["ecc@ecc"]),
+        subagents: names(&["git-preflight"]),
+        mcp_servers: names(&["claude.ai Gmail"]),
+        rule_referenced: names(&["caveman"]),
+    };
+    store.save_capability_catalog(&catalog).unwrap();
+    assert_eq!(store.load_capability_catalog().unwrap(), catalog);
+
+    store.set_setting(CAPABILITY_CATALOG_KEY, "{oops").unwrap();
+    assert!(store.load_capability_catalog().is_err());
+}
