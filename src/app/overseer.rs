@@ -38,6 +38,7 @@ impl AgentLabApp {
             auto_watch_default: &mut self.auto_watch_default,
             theme: &mut self.theme_config,
             custom_presets: &self.custom_presets,
+            profiles: &self.capabilities.profiles,
         };
         f(&mut world, &mut self.dispatch_guard)
     }
@@ -248,6 +249,7 @@ impl AgentLabApp {
             theme_name: &self.theme_config.preset_name,
             auto_watch_default: self.auto_watch_default,
             custom_presets: &self.custom_presets,
+            profiles: &self.capabilities.profiles,
             memory: self.memories_for(agent.id),
             memory_auto_prune: agent.memory_auto_prune,
         };

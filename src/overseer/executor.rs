@@ -12,9 +12,9 @@ use uuid::Uuid;
 
 use crate::db::Store;
 use crate::model::{
-    find_preset, AgentConfig, AgentKind, AgentStatus, BehaviorPreset, EffortLevel, Lab, LabLink,
-    LinkKind, MemorySource, PermissionMode, PresetKind, Provider, Workflow, WorkflowStep,
-    WorkflowTrigger,
+    find_preset, AgentConfig, AgentKind, AgentStatus, BehaviorPreset, CapabilityProfile,
+    EffortLevel, Lab, LabLink, LinkKind, MemorySource, PermissionMode, PresetKind, Provider,
+    Workflow, WorkflowStep, WorkflowTrigger,
 };
 use crate::overseer::actions::{parse_actions, OverseerAction, TriggerSpec};
 use crate::overseer::guard::DispatchGuard;
@@ -41,6 +41,7 @@ pub struct OverseerWorld<'a> {
     pub theme: &'a mut ThemeConfig,
     /// User-created Role & Personality presets (built-ins are always available).
     pub custom_presets: &'a [BehaviorPreset],
+    pub profiles: &'a [CapabilityProfile],
 }
 
 /// What happened to one action.
@@ -309,6 +310,48 @@ fn parse_effort(s: &str) -> Result<EffortLevel, String> {
         .ok_or_else(|| format!("unknown effort \"{s}\" (low, medium, high, xhigh, max)"))
 }
 
+fn parse_profile(
+    key: &str,
+    provider: Provider,
+    profiles: &[CapabilityProfile],
+) -> Result<Option<String>, String> {
+    let key = key.trim();
+    if key.is_empty() {
+        return Ok(None);
+    }
+    if provider != Provider::Claude {
+        return Err("profiles only work for claude agents".to_string());
+    }
+    if let Some(profile) = profiles.iter().find(|p| p.id == key) {
+        return Ok(Some(profile.id.clone()));
+    }
+    let quoted = |items: Vec<&str>| {
+        let items: Vec<String> = items.iter().map(|item| format!("\"{item}\"")).collect();
+        items.join(", ")
+    };
+    let exact: Vec<&CapabilityProfile> = profiles.iter().filter(|p| p.name == key).collect();
+    let hits = if exact.is_empty() {
+        let same = |p: &&CapabilityProfile| p.name.eq_ignore_ascii_case(key);
+        profiles.iter().filter(same).collect()
+    } else {
+        exact
+    };
+    match hits[..] {
+        [profile] => Ok(Some(profile.id.clone())),
+        [] if profiles.is_empty() => Err(format!(
+            "unknown profile \"{key}\" (no profiles exist; use \"\" for Full)"
+        )),
+        [] => Err(format!(
+            "unknown profile \"{key}\" (use \"\" for Full, or one of: {})",
+            quoted(profiles.iter().map(|p| p.name.as_str()).collect())
+        )),
+        _ => Err(format!(
+            "profile \"{key}\" is ambiguous; use its id: {}",
+            quoted(hits.iter().map(|p| p.id.as_str()).collect())
+        )),
+    }
+}
+
 fn non_empty<'s>(s: &'s str, what: &str) -> Result<&'s str, String> {
     let t = s.trim();
     if t.is_empty() {
@@ -470,6 +513,7 @@ fn run(
             permission_mode,
             effort,
             system_prompt,
+            profile,
         } => {
             let li = standard_lab_idx(world, lab)?;
             let provider = match provider {
@@ -498,6 +542,9 @@ fn run(
             if let Some(s) = system_prompt {
                 agent.system_prompt = s.clone();
             }
+            if let Some(p) = profile {
+                agent.capability_profile_id = parse_profile(p, provider, world.profiles)?;
+            }
             if agent.permission_mode.is_elevated() && !approved {
                 return Ok(Step::Pending(format!(
                     "creates \"{}\" with permission mode bypass",
@@ -521,6 +568,7 @@ fn run(
             permission_mode,
             effort,
             system_prompt,
+            profile,
         } => {
             let ai = agent_idx(world, agent)?;
             let existing = world.agents[ai].clone();
@@ -533,6 +581,9 @@ fn run(
                 }
                 if permission_mode.is_some() {
                     return Err("Lab Overseers cannot change permission modes".to_string());
+                }
+                if profile.is_some() {
+                    return Err("Lab Overseers cannot change capability profiles".to_string());
                 }
             }
             let mut updated = existing.clone();
@@ -559,6 +610,9 @@ fn run(
             }
             if let Some(s) = system_prompt {
                 updated.system_prompt = s.clone();
+            }
+            if let Some(p) = profile {
+                updated.capability_profile_id = parse_profile(p, updated.provider, world.profiles)?;
             }
             // Same merge as a Config-tab save, with the live agent as baseline
             // so a permission change here is applied, not dropped.
