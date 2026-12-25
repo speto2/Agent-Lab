@@ -3,7 +3,7 @@ type: object
 cluster: agents
 universe: live
 status: verified
-verified_date: 2026-12-21
+verified_date: 2026-12-25
 verified_ref: working-tree
 description: Agent identity/config, provider/permission enums, live AgentStatus, and 2D AgentSimState
 entity: src/model/agent.rs
@@ -25,7 +25,8 @@ Persisting only `AgentConfig` keeps SQLite clean across restarts while allowing 
 - `EffortLevel`: `Low | Medium | High | XHigh | Max` (`src/model/agent.rs`).
 - `AvatarShape`: `Circle | Hexagon | Diamond | RoundedSquare` (`src/model/agent.rs`).
 - `AvatarImage` / `AvatarImageError` (`src/model/avatar.rs`): normalized 256×256 RGBA PNG (`Arc<[u8]>`) plus in-memory FNV-1a `key: u64` for texture caching; `AvatarImage::import` enforces file size (`MAX_AVATAR_FILE_BYTES = 20 MiB`), PNG/JPEG format sniffing, dimension/decode limits (`MAX_AVATAR_SOURCE_SIDE = 8192`, `MAX_AVATAR_DECODE_BYTES = 256 MiB`), EXIF orientation, and center-square cropping.
-- `AgentConfig`: `id`, `lab_id`, `name`, `role`, `role_id: Option<String>`, `personality_id: Option<String>`, `provider`, `model: Option<String>`, `permission_mode`, `effort: Option<EffortLevel>`, `system_prompt`, `extra_dirs`, `avatar_color`, `avatar_shape`, `avatar_image: Option<AvatarImage>` (`#[serde(skip)]`, migration v11), `session_id: Option<String>` (CLI resume handle), `created_at`, `kind`, `memory_auto_prune: bool` (migration v8, `#[serde(default = "default_true")]`; controls 45-day automatic expiry of unlocked memories for overseers), `browser_access: BrowserAccess` (migration v10, `#[serde(default)]`).
+- `AgentConfig`: `id`, `lab_id`, `name`, `role`, `role_id: Option<String>`, `personality_id: Option<String>`, `provider`, `model: Option<String>`, `permission_mode`, `effort: Option<EffortLevel>`, `system_prompt`, `extra_dirs`, `avatar_color`, `avatar_shape`, `avatar_image: Option<AvatarImage>` (`#[serde(skip)]`, migration v11), `session_id: Option<String>` (CLI resume handle), `created_at`, `kind`, `memory_auto_prune: bool` (migration v8, `#[serde(default = "default_true")]`; controls 45-day automatic expiry of unlocked memories for overseers), `browser_access: BrowserAccess` (migration v10, `#[serde(default)]`), `capability_profile_id: Option<String>` (migration v12, `#[serde(default)]`; `None` = Full, everything loads).
+- Capability profiles (`src/model/capability.rs`, [ADR 0009](../../../docs/adr/0009-capability-profiles.md)): what a Claude agent may load. `CapabilityProfile` has one `Selection` (`All | Only(names)`) each for skills, plugins, sub-agents and MCP servers. `CapabilityCatalog` is every name known to exist and only grows. `CapabilityProfile::limits` returns the catalog minus the selection as `CapabilityLimits`, so an unknown name still loads. `labbrowser`, plugin skills and plugin MCP servers are never limited by name. `CapabilityState::limits_for(agent)` is the one lookup for a turn: `None` for `agy`, for no profile and for a deleted profile.
 - `BehaviorPreset` / `PresetKind` (`src/model/preset.rs`): 8 built-in Roles (`Researcher`, `Engineer`, `Reviewer`, `Architect`, `Debugger`, `QA / Tester`, `Technical Writer`, `Coordinator`) and 8 built-in Personalities (`Strict`, `Analytical`, `Creative`, `Pragmatic`, `Concise`, `Mentor`, `Skeptical`, `Proactive`), plus user-created custom presets persisted in SQLite `agent_presets`. Always composed into `effective_system_prompt` (and `active_behavior_reminder` for resumed `agy` turns). Overseers default to `role:coordinator` + `personality:analytical`.
 - `AgentKind`: `Worker | LabOverseer | EnvOverseer` (`src/model/agent.rs`), stored as plain text `worker|lab_overseer|env_overseer` (migration v5); `AgentConfig.kind` has `#[serde(default)]` (`src/model/agent.rs`). Constructors `new_lab_overseer` / `new_env_overseer` (`src/model/agent.rs`) default to `PermissionMode::Plan`. `merge_saved_agent` (`src/app.rs`) always keeps the live `kind`, keeps an overseer's `lab_id`, and never moves an agent into the Command Lab. Add Agent always creates a `Worker`. The EO cannot be deleted (`Store::delete_agent` -> `DbError::Protected`); deleting an LO is allowed and it is not re-created (see [sqlite-store.md](../runtime/sqlite-store.md) backfill rule).
 - `AgentStatus` (`src/model/agent.rs`): `Idle`, `Thinking`, `RunningTool { tool_name, summary, target_station }`, `NeedsApproval { reason, pending_prompt }`, `Error(String)`. `target_station()` drives where the avatar walks; `attention(pending_actions)` maps user-attention states (`NeedsApproval`, `Error`, or `Idle` with pending overseer actions) to `Option<AgentAttention>` (`NeedsApproval | Error | PendingActions(usize)` with `pill_label()`), returning `None` while busy.
@@ -54,5 +55,5 @@ Persisting only `AgentConfig` keeps SQLite clean across restarts while allowing 
 
 ## See
 
-- Source: [src/model/agent.rs](../../../src/model/agent.rs), [src/model/avatar.rs](../../../src/model/avatar.rs)
+- Source: [src/model/agent.rs](../../../src/model/agent.rs), [src/model/avatar.rs](../../../src/model/avatar.rs), [src/model/capability.rs](../../../src/model/capability.rs)
 - Tests: [tests/db_store.rs](../../../tests/db_store.rs)
