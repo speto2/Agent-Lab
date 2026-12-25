@@ -62,6 +62,8 @@ pub enum OverseerAction {
         effort: Option<String>,
         #[serde(default)]
         system_prompt: Option<String>,
+        #[serde(default)]
+        profile: Option<String>,
     },
     EditAgent {
         agent: String,
@@ -81,6 +83,8 @@ pub enum OverseerAction {
         effort: Option<String>,
         #[serde(default)]
         system_prompt: Option<String>,
+        #[serde(default)]
+        profile: Option<String>,
     },
     DeleteAgent {
         agent: String,

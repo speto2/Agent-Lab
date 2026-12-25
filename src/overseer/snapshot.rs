@@ -6,8 +6,8 @@ use std::fmt::Write;
 use uuid::Uuid;
 
 use crate::model::{
-    find_preset_by_id, AgentConfig, AgentStatus, BehaviorPreset, ChatMessage, Lab, LabLink,
-    MemoryEntry, MessageRole, PresetKind, Workflow,
+    find_preset_by_id, AgentConfig, AgentStatus, BehaviorPreset, CapabilityProfile, ChatMessage,
+    Lab, LabLink, MemoryEntry, MessageRole, PresetKind, Provider, Workflow,
 };
 use crate::overseer::memory::render_for_snapshot;
 
@@ -30,6 +30,7 @@ pub struct SnapshotInput<'a> {
     pub auto_watch_default: bool,
     /// User-created Role & Personality presets for resolving labels.
     pub custom_presets: &'a [BehaviorPreset],
+    pub profiles: &'a [CapabilityProfile],
     /// The overseer's stored memory entries (keyed by agent in SQLite).
     pub memory: &'a [MemoryEntry],
     /// Whether automatic TTL expiry is enabled for this overseer.
@@ -101,6 +102,12 @@ fn write_agent(out: &mut String, input: &SnapshotInput<'_>, a: &AgentConfig, las
             let _ = write!(out, " personality=\"{}\"", one_line(&preset.name, 40));
         }
     }
+    if let Some(pid) = a.capability_profile_id.as_deref() {
+        let profile = input.profiles.iter().find(|p| p.id == pid);
+        if let Some(profile) = profile.filter(|_| a.provider == Provider::Claude) {
+            let _ = write!(out, " profile=\"{}\"", one_line(&profile.name, 40));
+        }
+    }
     if let Some(m) = a.model.as_deref().filter(|m| !m.is_empty()) {
         let _ = write!(out, " model={m}");
     }
@@ -144,6 +151,14 @@ fn write_custom_presets(out: &mut String, custom_presets: &[BehaviorPreset]) {
     if !personalities.is_empty() {
         let _ = writeln!(out, "Custom personalities: {}", personalities.join(", "));
     }
+}
+
+fn write_profiles(out: &mut String, profiles: &[CapabilityProfile]) {
+    if profiles.is_empty() {
+        return;
+    }
+    let names: Vec<String> = profiles.iter().map(|p| format!("\"{}\"", p.name)).collect();
+    let _ = writeln!(out, "Profiles: {}", names.join(", "));
 }
 
 fn write_memory(out: &mut String, memory: &[MemoryEntry], auto_prune: bool) {
@@ -236,6 +251,7 @@ pub fn build_env_snapshot(input: &SnapshotInput<'_>) -> String {
         on_off(input.auto_watch_default)
     );
     write_custom_presets(&mut out, input.custom_presets);
+    write_profiles(&mut out, input.profiles);
     cap_snapshot(out)
 }
 

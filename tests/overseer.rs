@@ -1,8 +1,8 @@
 //! Overseer: knowledge pack, snapshots, action protocol, executor and auto-watch.
 
 use agent_lab::model::{
-    AgentConfig, AgentStatus, ChatMessage, Lab, LabLink, LinkKind, MemoryEntry, MemorySource,
-    MessageRole, Provider, Workflow,
+    AgentConfig, AgentStatus, CapabilityProfile, ChatMessage, Lab, LabLink, LinkKind, MemoryEntry,
+    MemorySource, MessageRole, Provider, Workflow,
 };
 use agent_lab::overseer::knowledge::{
     compose_overseer_prompt, effective_system_prompt, worker_reminder, write_command_lab_files,
@@ -23,6 +23,7 @@ struct World {
     workflows: Vec<Workflow>,
     messages: HashMap<Uuid, Vec<ChatMessage>>,
     memory: Vec<MemoryEntry>,
+    profiles: Vec<CapabilityProfile>,
 }
 
 impl World {
@@ -38,6 +39,7 @@ impl World {
             theme_name: "Phosphor CRT",
             auto_watch_default: true,
             custom_presets: &[],
+            profiles: &self.profiles,
             memory: &self.memory,
             memory_auto_prune: true,
         }
@@ -86,6 +88,7 @@ fn world() -> World {
             created_at: now,
             updated_at: now,
         }],
+        profiles: Vec::new(),
     }
 }
 
@@ -341,6 +344,7 @@ struct Fx {
     scheduler: bool,
     auto_watch: bool,
     theme: ThemeConfig,
+    profiles: Vec<CapabilityProfile>,
     root: PathBuf,
     guard: DispatchGuard,
 }
@@ -373,6 +377,7 @@ impl Fx {
             scheduler: false,
             auto_watch: true,
             theme: ThemeConfig::default(),
+            profiles: Vec::new(),
             root: root.join("overseer"),
             guard: DispatchGuard::default(),
             store,
@@ -393,6 +398,7 @@ impl Fx {
                 auto_watch_default: &mut self.auto_watch,
                 theme: &mut self.theme,
                 custom_presets: &[],
+                profiles: &self.profiles,
             },
             &mut self.guard,
         )
@@ -561,6 +567,7 @@ fn lab_overseer_scope_is_enforced() {
         r#"{"action":"SendTask","target":"Designer","prompt":"hi"}"#,
         r#"{"action":"EditAgent","agent":"Designer","name":"Y"}"#,
         r#"{"action":"EditAgent","agent":"Builder","permission_mode":"auto"}"#,
+        r#"{"action":"EditAgent","agent":"Builder","profile":""}"#,
         r#"{"action":"DeleteAgent","agent":"Builder"}"#,
     ] {
         let (o, e) = fx.run(lo, json);
@@ -1373,6 +1380,7 @@ fn overseer_actions_and_snapshots_support_role_and_personality_presets() {
         theme_name: "Observatory Void",
         auto_watch_default: true,
         custom_presets: &[],
+        profiles: &[],
         memory: &[],
         memory_auto_prune: true,
     });
@@ -1426,4 +1434,187 @@ fn agy_worker_reports_to_agy_lab_overseer_and_pre_tool_blocks_are_skipped() {
             if *from == worker_id && *to == lo_id && summary == "Parser fixed by agy worker"
     )));
     let _ = std::fs::remove_dir_all(fx.root.parent().unwrap());
+}
+
+fn with_profiles(names: &[&str]) -> Fx {
+    let mut fx = Fx::new();
+    for name in names {
+        let profile = CapabilityProfile::new(*name);
+        fx.store.upsert_capability_profile(&profile).unwrap();
+        fx.profiles.push(profile);
+    }
+    fx
+}
+
+fn profile_of(fx: &Fx, agent: &str) -> Option<String> {
+    let live = fx.agents.iter().find(|a| a.name == agent).unwrap();
+    let stored = fx.store.load_all_agents().unwrap();
+    let stored = stored.iter().find(|a| a.id == live.id).unwrap();
+    assert_eq!(stored.capability_profile_id, live.capability_profile_id);
+    live.capability_profile_id.clone()
+}
+
+fn reason(outcome: &ActionOutcome) -> &str {
+    match outcome {
+        ActionOutcome::Rejected(reason) => reason,
+        other => panic!("not rejected: {other:?}"),
+    }
+}
+
+#[test]
+fn environment_overseer_creates_and_edits_agents_with_a_profile() {
+    let mut fx = with_profiles(&["Lean", "Docs"]);
+    let eo = fx.eo();
+    let (lean, docs) = (fx.profiles[0].id.clone(), fx.profiles[1].id.clone());
+
+    let (o, _) = fx.run(
+        eo,
+        r#"{"action":"CreateAgent","lab":"Backend","name":"Scout","profile":"lean"}"#,
+    );
+    assert!(matches!(o, ActionOutcome::Applied(_)), "{o:?}");
+    assert_eq!(profile_of(&fx, "Scout"), Some(lean.clone()));
+
+    let by_id = format!(r#"{{"action":"EditAgent","agent":"Scout","profile":"{docs}"}}"#);
+    let (o, _) = fx.run(eo, &by_id);
+    assert!(matches!(o, ActionOutcome::Applied(_)), "{o:?}");
+    assert_eq!(profile_of(&fx, "Scout"), Some(docs.clone()));
+
+    let (o, _) = fx.run(
+        eo,
+        r#"{"action":"EditAgent","agent":"Scout","effort":"high"}"#,
+    );
+    assert!(matches!(o, ActionOutcome::Applied(_)), "{o:?}");
+    assert_eq!(profile_of(&fx, "Scout"), Some(docs));
+
+    let (o, _) = fx.run(eo, r#"{"action":"EditAgent","agent":"Scout","profile":""}"#);
+    assert!(matches!(o, ActionOutcome::Applied(_)), "{o:?}");
+    assert_eq!(profile_of(&fx, "Scout"), None);
+}
+
+#[test]
+fn an_unknown_profile_is_rejected_with_the_valid_names() {
+    let mut fx = with_profiles(&["Lean", "Docs"]);
+    let eo = fx.eo();
+    for json in [
+        r#"{"action":"CreateAgent","lab":"Backend","name":"Scout","profile":"Tiny"}"#,
+        r#"{"action":"EditAgent","agent":"Builder","profile":"Tiny"}"#,
+    ] {
+        let (o, _) = fx.run(eo, json);
+        for part in ["\"Tiny\"", "\"Lean\"", "\"Docs\""] {
+            assert!(reason(&o).contains(part), "{o:?}");
+        }
+    }
+    assert!(!fx.agents.iter().any(|a| a.name == "Scout"));
+    assert_eq!(profile_of(&fx, "Builder"), None);
+}
+
+#[test]
+fn a_profile_name_used_twice_needs_the_id() {
+    let mut fx = with_profiles(&["Lean", "Lean"]);
+    let eo = fx.eo();
+    let (o, _) = fx.run(
+        eo,
+        r#"{"action":"EditAgent","agent":"Builder","profile":"Lean"}"#,
+    );
+    assert!(reason(&o).contains("ambiguous"), "{o:?}");
+    for profile in &fx.profiles {
+        assert!(reason(&o).contains(&profile.id), "{o:?}");
+    }
+}
+
+#[test]
+fn a_profile_is_refused_for_an_agy_agent() {
+    let mut fx = with_profiles(&["Lean"]);
+    let eo = fx.eo();
+    for json in [
+        r#"{"action":"CreateAgent","lab":"Backend","name":"Scout","provider":"agy","profile":"Lean"}"#,
+        r#"{"action":"EditAgent","agent":"Designer","profile":"Lean"}"#,
+        r#"{"action":"EditAgent","agent":"Builder","provider":"agy","profile":"Lean"}"#,
+    ] {
+        let (o, _) = fx.run(eo, json);
+        assert!(reason(&o).contains("claude"), "{json} -> {o:?}");
+    }
+    let (o, _) = fx.run(
+        eo,
+        r#"{"action":"EditAgent","agent":"Designer","provider":"claude","profile":"Lean"}"#,
+    );
+    assert!(matches!(o, ActionOutcome::Applied(_)), "{o:?}");
+}
+
+#[test]
+fn a_lab_overseer_cannot_change_a_profile() {
+    let mut fx = with_profiles(&["Lean"]);
+    let (eo, lo) = (fx.eo(), fx.lo("Backend"));
+    let lean = fx.profiles[0].id.clone();
+    fx.run(
+        eo,
+        r#"{"action":"EditAgent","agent":"Builder","profile":"Lean"}"#,
+    );
+    for profile in ["", "Lean", "Tiny"] {
+        let json = format!(
+            r#"{{"action":"EditAgent","agent":"Builder","name":"X","profile":"{profile}"}}"#
+        );
+        let (o, effects) = fx.run(lo, &json);
+        assert_eq!(
+            reason(&o),
+            "Lab Overseers cannot change capability profiles",
+            "{profile:?}"
+        );
+        assert!(effects.is_empty());
+    }
+    assert_eq!(profile_of(&fx, "Builder"), Some(lean));
+}
+
+#[test]
+fn snapshots_show_profiles_and_only_the_environment_overseer_sees_the_list() {
+    let mut w = world();
+    let backend = w.labs[1].id;
+    assert!(!build_env_snapshot(&w.input()).contains("rofile"));
+
+    w.profiles = vec![
+        CapabilityProfile::new("Lean"),
+        CapabilityProfile::new("Docs"),
+    ];
+    for agent in &mut w.agents[2..] {
+        agent.capability_profile_id = Some(w.profiles[0].id.clone());
+    }
+    let env = build_env_snapshot(&w.input());
+    let lab = build_lab_snapshot(backend, &w.input());
+    let line = |snapshot: &str, name: &str| {
+        let start = format!("  - {name} ");
+        let line = snapshot.lines().find(|l| l.starts_with(&start));
+        line.expect("agent line").to_string()
+    };
+    assert!(line(&env, "Builder").contains(" profile=\"Lean\""), "{env}");
+    assert!(line(&lab, "Builder").contains(" profile=\"Lean\""), "{lab}");
+    assert!(!line(&env, "Designer").contains("profile="), "{env}");
+    assert!(env.contains("Profiles: \"Lean\", \"Docs\"\n"), "{env}");
+    assert!(!lab.contains("Docs"), "{lab}");
+}
+
+#[test]
+fn many_profiles_do_not_break_the_snapshot_limit() {
+    let mut w = world();
+    w.profiles = (0..500)
+        .map(|i| CapabilityProfile::new(format!("Profile number {i} with a long name")))
+        .collect();
+    let snapshot = build_env_snapshot(&w.input());
+    assert!(snapshot.len() <= SNAPSHOT_MAX_BYTES);
+    assert!(snapshot.ends_with(TRUNCATION_MARKER));
+    assert!(snapshot.contains("Auto-watch default: on"), "{snapshot}");
+}
+
+#[test]
+fn the_action_schema_documents_the_profile_field() {
+    use agent_lab::overseer::knowledge::ACTIONS_SCHEMA;
+    let row = |action: &str| {
+        let start = format!("| `{action}` |");
+        ACTIONS_SCHEMA
+            .lines()
+            .find(|l| l.starts_with(&start))
+            .unwrap()
+    };
+    assert!(row("CreateAgent").contains("`profile`?"));
+    assert!(row("EditAgent").contains("`profile`?"));
+    assert!(row("EditAgent").contains("no `permission_mode` or `profile`"));
 }

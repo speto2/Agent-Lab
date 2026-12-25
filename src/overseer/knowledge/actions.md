@@ -18,15 +18,16 @@ are `"Researcher"`, `"Engineer"`, `"Reviewer"`, `"Architect"`, `"Debugger"`,
 listed in the snapshot). Built-in `personality` presets are `"Strict"`,
 `"Analytical"`, `"Creative"`, `"Pragmatic"`, `"Concise"`, `"Mentor"`,
 `"Skeptical"`, `"Proactive"` (plus any custom personalities listed in the
-snapshot). Optional fields can be left out.
+snapshot). `profile` limits what a `claude` agent loads: a name from `Profiles`
+in the snapshot, or `""` for everything. Optional fields can be left out.
 
 | Action | Fields | Who |
 |---|---|---|
 | `CreateLab` | `name`, `root_path` (existing absolute folder), `lo_provider`? | EO |
 | `EditLab` | `lab`, `name`?, `notes`?, `accent_color`? (`[r,g,b]`) | EO |
 | `DeleteLab` | `lab` | EO, needs user approval |
-| `CreateAgent` | `lab`, `name`, `role`?, `personality`?, `provider`?, `model`?, `permission_mode`?, `effort`?, `system_prompt`? | EO |
-| `EditAgent` | `agent`, `name`?, `role`?, `personality`?, `provider`?, `model`?, `permission_mode`?, `effort`?, `system_prompt`? | EO; LO for its own workers, no `permission_mode` |
+| `CreateAgent` | `lab`, `name`, `role`?, `personality`?, `provider`?, `model`?, `permission_mode`?, `effort`?, `system_prompt`?, `profile`? | EO |
+| `EditAgent` | `agent`, `name`?, `role`?, `personality`?, `provider`?, `model`?, `permission_mode`?, `effort`?, `system_prompt`?, `profile`? | EO; LO for its own workers, no `permission_mode` or `profile` |
 | `DeleteAgent` | `agent` | EO, needs user approval |
 | `LinkLabs` | `from`, `to`, `label`?, `share_workspace_dir`? | EO |
 | `UnlinkLabs` | `from`, `to` | EO, needs user approval |

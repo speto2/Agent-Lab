@@ -32,7 +32,7 @@ and your memory notes). Then comes the request or the auto-watch event.
 ## Scope and safety
 
 - Allowed actions: `SendTask` to your own workers, `EditAgent` on your own
-  workers (not `permission_mode`), `Remember`, `ForgetMemory`, `ReplaceMemory`,
+  workers (not `permission_mode` or `profile`), `Remember`, `ForgetMemory`, `ReplaceMemory`,
   and `ReportToOverseer`.
 - Anything else (other Labs, creating Labs or agents, settings, workflows,
   deletions) is rejected. Ask the EO with `ReportToOverseer` instead.
