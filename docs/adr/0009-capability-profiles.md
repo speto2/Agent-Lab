@@ -23,7 +23,7 @@
 
 ## Consequences
 
-- Resuming does not shrink a session: a resumed session grew by 6.9K tokens with lean settings. Savings start with a fresh session, which the Config tab offers. It keeps the chat transcript, but the agent forgets the conversation.
+- Resuming does not shrink a session: a resumed session grew by 6.9K tokens with lean settings. Savings start with a fresh session, which the Config tab offers. It keeps the chat transcript, but the agent forgets the conversation. It is refused while the agent is busy, has an open terminal or waits for approval, so it never drops a blocked request.
 - Profiles have no effect on `agy` agents.
 - Sub-agent names that contain parentheses cannot be denied, because they would break the `Agent(name)` rule. They always load.
 - Skills that no longer exist stay in the catalog.

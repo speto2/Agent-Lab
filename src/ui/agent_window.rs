@@ -289,7 +289,9 @@ pub fn show_agent_window(
                         labs,
                         agy_models,
                         custom_presets,
-                        status.is_busy() || terminal_live,
+                        status.is_busy()
+                            || terminal_live
+                            || matches!(status, AgentStatus::NeedsApproval { .. }),
                         win_state,
                         &mut actions,
                     );

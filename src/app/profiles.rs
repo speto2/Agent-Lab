@@ -107,6 +107,15 @@ impl AgentLabApp {
             );
             return;
         }
+        if self.waits_for_approval(agent_id) {
+            self.push_system_message(
+                agent_id,
+                "No fresh session: a request waits for your approval. \
+                 Approve or dismiss it first."
+                    .to_string(),
+            );
+            return;
+        }
         self.close_terminal(agent_id);
         self.reset_session(agent_id);
         self.push_system_message(

@@ -4284,6 +4284,14 @@ fn config_tab_explains_a_profile_during_a_session() {
     for (saved, status, fresh_sessions) in [
         (&agent, AgentStatus::Idle, 1),
         (&agent, AgentStatus::Thinking, 0),
+        (
+            &agent,
+            AgentStatus::NeedsApproval {
+                reason: "needs shell".to_string(),
+                pending_prompt: "run it".to_string(),
+            },
+            0,
+        ),
         (&unsaved, AgentStatus::Idle, 0),
     ] {
         let ctx = egui::Context::default();

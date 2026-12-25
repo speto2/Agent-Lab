@@ -2269,6 +2269,36 @@ fn resetting_the_session_closes_a_blocked_task() {
 }
 
 #[test]
+fn a_fresh_session_is_refused_while_a_request_waits_for_approval() {
+    let mut b = bench();
+    let origin = b.dispatched_by_lab_overseer(3);
+    b.bind_session("old-session");
+    b.block_running_turn("run it");
+    b.take_watch_events();
+    b.sent();
+
+    b.app.start_fresh_session(b.agent_id);
+
+    assert!(matches!(
+        &b.app.statuses[&b.agent_id],
+        AgentStatus::NeedsApproval { pending_prompt, .. } if pending_prompt == "run it"
+    ));
+    assert!(b.app.blocked_tasks.contains_key(&b.agent_id));
+    assert_eq!(b.app.agents[0].session_id.as_deref(), Some("old-session"));
+    assert!(b.sent().is_empty());
+    assert!(b.take_watch_events().is_empty());
+    let last = b.app.messages[&b.agent_id].last().unwrap();
+    assert!(last.content.contains("approval"), "{}", last.content);
+
+    b.app.approve_once(b.agent_id);
+    assert_eq!(
+        b.sent_prompts(),
+        [("run it".to_string(), Some(PermissionMode::Auto))]
+    );
+    assert_eq!(b.app.dispatch_guard.origin(b.agent_id), Some(origin));
+}
+
+#[test]
 fn allowing_once_on_the_pc_keeps_the_overseer_link_too() {
     let mut b = bench();
     let origin = b.dispatched_by_lab_overseer(3);

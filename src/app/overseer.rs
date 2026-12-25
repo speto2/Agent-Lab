@@ -311,7 +311,7 @@ impl AgentLabApp {
             .or_else(|| self.dispatch_guard.blocked_origin(agent_id))
     }
 
-    fn waits_for_approval(&self, agent_id: Uuid) -> bool {
+    pub(super) fn waits_for_approval(&self, agent_id: Uuid) -> bool {
         matches!(
             self.statuses.get(&agent_id),
             Some(AgentStatus::NeedsApproval { .. })

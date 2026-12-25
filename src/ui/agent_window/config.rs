@@ -487,7 +487,7 @@ fn show_profile_notes(
         let hint = if unsaved {
             "Save the changes first"
         } else {
-            "Wait until the agent is idle and its terminal is closed"
+            "Wait until the agent is idle, its terminal is closed and no request waits for approval"
         };
         if ui
             .add_enabled(!busy && !unsaved, egui::Button::new("Start fresh session"))
