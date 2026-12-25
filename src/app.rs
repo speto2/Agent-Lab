@@ -36,6 +36,7 @@ use crate::ui::lab_dialog::{
     LabDialogState,
 };
 use crate::ui::persona_dialog::{show_persona_dialog, PersonaDialogAction, PersonaDialogState};
+use crate::ui::profile_dialog::ProfileDialogState;
 use crate::ui::settings_panel::{show_settings_panel, SettingsPanelAction, SettingsPanelState};
 use crate::ui::sidebar::{show_sidebar, SidebarAction};
 use crate::ui::theme::{self, AppSettings, ThemeConfig};
@@ -216,6 +217,11 @@ pub fn merge_saved_agent(
     if !user_changed_browser {
         updated.browser_access = existing.browser_access;
     }
+    let user_changed_profile =
+        baseline.is_some_and(|b| b.capability_profile_id != updated.capability_profile_id);
+    if !user_changed_profile {
+        updated.capability_profile_id = existing.capability_profile_id.clone();
+    }
     // The kind is never edited in the Config tab. Overseers stay in their Lab,
     // and nothing moves into the Command Lab (it holds only the EO).
     updated.kind = existing.kind;
@@ -351,6 +357,7 @@ pub struct AgentLabApp {
     add_agent_dialog: Option<AddAgentDialogState>,
     connect_labs_dialog: Option<ConnectLabsDialogState>,
     persona_dialog: Option<PersonaDialogState>,
+    profile_dialog: Option<ProfileDialogState>,
     /// User-created Role & Personality presets (built-ins live in `model::preset`).
     custom_presets: Vec<BehaviorPreset>,
     /// Capability profiles and the names discovered for them. Shared with the
@@ -518,6 +525,7 @@ impl AgentLabApp {
             add_agent_dialog: None,
             connect_labs_dialog: None,
             persona_dialog: None,
+            profile_dialog: None,
             custom_presets,
             capabilities,
             workflow_panel_state: WorkflowPanelState::default(),
@@ -1116,6 +1124,7 @@ impl eframe::App for AgentLabApp {
                 _ => None,
             };
             let win_state = self.agent_window_states.entry(agent_id).or_default();
+            win_state.capabilities = Arc::clone(&self.capabilities);
             if agent.browser_access == BrowserAccess::Attach {
                 win_state.browser.status = self.browser_status.clone();
                 win_state.browser.active_watcher_owner = active_watcher_owner;
@@ -1172,6 +1181,9 @@ impl eframe::App for AgentLabApp {
                     self.messages.insert(agent_id, Vec::new());
                     self.reset_session(agent_id);
                     self.set_agy_persona_pending(agent_id, false);
+                }
+                AgentWindowAction::StartFreshSession(agent_id) => {
+                    self.start_fresh_session(agent_id);
                 }
                 AgentWindowAction::SaveConfig(updated) => {
                     let updated = *updated;
@@ -1262,6 +1274,7 @@ impl eframe::App for AgentLabApp {
                 AgentWindowAction::OpenPersonaManager(kind) => {
                     self.open_persona_manager(kind);
                 }
+                AgentWindowAction::OpenProfileManager => self.open_profile_manager(),
                 AgentWindowAction::MemoryAdd { agent_id, note } => {
                     let clean: String = note
                         .split_whitespace()
@@ -1423,6 +1436,7 @@ impl eframe::App for AgentLabApp {
                 &self.labs,
                 &self.agy_models,
                 &self.custom_presets,
+                &self.capabilities.profiles,
             ) {
                 Some(AddAgentAction::Create(agent)) => {
                     let mut agent = *agent;
@@ -1449,6 +1463,10 @@ impl eframe::App for AgentLabApp {
                 }
                 Some(AddAgentAction::OpenPersonaManager(kind)) => {
                     self.open_persona_manager(kind);
+                    self.add_agent_dialog = Some(dialog);
+                }
+                Some(AddAgentAction::OpenProfileManager) => {
+                    self.open_profile_manager();
                     self.add_agent_dialog = Some(dialog);
                 }
                 Some(AddAgentAction::Close) => {}
@@ -1575,7 +1593,10 @@ impl eframe::App for AgentLabApp {
             }
         }
 
-        // 12. Roles & Personalities Manager Window
+        // 12. Capability Profiles Manager Window
+        self.show_profile_manager(ctx);
+
+        // 13. Roles & Personalities Manager Window
         if let Some(mut dialog) = self.persona_dialog.take() {
             match show_persona_dialog(ctx, &mut dialog, &self.custom_presets, &self.agents) {
                 Some(PersonaDialogAction::SavePreset(preset)) => {

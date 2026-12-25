@@ -3,13 +3,13 @@ use std::path::PathBuf;
 use uuid::Uuid;
 
 use crate::model::{
-    AgentConfig, AvatarShape, BehaviorPreset, DiscoveredMcp, Lab, LabLink, LinkKind, ModelOption,
-    PermissionMode, PresetKind, Provider, Workflow, DEFAULT_OVERSEER_PERSONALITY_ID,
-    DEFAULT_OVERSEER_ROLE_ID,
+    AgentConfig, AvatarShape, BehaviorPreset, CapabilityProfile, DiscoveredMcp, Lab, LabLink,
+    LinkKind, ModelOption, PermissionMode, PresetKind, Provider, Workflow,
+    DEFAULT_OVERSEER_PERSONALITY_ID, DEFAULT_OVERSEER_ROLE_ID,
 };
 use crate::sim::derive_effective_conduits;
 use crate::ui::image_picker::{self, ImagePickerState};
-use crate::ui::{avatar_editor, persona_dialog, theme};
+use crate::ui::{avatar_editor, persona_dialog, profile_dialog, theme};
 
 #[derive(Debug, Clone)]
 pub struct FolderPickerState {
@@ -564,6 +564,7 @@ pub fn apply_provider_switch(agent: &mut AgentConfig, prev: Provider, next: Prov
 pub enum AddAgentAction {
     Create(Box<AgentConfig>),
     OpenPersonaManager(PresetKind),
+    OpenProfileManager,
     Close,
 }
 
@@ -573,6 +574,7 @@ pub fn show_add_agent_dialog(
     labs: &[Lab],
     agy_models: &[ModelOption],
     custom_presets: &[BehaviorPreset],
+    profiles: &[CapabilityProfile],
 ) -> Option<AddAgentAction> {
     let mut action = None;
     let mut open = true;
@@ -700,6 +702,18 @@ pub fn show_add_agent_dialog(
                                 }
                             }
                         });
+                    ui.end_row();
+
+                    ui.label("Capabilities:");
+                    if profile_dialog::show_profile_picker(
+                        ui,
+                        "add_agent_profile",
+                        state.agent.provider,
+                        &mut state.agent.capability_profile_id,
+                        profiles,
+                    ) {
+                        action = Some(AddAgentAction::OpenProfileManager);
+                    }
                     ui.end_row();
 
                     ui.label("Permissions:");

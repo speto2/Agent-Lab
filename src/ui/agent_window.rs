@@ -10,12 +10,13 @@ mod usage;
 mod widgets;
 
 use eframe::egui::{self, Color32, CornerRadius, Pos2, RichText, Stroke};
+use std::sync::Arc;
 use uuid::Uuid;
 
 use crate::model::{
     find_preset_by_id, ActivityEntry, AgentConfig, AgentKind, AgentStatus, AgentUsageStats,
-    AgyQuotaSnapshot, BehaviorPreset, BrowserAccess, ChatMessage, ClaudeUsageSnapshot, Lab,
-    MemoryEntry, ModelOption, PermissionMode, PresetKind,
+    AgyQuotaSnapshot, BehaviorPreset, BrowserAccess, CapabilityState, ChatMessage,
+    ClaudeUsageSnapshot, Lab, MemoryEntry, ModelOption, PermissionMode, PresetKind,
 };
 use crate::overseer::log::{pending_count, ActionLogEntry, LogTarget};
 use crate::runtime::slash::SlashCommandInfo;
@@ -71,6 +72,8 @@ pub struct AgentWindowState {
     pub browser: BrowserViewState,
     pub avatar_picker: Option<ImagePickerState>,
     pub transcript: TranscriptLayout,
+    /// Profiles and catalog for the Config tab, refreshed by the app.
+    pub capabilities: Arc<CapabilityState>,
 }
 
 impl Default for AgentWindowState {
@@ -89,6 +92,7 @@ impl Default for AgentWindowState {
             browser: BrowserViewState::default(),
             avatar_picker: None,
             transcript: TranscriptLayout::default(),
+            capabilities: Arc::default(),
         }
     }
 }
@@ -102,6 +106,8 @@ pub enum AgentWindowAction {
     ApproveOnce(Uuid),
     CancelTurn(Uuid),
     ResetSession(Uuid),
+    /// Drop the CLI session but keep the chat.
+    StartFreshSession(Uuid),
     SaveConfig(Box<AgentConfig>),
     SwitchPermissionMode {
         agent_id: Uuid,
@@ -124,6 +130,7 @@ pub enum AgentWindowAction {
     JumpToTarget(LogTarget),
     /// Open the Roles & Personalities manager on the requested tab.
     OpenPersonaManager(PresetKind),
+    OpenProfileManager,
     /// The composer needs this agent's slash commands (folder scan).
     RequestSlashCommands(Uuid),
     /// Add a user-authored (auto-locked) memory note to an agent.
@@ -284,6 +291,7 @@ pub fn show_agent_window(
                         labs,
                         agy_models,
                         custom_presets,
+                        status.is_busy() || terminal_live,
                         win_state,
                         &mut actions,
                     );

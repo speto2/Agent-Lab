@@ -1,11 +1,17 @@
-//! Capability profiles in the app: the discovered catalog and its scans.
+//! Capability profiles in the app: the discovered catalog, its scans, and the
+//! profile manager.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use eframe::egui;
+use uuid::Uuid;
+
 use super::{log_db, AgentLabApp};
-use crate::model::CapabilityCatalog;
+use crate::db::DbError;
+use crate::model::{AgentConfig, CapabilityCatalog, CapabilityProfile};
 use crate::runtime::RuntimeCommand;
+use crate::ui::profile_dialog::{show_profile_dialog, ProfileDialogAction, ProfileDialogState};
 
 impl AgentLabApp {
     /// Reads the skill and sub-agent folders of the user and of every Lab in
@@ -36,17 +42,102 @@ impl AgentLabApp {
         );
         Arc::make_mut(&mut self.capabilities).catalog = catalog;
     }
+
+    pub(super) fn open_profile_manager(&mut self) {
+        self.request_capability_scan();
+        self.profile_dialog.get_or_insert_default();
+    }
+
+    pub(super) fn show_profile_manager(&mut self, ctx: &egui::Context) {
+        let Some(mut dialog) = self.profile_dialog.take() else {
+            return;
+        };
+        match show_profile_dialog(ctx, &mut dialog, &self.capabilities, &self.agents) {
+            Some(ProfileDialogAction::SaveProfile(profile)) => {
+                let id = profile.id.clone();
+                if let Err(e) = self.save_profile(profile) {
+                    tracing::error!("Failed to save capability profile: {e}");
+                    dialog.is_new_draft = self.capabilities.profile(&id).is_none();
+                    dialog.error = Some(format!("Failed to save the profile: {e}"));
+                }
+            }
+            Some(ProfileDialogAction::DeleteProfile(id)) => match self.delete_profile(&id) {
+                Ok(()) => dialog = ProfileDialogState::default(),
+                Err(e) => {
+                    tracing::error!("Failed to delete capability profile: {e}");
+                    dialog.confirm_delete = false;
+                    dialog.error = Some(format!("Failed to delete the profile: {e}"));
+                }
+            },
+            Some(ProfileDialogAction::Close) => return,
+            None => {}
+        }
+        self.profile_dialog = Some(dialog);
+    }
+
+    pub(super) fn save_profile(&mut self, profile: CapabilityProfile) -> Result<(), DbError> {
+        self.store.upsert_capability_profile(&profile)?;
+        let profiles = &mut Arc::make_mut(&mut self.capabilities).profiles;
+        profiles.retain(|p| p.id != profile.id);
+        profiles.push(profile);
+        profiles.sort_by_key(|p| p.name.to_lowercase());
+        Ok(())
+    }
+
+    /// Deletes a profile and puts its agents, and open drafts, back on Full.
+    pub(super) fn delete_profile(&mut self, id: &str) -> Result<(), DbError> {
+        self.store.delete_capability_profile(id)?;
+        Arc::make_mut(&mut self.capabilities)
+            .profiles
+            .retain(|p| p.id != id);
+        let drafts = self
+            .agent_window_states
+            .values_mut()
+            .flat_map(|w| [w.config_draft.as_mut(), w.config_baseline.as_mut()])
+            .flatten();
+        let new_agent = self.add_agent_dialog.as_mut().map(|d| &mut d.agent);
+        let configs = self.agents.iter_mut().chain(drafts).chain(new_agent);
+        for config in configs {
+            clear_profile(config, id);
+        }
+        Ok(())
+    }
+
+    /// Drops the CLI session so a changed profile takes full effect. Unlike
+    /// "New Session" it keeps the chat. A reset during a turn would count as a
+    /// user stop (ADR 0008), so it is refused then.
+    pub(super) fn start_fresh_session(&mut self, agent_id: Uuid) {
+        if self.turn_is_running(agent_id) || self.terminal_live(agent_id) {
+            self.push_system_message(
+                agent_id,
+                "No fresh session: wait until the agent is idle and its terminal is closed."
+                    .to_string(),
+            );
+            return;
+        }
+        self.close_terminal(agent_id);
+        self.reset_session(agent_id);
+        self.push_system_message(
+            agent_id,
+            "The next message starts a fresh session. The agent does not remember this chat."
+                .to_string(),
+        );
+    }
+}
+
+fn clear_profile(config: &mut AgentConfig, id: &str) {
+    if config.capability_profile_id.as_deref() == Some(id) {
+        config.capability_profile_id = None;
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::db::{Store, CAPABILITY_CATALOG_KEY};
-    use crate::model::{
-        AgentConfig, CapabilityLimits, CapabilityProfile, DiscoveredMcp, Lab, McpStatus, Provider,
-        Selection,
-    };
+    use crate::model::{CapabilityLimits, DiscoveredMcp, Lab, McpStatus, Provider, Selection};
     use crate::runtime::{RuntimeEvent, RuntimeHandle};
+    use crate::ui::lab_dialog::AddAgentDialogState;
     use std::path::PathBuf;
     use tokio::sync::mpsc;
 
@@ -183,6 +274,109 @@ mod tests {
         let limits = limits_of_a_chat_turn(Provider::Claude).expect("limits");
         assert_eq!(limits.skills, set(&["vue-review"]));
         assert_eq!(limits_of_a_chat_turn(Provider::Agy), None);
+    }
+
+    #[test]
+    fn saving_the_config_keeps_the_live_profile_unless_the_user_changed_it() {
+        use crate::app::merge_saved_agent;
+
+        let baseline = AgentConfig::new(uuid::Uuid::new_v4(), "A", "Eng", Provider::Claude);
+        let with = |profile: Option<&str>, name: &str| AgentConfig {
+            name: name.to_string(),
+            capability_profile_id: profile.map(str::to_string),
+            ..baseline.clone()
+        };
+        let live = with(Some("profile:live"), "A");
+
+        let renamed = merge_saved_agent(&live, with(None, "B"), Some(&baseline), &[]);
+        assert_eq!(renamed.name, "B");
+        assert_eq!(renamed.capability_profile_id, live.capability_profile_id);
+
+        let picked = merge_saved_agent(&live, with(Some("profile:new"), "A"), Some(&baseline), &[]);
+        assert_eq!(picked.capability_profile_id.as_deref(), Some("profile:new"));
+
+        let cleared = merge_saved_agent(&live, with(None, "A"), Some(&live), &[]);
+        assert_eq!(cleared.capability_profile_id, None);
+    }
+
+    /// An app with one saved profile and one Claude agent that uses it.
+    fn app_with_a_profile() -> (AgentLabApp, Commands, CapabilityProfile, AgentConfig) {
+        let store = Store::open_in_memory().unwrap();
+        let profile = CapabilityProfile::new("Lean");
+        store.upsert_capability_profile(&profile).unwrap();
+        let lab = Lab::new("Lab", PathBuf::from("/tmp/caps-lab"), [0.0, 0.0]);
+        store.upsert_lab(&lab).unwrap();
+        let mut agent = AgentConfig::new(lab.id, "Worker", "Eng", Provider::Claude);
+        agent.capability_profile_id = Some(profile.id.clone());
+        agent.session_id = Some("sess-1".to_string());
+        store.upsert_agent(&agent).unwrap();
+        let (app, _events, commands) = app_with(store);
+        (app, commands, profile, agent)
+    }
+
+    #[test]
+    fn deleting_a_profile_clears_it_everywhere() {
+        let (mut app, _commands, profile, agent) = app_with_a_profile();
+        let window = app.agent_window_states.entry(agent.id).or_default();
+        window.config_draft = Some(agent.clone());
+        window.config_baseline = Some(agent.clone());
+        let mut add = AddAgentDialogState::new(agent.lab_id);
+        add.agent.capability_profile_id = Some(profile.id.clone());
+        app.add_agent_dialog = Some(add);
+
+        app.delete_profile(&profile.id).unwrap();
+
+        assert!(app.capabilities.profiles.is_empty());
+        assert_eq!(app.agents[0].capability_profile_id, None);
+        let window = &app.agent_window_states[&agent.id];
+        for config in [&window.config_draft, &window.config_baseline] {
+            assert_eq!(config.as_ref().unwrap().capability_profile_id, None);
+        }
+        let add = app.add_agent_dialog.as_ref().unwrap();
+        assert_eq!(add.agent.capability_profile_id, None);
+        let stored = app.store.load_all_agents().unwrap();
+        assert_eq!(stored[0].capability_profile_id, None);
+    }
+
+    #[test]
+    fn saving_a_profile_adds_it_or_updates_it_in_place() {
+        let (mut app, _commands, mut profile, _agent) = app_with_a_profile();
+        profile.name = "Zeta".to_string();
+        app.save_profile(profile.clone()).unwrap();
+        let other = CapabilityProfile::new("alpha");
+        app.save_profile(other.clone()).unwrap();
+        assert_eq!(app.capabilities.profiles, [other, profile]);
+        assert_eq!(
+            app.store.load_capability_profiles().unwrap(),
+            app.capabilities.profiles
+        );
+    }
+
+    #[test]
+    fn a_fresh_session_keeps_the_chat_and_is_refused_while_a_turn_runs() {
+        let (mut app, _commands, _profile, agent) = app_with_a_profile();
+        app.send_prompt_to_agent(agent.id, "go".to_string());
+        app.start_fresh_session(agent.id);
+        assert_eq!(app.agents[0].session_id.as_deref(), Some("sess-1"));
+        assert!(app.turn_is_running(agent.id));
+
+        app.end_turn(agent.id);
+        app.start_fresh_session(agent.id);
+        assert_eq!(app.agents[0].session_id, None);
+        assert_eq!(app.store.load_all_agents().unwrap()[0].session_id, None);
+        assert!(app.messages[&agent.id].iter().any(|m| m.content == "go"));
+    }
+
+    #[test]
+    fn opening_the_profile_manager_scans_again() {
+        let (mut app, mut commands, _profile, _agent) = app_with_a_profile();
+        while commands.try_recv().is_ok() {}
+        app.open_profile_manager();
+        assert!(app.profile_dialog.is_some());
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(RuntimeCommand::ScanCapabilities { .. })
+        ));
     }
 
     #[test]
