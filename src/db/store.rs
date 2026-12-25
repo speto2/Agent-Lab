@@ -482,6 +482,7 @@ impl Store {
                 kind: AgentKind::from_str_lossy(&kind_s),
                 memory_auto_prune,
                 browser_access: BrowserAccess::from_str_lossy(&browser_access_s),
+                capability_profile_id: None,
             })
         })?;
 

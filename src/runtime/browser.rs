@@ -5,10 +5,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
+pub use crate::model::BROWSER_MCP_NAME;
 use crate::model::{AgentConfig, BrowserAccess};
 use crate::runtime::terminal::shell_quote;
 
-pub const BROWSER_MCP_NAME: &str = "labbrowser";
 pub const CHROME_DEVTOOLS_MCP_VERSION: &str = "1.17.0";
 pub const DEFAULT_CDP_HOST: &str = "127.0.0.1";
 pub const DEFAULT_CDP_PORT: u16 = 4444;
