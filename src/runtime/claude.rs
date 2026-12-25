@@ -1,9 +1,13 @@
 use chrono::Local;
+use serde_json::{json, Map, Value};
 use std::ffi::OsString;
 use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot};
 
-use crate::model::{BrowserAccess, ClaudeUsageSnapshot, DiscoveredMcp, PermissionMode, Provider};
+use crate::model::{
+    is_claude_ai_connector, BrowserAccess, CapabilityLimits, ClaudeUsageSnapshot, DiscoveredMcp,
+    PermissionMode, Provider,
+};
 use crate::runtime::browser::{
     claude_mcp_config_json, BROWSER_ATTACH_PROMPT_HINT, CLAUDE_ALLOWED_BROWSER_TOOL,
 };
@@ -16,6 +20,60 @@ use crate::runtime::turn::run_cli_turn;
 /// Inline `--settings` JSON that turns on Claude Code's OS-level Bash sandbox
 /// (bubblewrap on Linux) for one session, without touching settings files.
 pub const CLAUDE_SANDBOX_SETTINGS: &str = r#"{"sandbox":{"enabled":true}}"#;
+
+/// The inline `--settings` JSON for one session, or `None` when it needs none.
+///
+/// This is the only place that may produce a `--settings` value: `claude` uses
+/// just the last `--settings` flag, so a second one would silently drop the
+/// sandbox (ADR 0009).
+fn claude_settings_json(sandbox: bool, limits: Option<&CapabilityLimits>) -> Option<String> {
+    let Some(limits) = limits.filter(|l| !l.is_empty()) else {
+        return sandbox.then(|| CLAUDE_SANDBOX_SETTINGS.to_string());
+    };
+    let mut settings = Map::new();
+    if sandbox {
+        settings.insert("sandbox".into(), json!({"enabled": true}));
+    }
+    if !limits.skills.is_empty() {
+        // Not "off": that also hides the skill from the user's `/name` list.
+        let overrides: Map<String, Value> = limits
+            .skills
+            .iter()
+            .map(|name| (name.clone(), json!("user-invocable-only")))
+            .collect();
+        settings.insert("skillOverrides".into(), Value::Object(overrides));
+    }
+    if !limits.subagents.is_empty() {
+        let deny: Vec<String> = limits
+            .subagents
+            .iter()
+            .map(|name| format!("Agent({name})"))
+            .collect();
+        settings.insert("permissions".into(), json!({ "deny": deny }));
+    }
+    if !limits.plugins.is_empty() {
+        let plugins: Map<String, Value> = limits
+            .plugins
+            .iter()
+            .map(|id| (id.clone(), json!(false)))
+            .collect();
+        settings.insert("enabledPlugins".into(), Value::Object(plugins));
+    }
+    let connectors_off = limits.all_claude_ai_connectors;
+    let denied: Vec<Value> = limits
+        .mcp_servers
+        .iter()
+        .filter(|name| !(connectors_off && is_claude_ai_connector(name)))
+        .map(|name| json!({ "serverName": name }))
+        .collect();
+    if !denied.is_empty() {
+        settings.insert("deniedMcpServers".into(), Value::Array(denied));
+    }
+    if connectors_off {
+        settings.insert("disableClaudeAiConnectors".into(), json!(true));
+    }
+    Some(Value::Object(settings).to_string())
+}
 
 /// Builds the `claude` argument list for one turn (everything after the program name).
 pub fn build_claude_args(req: &TurnRequest) -> Vec<OsString> {
@@ -67,7 +125,8 @@ pub fn build_claude_interactive_args(
 }
 
 /// Flags shared by headless turns and interactive sessions: model, effort,
-/// persona, permission mode and extra directories.
+/// persona, settings (sandbox and capability limits), permission mode and extra
+/// directories.
 fn claude_session_flags(req: &TurnRequest) -> Vec<OsString> {
     let mut args: Vec<OsString> = Vec::new();
 
@@ -105,7 +164,14 @@ fn claude_session_flags(req: &TurnRequest) -> Vec<OsString> {
         (true, false) => {}
     }
 
-    match req.effective_permission_mode() {
+    let permission_mode = req.effective_permission_mode();
+    let sandbox = permission_mode == PermissionMode::Sandbox;
+    if let Some(settings) = claude_settings_json(sandbox, req.capability_limits.as_ref()) {
+        args.push("--settings".into());
+        args.push(settings.into());
+    }
+
+    match permission_mode {
         PermissionMode::Plan => {
             args.push("--permission-mode".into());
             args.push("plan".into());
@@ -120,9 +186,7 @@ fn claude_session_flags(req: &TurnRequest) -> Vec<OsString> {
         }
         PermissionMode::Sandbox => {
             // Same meaning as agy's `--sandbox --mode auto`: autonomous, but shell
-            // commands run inside the OS sandbox.
-            args.push("--settings".into());
-            args.push(CLAUDE_SANDBOX_SETTINGS.into());
+            // commands run inside the OS sandbox (enabled in the settings above).
             args.push("--permission-mode".into());
             args.push("auto".into());
         }

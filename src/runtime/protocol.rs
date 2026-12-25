@@ -7,9 +7,10 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt};
 use uuid::Uuid;
 
 use crate::model::{
-    AgentConfig, AgentStatus, AgyQuotaSnapshot, ClaudeDailyActivity, ClaudeRateLimitWindow,
-    ClaudeUsageSnapshot, DiscoveredMcp, Lab, LabGitStatus, McpStatus, ModelOption, PermissionMode,
-    Provider, QuotaBucket, QuotaGroup, StationKind, TurnUsage, WorkflowRun,
+    AgentConfig, AgentStatus, AgyQuotaSnapshot, CapabilityLimits, ClaudeDailyActivity,
+    ClaudeRateLimitWindow, ClaudeUsageSnapshot, DiscoveredMcp, Lab, LabGitStatus, McpStatus,
+    ModelOption, PermissionMode, Provider, QuotaBucket, QuotaGroup, StationKind, TurnUsage,
+    WorkflowRun,
 };
 use crate::runtime::browser::{is_browser_mcp_server, BrowserMcp};
 use crate::runtime::cdp::{BrowserConnectionStatus, BrowserTarget};
@@ -75,6 +76,9 @@ pub struct TurnRequest {
     /// (values below 100_000 are ignored).
     pub auto_compact_window: Option<u64>,
     pub browser_mcp: Option<BrowserMcp>,
+    /// What the agent's capability profile switches off (`claude` only);
+    /// `None` loads everything.
+    pub capability_limits: Option<CapabilityLimits>,
 }
 
 impl TurnRequest {

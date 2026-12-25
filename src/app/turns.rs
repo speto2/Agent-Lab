@@ -179,6 +179,7 @@ impl AgentLabApp {
                 force_system_prompt,
                 auto_compact_window: None,
                 browser_mcp,
+                capability_limits: None,
             }),
         });
     }
