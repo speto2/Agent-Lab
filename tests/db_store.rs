@@ -1531,6 +1531,62 @@ fn unreadable_profile_selections_load_as_full() {
     ] {
         assert_eq!(selection, &Selection::All);
     }
+    assert!(loaded[0].unreadable);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn unreadable_profile_data_is_kept_until_it_is_replaced_on_purpose() {
+    use agent_lab::model::{CapabilityProfile, Selection};
+    use rusqlite::{types::Value, Connection};
+
+    let dir = std::env::temp_dir().join(format!("agent-lab-keepsel-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("agent_lab.db");
+    let store = Store::open(&db_path).unwrap();
+    let other = Connection::open(&db_path).unwrap();
+    let good = CapabilityProfile::new("Good");
+    store.upsert_capability_profile(&good).unwrap();
+    let stored = |id: &str| -> Value {
+        other
+            .query_row(
+                "SELECT selections_json FROM capability_profiles WHERE id = ?1",
+                [id],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+
+    for broken in [Value::Text("{oops".into()), Value::Blob(vec![0xff, 0x00])] {
+        let profile = CapabilityProfile::new("Broken");
+        store.upsert_capability_profile(&profile).unwrap();
+        other
+            .execute(
+                "UPDATE capability_profiles SET selections_json = ?1 WHERE id = ?2",
+                rusqlite::params![broken, profile.id],
+            )
+            .unwrap();
+
+        let loaded = store.load_capability_profiles().unwrap();
+        let unreadable: Vec<&str> = loaded
+            .iter()
+            .filter(|p| p.unreadable)
+            .map(|p| p.name.as_str())
+            .collect();
+        assert_eq!(unreadable, ["Broken"]);
+
+        let mut draft = loaded.into_iter().find(|p| p.unreadable).unwrap();
+        draft.skills = Selection::Only(names(&["caveman"]));
+        let refused = store.upsert_capability_profile(&draft);
+        assert!(matches!(refused, Err(DbError::Protected(_))), "{refused:?}");
+        assert_eq!(stored(&profile.id), broken);
+
+        draft.unreadable = false;
+        store.upsert_capability_profile(&draft).unwrap();
+        assert!(store.load_capability_profiles().unwrap().contains(&draft));
+        store.delete_capability_profile(&draft.id).unwrap();
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }

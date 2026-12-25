@@ -474,7 +474,7 @@ fn show_profile_notes(
     let unsaved = agent.capability_profile_id != draft.capability_profile_id;
     let has_profile = agent.capability_profile_id.is_some() || unsaved;
     let has_session = agent.session_id.as_deref().is_some_and(|s| !s.is_empty());
-    if has_profile && has_session {
+    if has_profile && has_session && agent.provider == Provider::Claude {
         ui.add_space(4.0);
         ui.label(
             RichText::new(

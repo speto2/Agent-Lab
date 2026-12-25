@@ -24,6 +24,13 @@ impl Selection {
         }
     }
 
+    fn keeps_a_claude_ai_connector(&self) -> bool {
+        match self {
+            Selection::All => true,
+            Selection::Only(names) => names.iter().any(|name| is_claude_ai_connector(name)),
+        }
+    }
+
     fn left_out<'a>(&self, known: impl IntoIterator<Item = &'a String>) -> BTreeSet<String> {
         known
             .into_iter()
@@ -42,6 +49,7 @@ pub struct CapabilityProfile {
     pub subagents: Selection,
     pub mcp_servers: Selection,
     pub created_at: DateTime<Utc>,
+    pub unreadable: bool,
 }
 
 impl CapabilityProfile {
@@ -54,6 +62,7 @@ impl CapabilityProfile {
             subagents: Selection::All,
             mcp_servers: Selection::All,
             created_at: Utc::now(),
+            unreadable: false,
         }
     }
 
@@ -86,11 +95,8 @@ impl CapabilityProfile {
                 .filter(|name| is_profile_mcp_server(name))
         };
         let mcp_servers = self.mcp_servers.left_out(servers());
-        let mut connectors = servers()
-            .filter(|name| is_claude_ai_connector(name))
-            .peekable();
-        let all_claude_ai_connectors =
-            connectors.peek().is_some() && connectors.all(|name| mcp_servers.contains(name));
+        let all_claude_ai_connectors = !self.mcp_servers.keeps_a_claude_ai_connector()
+            && servers().any(|name| is_claude_ai_connector(name));
         CapabilityLimits {
             skills: self.skills.left_out(skills),
             plugins: self.plugins.left_out(&catalog.plugins),
@@ -102,9 +108,14 @@ impl CapabilityProfile {
 
     pub fn left_out_mentions(&self, catalog: &CapabilityCatalog, text: &str) -> BTreeSet<String> {
         let limits = self.limits(catalog);
+        let plugin_left_out = |name: &String| {
+            catalog
+                .plugin_of_skill(name)
+                .is_some_and(|plugin| limits.plugins.contains(plugin))
+        };
         backtick_names(text)
             .into_iter()
-            .filter(|name| limits.contains(name))
+            .filter(|name| limits.contains(name) || plugin_left_out(name))
             .collect()
     }
 }
@@ -121,10 +132,7 @@ pub struct CapabilityCatalog {
 
 impl CapabilityCatalog {
     pub fn is_empty(&self) -> bool {
-        self.skills.is_empty()
-            && self.plugins.is_empty()
-            && self.subagents.is_empty()
-            && self.mcp_servers.is_empty()
+        *self == Self::default()
     }
 
     pub fn merged(&self, incoming: &CapabilityCatalog) -> Self {
@@ -201,6 +209,8 @@ impl CapabilityLimits {
 pub struct CapabilityState {
     pub profiles: Vec<CapabilityProfile>,
     pub catalog: CapabilityCatalog,
+    pub load_problems: Vec<String>,
+    pub save_problem: Option<String>,
 }
 
 impl CapabilityState {
@@ -336,6 +346,28 @@ mod tests {
     }
 
     #[test]
+    fn a_selected_connector_the_catalog_does_not_know_keeps_the_switch_off() {
+        let profile = CapabilityProfile {
+            mcp_servers: Selection::Only(set(&["claude.ai Linear"])),
+            ..profile()
+        };
+        let limits = profile.limits(&catalog());
+        assert_eq!(limits.mcp_servers, catalog().mcp_servers);
+        assert!(!limits.all_claude_ai_connectors);
+    }
+
+    #[test]
+    fn a_catalog_is_empty_only_when_every_field_is() {
+        assert!(CapabilityCatalog::default().is_empty());
+        let rules_only = CapabilityCatalog {
+            rule_referenced: set(&["caveman"]),
+            ..CapabilityCatalog::default()
+        };
+        assert!(!rules_only.is_empty());
+        assert!(!catalog().is_empty());
+    }
+
+    #[test]
     fn a_selected_name_missing_from_the_catalog_is_ignored() {
         let profile = CapabilityProfile {
             subagents: Selection::Only(set(&["git-preflight", "gone"])),
@@ -445,6 +477,20 @@ mod tests {
     }
 
     #[test]
+    fn left_out_mentions_include_the_skills_of_a_left_out_plugin() {
+        let text = "Run `/ecc:plan`, then `other:plan`.";
+        let without = CapabilityProfile {
+            plugins: Selection::Only(BTreeSet::new()),
+            ..profile()
+        };
+        assert_eq!(
+            without.left_out_mentions(&catalog(), text),
+            set(&["ecc:plan"])
+        );
+        assert!(profile().left_out_mentions(&catalog(), text).is_empty());
+    }
+
+    #[test]
     fn limits_for_agent_needs_a_claude_agent_with_a_known_profile() {
         let lean = CapabilityProfile {
             skills: Selection::Only(BTreeSet::new()),
@@ -453,6 +499,7 @@ mod tests {
         let state = CapabilityState {
             profiles: vec![lean.clone()],
             catalog: catalog(),
+            ..CapabilityState::default()
         };
         let mut agent = AgentConfig::new(Uuid::new_v4(), "A", "R", Provider::Claude);
         assert_eq!(state.limits_for(&agent), None);

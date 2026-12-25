@@ -4105,6 +4105,7 @@ fn profile_manager_and_add_agent_dialog_render_with_many_items_and_with_none() {
         let state = CapabilityState {
             profiles: vec![CapabilityProfile::new_lean("Lean", &catalog)],
             catalog,
+            ..CapabilityState::default()
         };
         let mut agent = AgentConfig::new(lab.id, "A", "Eng", Provider::Claude);
         agent.capability_profile_id = Some(state.profiles[0].id.clone());
@@ -4275,22 +4276,33 @@ fn config_tab_explains_a_profile_during_a_session() {
     agent.capability_profile_id = Some(lean.id.clone());
     agent.session_id = Some("sess-1".to_string());
     let stats = AgentUsageStats::empty(agent.id);
+    let unsaved = AgentConfig {
+        capability_profile_id: None,
+        ..agent.clone()
+    };
 
-    for (status, fresh_sessions) in [(AgentStatus::Idle, 1), (AgentStatus::Thinking, 0)] {
+    for (saved, status, fresh_sessions) in [
+        (&agent, AgentStatus::Idle, 1),
+        (&agent, AgentStatus::Thinking, 0),
+        (&unsaved, AgentStatus::Idle, 0),
+    ] {
         let ctx = egui::Context::default();
         let mut window = AgentWindowState {
             active_tab: AgentTab::Config,
             capabilities: std::sync::Arc::new(CapabilityState {
                 profiles: vec![lean.clone()],
                 catalog: catalog.clone(),
+                ..CapabilityState::default()
             }),
+            config_draft: Some(agent.clone()),
+            config_baseline: Some(saved.clone()),
             ..AgentWindowState::default()
         };
         let mut started = Vec::new();
         let mut show = |ctx: &egui::Context| {
             let actions = show_agent_window(
                 ctx,
-                &agent,
+                saved,
                 std::slice::from_ref(&lab),
                 &status,
                 &[],
@@ -4334,6 +4346,162 @@ fn config_tab_explains_a_profile_during_a_session() {
         click_text(&ctx, "Start fresh session", &mut show);
         assert_eq!(started.len(), fresh_sessions, "{status:?}");
     }
+}
+
+#[test]
+fn a_fresh_session_is_not_offered_for_a_session_of_the_other_cli() {
+    use agent_lab::model::{CapabilityProfile, CapabilityState};
+
+    let _theme = theme_guard();
+    let lean = CapabilityProfile::new("Lean");
+    let lab = Lab::new("Lab", PathBuf::from("/tmp"), [0.0, 0.0]);
+    let mut saved = AgentConfig::new(lab.id, "Atlas", "Engineer", Provider::Agy);
+    saved.capability_profile_id = Some(lean.id.clone());
+    saved.session_id = Some("agy-session".to_string());
+    let stats = AgentUsageStats::empty(saved.id);
+    for (saved_provider, offered) in [(Provider::Agy, false), (Provider::Claude, true)] {
+        saved.provider = saved_provider;
+        let mut draft = saved.clone();
+        draft.provider = Provider::Claude;
+        let ctx = egui::Context::default();
+        let mut window = AgentWindowState {
+            active_tab: AgentTab::Config,
+            capabilities: std::sync::Arc::new(CapabilityState {
+                profiles: vec![lean.clone()],
+                ..CapabilityState::default()
+            }),
+            config_draft: Some(draft),
+            config_baseline: Some(saved.clone()),
+            ..AgentWindowState::default()
+        };
+        let mut show = |ctx: &egui::Context| {
+            show_agent_window(
+                ctx,
+                &saved,
+                std::slice::from_ref(&lab),
+                &AgentStatus::Idle,
+                &[],
+                &[],
+                &stats,
+                None,
+                &[],
+                None,
+                &mut window,
+                None,
+                &[],
+                &[],
+                &[],
+                &[],
+            );
+        };
+        placed_texts(&ctx, Vec::new(), &mut show);
+        let tab = placed_texts(&ctx, Vec::new(), &mut show);
+        let pos = tab.iter().find(|(t, _)| t == "IDENTITY").unwrap().1;
+        let scroll = egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -300.0),
+            modifiers: egui::Modifiers::default(),
+        };
+        placed_texts(&ctx, vec![egui::Event::PointerMoved(pos)], &mut show);
+        placed_texts(&ctx, vec![scroll], &mut show);
+        for _ in 0..30 {
+            placed_texts(&ctx, Vec::new(), &mut show);
+        }
+        let text = joined(&placed_texts(&ctx, Vec::new(), &mut show));
+        assert!(text.contains("Capabilities:"), "{text}");
+        assert_eq!(text.contains("Start fresh session"), offered, "{text}");
+    }
+}
+
+#[test]
+fn an_unreadable_profile_is_saved_only_after_replacing_its_data_on_purpose() {
+    use agent_lab::model::{CapabilityProfile, CapabilityState};
+    use agent_lab::ui::profile_dialog::{
+        show_profile_dialog, ProfileDialogAction, ProfileDialogState,
+    };
+
+    let _theme = theme_guard();
+    let broken = CapabilityProfile {
+        unreadable: true,
+        ..CapabilityProfile::new("Broken")
+    };
+    let state = CapabilityState {
+        profiles: vec![broken.clone()],
+        ..CapabilityState::default()
+    };
+    let ctx = egui::Context::default();
+    let mut dialog = ProfileDialogState::default();
+    let mut saved = Vec::new();
+    let mut show = |ctx: &egui::Context| {
+        let action = show_profile_dialog(ctx, &mut dialog, &state, &[]);
+        if let Some(ProfileDialogAction::SaveProfile(profile)) = action {
+            saved.push(profile);
+        }
+    };
+    placed_texts(&ctx, Vec::new(), &mut show);
+    let text = joined(&placed_texts(&ctx, Vec::new(), &mut show));
+    assert!(text.contains("Broken (unreadable)"), "{text}");
+    assert!(text.contains("cannot be read"), "{text}");
+    click_text(&ctx, "Save", &mut show);
+    click_text(&ctx, "Duplicate", &mut show);
+    click_text(&ctx, "Replace stored data", &mut show);
+    click_text(&ctx, "Cancel", &mut show);
+    click_text(&ctx, "Save", &mut show);
+    click_text(&ctx, "Replace stored data", &mut show);
+    let text = joined(&placed_texts(&ctx, Vec::new(), &mut show));
+    assert!(text.contains("Save replaces the stored data"), "{text}");
+    click_text(&ctx, "Save", &mut show);
+    assert_eq!(
+        saved,
+        [CapabilityProfile {
+            unreadable: false,
+            ..broken
+        }]
+    );
+}
+
+#[test]
+fn the_profile_picker_warns_about_an_unreadable_profile() {
+    use agent_lab::model::CapabilityProfile;
+    use agent_lab::ui::profile_dialog::show_profile_picker;
+
+    let _theme = theme_guard();
+    let mut profile = CapabilityProfile::new("Lean");
+    for unreadable in [false, true] {
+        profile.unreadable = unreadable;
+        let profiles = [profile.clone()];
+        let ctx = egui::Context::default();
+        let mut selected = Some(profile.id.clone());
+        let text = joined(&placed_texts(&ctx, Vec::new(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                show_profile_picker(ui, "picker", Provider::Claude, &mut selected, &profiles);
+            });
+        }));
+        assert_eq!(text.contains("Lean (unreadable)"), unreadable, "{text}");
+        assert_eq!(text.contains("the agent loads everything"), unreadable);
+    }
+}
+
+#[test]
+fn the_profile_manager_shows_load_and_save_problems() {
+    use agent_lab::model::CapabilityState;
+    use agent_lab::ui::profile_dialog::{show_profile_dialog, ProfileDialogState};
+
+    let _theme = theme_guard();
+    let state = CapabilityState {
+        load_problems: vec!["profiles are broken".to_string()],
+        save_problem: Some("disk full".to_string()),
+        ..CapabilityState::default()
+    };
+    let ctx = egui::Context::default();
+    let mut dialog = ProfileDialogState::default();
+    let mut show = |ctx: &egui::Context| {
+        let _ = show_profile_dialog(ctx, &mut dialog, &state, &[]);
+    };
+    placed_texts(&ctx, Vec::new(), &mut show);
+    let text = joined(&placed_texts(&ctx, Vec::new(), &mut show));
+    assert!(text.contains("profiles are broken"), "{text}");
+    assert!(text.contains("disk full"), "{text}");
 }
 
 #[test]

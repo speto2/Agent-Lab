@@ -57,15 +57,16 @@ pub fn show_profile_picker(
     profiles: &[CapabilityProfile],
 ) -> bool {
     let supported = provider == Provider::Claude;
-    let selected_text = match profile_id.as_deref().filter(|_| supported) {
-        None => "Full",
-        Some(id) => profiles
-            .iter()
-            .find(|p| p.id == id)
-            .map_or("Full (profile not found)", |p| p.name.as_str()),
+    let assigned = profile_id.as_deref().filter(|_| supported);
+    let selected = profiles.iter().find(|p| assigned == Some(p.id.as_str()));
+    let selected_text = match (assigned, selected) {
+        (None, _) => "Full".to_string(),
+        (Some(_), None) => "Full (profile not found)".to_string(),
+        (Some(_), Some(profile)) => profile_label(profile),
     };
+    let unreadable = selected.is_some_and(|p| p.unreadable);
     let mut open_manager = false;
-    ui.horizontal(|ui| {
+    let picker = |ui: &mut egui::Ui| {
         ui.add_enabled_ui(supported, |ui| {
             egui::ComboBox::from_id_salt(id_salt)
                 .selected_text(selected_text)
@@ -77,7 +78,11 @@ pub fn show_profile_picker(
                         ui.separator();
                     }
                     for profile in profiles {
-                        ui.selectable_value(profile_id, Some(profile.id.clone()), &profile.name);
+                        ui.selectable_value(
+                            profile_id,
+                            Some(profile.id.clone()),
+                            profile_label(profile),
+                        );
                     }
                 });
             open_manager = ui
@@ -92,8 +97,26 @@ pub fn show_profile_picker(
                     .color(theme::palette().text_muted),
             );
         }
+    };
+    ui.vertical(|ui| {
+        ui.horizontal(picker);
+        if unreadable {
+            ui.label(
+                RichText::new("This profile cannot be read: the agent loads everything.")
+                    .size(11.0)
+                    .color(theme::palette().color_warn),
+            );
+        }
     });
     open_manager
+}
+
+fn profile_label(profile: &CapabilityProfile) -> String {
+    if profile.unreadable {
+        format!("{} (unreadable)", profile.name)
+    } else {
+        profile.name.clone()
+    }
 }
 
 pub fn show_profile_dialog(
@@ -117,6 +140,10 @@ pub fn show_profile_dialog(
                 if let Some(first) = capabilities.profiles.first() {
                     state.edit(first.clone(), false);
                 }
+            }
+            let problems = capabilities.load_problems.iter();
+            for problem in problems.chain(&capabilities.save_problem) {
+                ui.label(RichText::new(problem).color(theme::palette().color_warn));
             }
             let available_h = (ui.available_height() - 6.0).max(320.0);
             ui.horizontal_top(|ui| {
@@ -154,8 +181,8 @@ fn show_profile_list(
         .show(ui, |ui| {
             for profile in &capabilities.profiles {
                 let label = match count_usage(agents, &profile.id) {
-                    0 => profile.name.clone(),
-                    used => format!("{} ({used})", profile.name),
+                    0 => profile_label(profile),
+                    used => format!("{} ({used})", profile_label(profile)),
                 };
                 let selected = state.selected_id.as_deref() == Some(profile.id.as_str());
                 if ui.selectable_label(selected, label).clicked() {
@@ -192,6 +219,7 @@ fn show_profile_editor(
                 .hint_text("e.g. Lean engineer"),
         );
     });
+    show_unreadable_warning(ui, draft, capabilities);
     ui.add_space(6.0);
 
     let footer_h = 74.0;
@@ -200,7 +228,9 @@ fn show_profile_editor(
         .max_height((ui.available_height() - footer_h).max(200.0))
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            show_sections(ui, draft, &mut state.search, &capabilities.catalog);
+            ui.add_enabled_ui(!draft.unreadable, |ui| {
+                show_sections(ui, draft, &mut state.search, &capabilities.catalog);
+            });
         });
 
     ui.add_space(6.0);
@@ -208,6 +238,28 @@ fn show_profile_editor(
         ui.label(RichText::new(err).color(pal.color_error));
     }
     show_editor_buttons(ui, state, capabilities, agents)
+}
+
+fn show_unreadable_warning(
+    ui: &mut egui::Ui,
+    draft: &mut CapabilityProfile,
+    capabilities: &CapabilityState,
+) {
+    let warn = theme::palette().color_warn;
+    if draft.unreadable {
+        let text = "The stored data of this profile cannot be read, so its agents load \
+                    everything. The data is kept until you replace it.";
+        ui.label(RichText::new(text).color(warn));
+        if ui.button("Replace stored data").clicked() {
+            draft.unreadable = false;
+        }
+    } else if capabilities
+        .profile(&draft.id)
+        .is_some_and(|p| p.unreadable)
+    {
+        let text = "Save replaces the stored data of this profile. Cancel keeps it.";
+        ui.label(RichText::new(text).color(warn));
+    }
 }
 
 fn show_editor_buttons(
@@ -239,7 +291,9 @@ fn show_editor_buttons(
     }
 
     ui.horizontal(|ui| {
-        if ui.button(RichText::new("Save").strong()).clicked() {
+        let writable = !draft.unreadable;
+        let save = egui::Button::new(RichText::new("Save").strong());
+        if ui.add_enabled(writable, save).clicked() {
             match validated(&draft, &capabilities.profiles) {
                 Ok(profile) => {
                     state.edit(profile.clone(), false);
@@ -258,7 +312,8 @@ fn show_editor_buttons(
         if state.is_new_draft {
             return;
         }
-        if ui.button("Duplicate").clicked() {
+        let duplicate = egui::Button::new("Duplicate");
+        if ui.add_enabled(writable, duplicate).clicked() {
             let fresh = CapabilityProfile::new(format!("{} (copy)", draft.name));
             let copy = CapabilityProfile {
                 id: fresh.id,

@@ -1187,16 +1187,19 @@ impl Store {
         let rows = stmt.query_map([], |row| {
             let id: String = row.get(0)?;
             let name: String = row.get(1)?;
-            let selections_s: String = row.get(2)?;
+            let stored = row
+                .get::<_, String>(2)
+                .map_err(DbError::from)
+                .and_then(|json| Ok(serde_json::from_str::<StoredSelections>(&json)?));
             let created_s: String = row.get(3)?;
-            let selections: StoredSelections =
-                serde_json::from_str(&selections_s).unwrap_or_else(|e| {
-                    tracing::warn!(
-                        profile = %name,
-                        "Unreadable capability profile; its agents load everything: {e}"
-                    );
-                    StoredSelections::default()
-                });
+            let unreadable = stored.is_err();
+            let selections = stored.unwrap_or_else(|e| {
+                tracing::warn!(
+                    profile = %name,
+                    "Unreadable capability profile; its agents load everything: {e}"
+                );
+                StoredSelections::default()
+            });
             Ok(CapabilityProfile {
                 id,
                 name,
@@ -1207,6 +1210,7 @@ impl Store {
                 created_at: DateTime::parse_from_rfc3339(&created_s)
                     .map(|dt| dt.with_timezone(&Utc))
                     .unwrap_or_else(|_| Utc::now()),
+                unreadable,
             })
         })?;
         let mut profiles = Vec::new();
@@ -1217,6 +1221,12 @@ impl Store {
     }
 
     pub fn upsert_capability_profile(&self, profile: &CapabilityProfile) -> Result<(), DbError> {
+        if profile.unreadable {
+            return Err(DbError::Protected(
+                "The stored data of an unreadable profile is kept until it is replaced on purpose"
+                    .to_string(),
+            ));
+        }
         let selections = serde_json::to_string(&StoredSelections {
             skills: profile.skills.clone(),
             plugins: profile.plugins.clone(),

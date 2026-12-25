@@ -6,7 +6,7 @@ use serde_json::Value;
 
 use crate::db::Store;
 use crate::model::{backtick_names, CapabilityCatalog, CapabilityState};
-use crate::runtime::slash::{parse_frontmatter, read_definition, scan_claude_commands};
+use crate::runtime::slash::{dir_paths, parse_frontmatter, read_definition, scan_claude_commands};
 
 const UNMANAGED_PLUGIN_SOURCES: [&str; 2] = ["@builtin", "@inline"];
 
@@ -84,30 +84,33 @@ pub fn read_rule_mentions(user_claude_dir: &Path) -> Option<BTreeSet<String>> {
 }
 
 pub fn load_capability_state(store: &Store) -> CapabilityState {
+    let mut load_problems = Vec::new();
     let profiles = store.load_capability_profiles().unwrap_or_else(|e| {
         tracing::error!("Failed to load capability profiles; agents load everything: {e}");
+        load_problems.push(format!(
+            "The saved profiles cannot be loaded, so every agent loads everything: {e}"
+        ));
         Vec::new()
     });
     let catalog = store.load_capability_catalog().unwrap_or_else(|e| {
         tracing::error!("Failed to load the capability catalog; starting empty: {e}");
+        load_problems.push(format!(
+            "The saved list of known items could not be read. Scans and Claude turns fill it \
+             again; until then, profiles leave out less: {e}"
+        ));
         CapabilityCatalog::default()
     });
-    CapabilityState { profiles, catalog }
+    CapabilityState {
+        profiles,
+        catalog,
+        load_problems,
+        save_problem: None,
+    }
 }
 
 fn scan_agent_names(dir: &Path) -> BTreeSet<String> {
-    let entries = match std::fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(e) => {
-            if e.kind() != ErrorKind::NotFound {
-                tracing::warn!("Cannot scan {}: {e}", dir.display());
-            }
-            return BTreeSet::new();
-        }
-    };
-    entries
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
+    dir_paths(dir)
+        .into_iter()
         .filter(|path| path.extension().is_some_and(|ext| ext == "md"))
         .filter_map(|path| parse_frontmatter(&read_definition(&path)?).name)
         .filter(|name| is_deniable_agent(name))
@@ -228,5 +231,62 @@ mod tests {
         let state = load_capability_state(&store);
         assert_eq!(state.profiles, vec![profile]);
         assert!(state.catalog.is_empty());
+        assert_eq!(state.load_problems.len(), 1, "{:?}", state.load_problems);
+        assert!(state.load_problems[0].contains("known items"));
+    }
+
+    #[test]
+    fn profiles_that_cannot_be_loaded_are_reported() {
+        let dir = TempTree::new(&[("keep", "")]);
+        let db_path = dir.0.join("agent_lab.db");
+        let store = Store::open(&db_path).unwrap();
+        assert!(load_capability_state(&store).load_problems.is_empty());
+        rusqlite::Connection::open(&db_path)
+            .unwrap()
+            .execute("DROP TABLE capability_profiles", [])
+            .unwrap();
+        let state = load_capability_state(&store);
+        assert_eq!(state.load_problems.len(), 1, "{:?}", state.load_problems);
+        assert!(state.load_problems[0].contains("profiles"));
+    }
+
+    #[derive(Clone, Default)]
+    struct LogBuffer(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogBuffer {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn logs_of_a_scan(user_claude_dir: &Path) -> String {
+        let buffer = LogBuffer::default();
+        let writer = buffer.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || scan_capabilities(user_claude_dir, &[]));
+        let bytes = buffer.0.lock().unwrap().clone();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_scanned_is_logged_but_a_missing_one_is_not() {
+        let broken = TempTree::new(&[("skills", ""), ("commands", ""), ("agents", "")]);
+        let logs = logs_of_a_scan(&broken.0);
+        for folder in ["skills", "commands", "agents"] {
+            let path = broken.0.join(folder);
+            assert!(
+                logs.contains(&format!("Cannot scan {}", path.display())),
+                "{logs}"
+            );
+        }
+        assert_eq!(logs_of_a_scan(&broken.0.join("missing")), "");
     }
 }

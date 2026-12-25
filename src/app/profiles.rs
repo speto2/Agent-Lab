@@ -4,7 +4,7 @@ use std::sync::Arc;
 use eframe::egui;
 use uuid::Uuid;
 
-use super::{log_db, AgentLabApp};
+use super::AgentLabApp;
 use crate::db::DbError;
 use crate::model::{AgentConfig, CapabilityCatalog, CapabilityProfile};
 use crate::runtime::RuntimeCommand;
@@ -27,14 +27,16 @@ impl AgentLabApp {
             Some(mentions) => merged.with_rule_references(mentions),
             None => merged,
         };
-        if catalog == self.capabilities.catalog {
+        if catalog == self.capabilities.catalog && self.capabilities.save_problem.is_none() {
             return;
         }
-        log_db(
-            "save capability catalog",
-            self.store.save_capability_catalog(&catalog),
-        );
-        Arc::make_mut(&mut self.capabilities).catalog = catalog;
+        let saved = self.store.save_capability_catalog(&catalog);
+        let state = Arc::make_mut(&mut self.capabilities);
+        state.catalog = catalog;
+        state.save_problem = saved.err().map(|e| {
+            tracing::error!("Failed to save capability catalog: {e}");
+            format!("The list of known items could not be saved. Agent Lab will try again: {e}")
+        });
     }
 
     pub(super) fn open_profile_manager(&mut self) {
@@ -126,6 +128,7 @@ mod tests {
     use super::*;
     use crate::db::{Store, CAPABILITY_CATALOG_KEY};
     use crate::model::{CapabilityLimits, DiscoveredMcp, Lab, McpStatus, Provider, Selection};
+    use crate::runtime::terminal::{GridSize, TerminalSession};
     use crate::runtime::{RuntimeEvent, RuntimeHandle};
     use crate::ui::lab_dialog::AddAgentDialogState;
     use std::path::PathBuf;
@@ -352,6 +355,54 @@ mod tests {
         assert_eq!(app.agents[0].session_id, None);
         assert_eq!(app.store.load_all_agents().unwrap()[0].session_id, None);
         assert!(app.messages[&agent.id].iter().any(|m| m.content == "go"));
+    }
+
+    #[test]
+    fn a_fresh_session_is_refused_while_the_terminal_is_open() {
+        let (mut app, _commands, _profile, agent) = app_with_a_profile();
+        let terminal = TerminalSession::spawn(
+            "sleep",
+            &["30".into()],
+            std::path::Path::new("/"),
+            GridSize { cols: 80, rows: 24 },
+            egui::Context::default(),
+        )
+        .unwrap();
+        app.terminals.insert(agent.id, terminal);
+        app.start_fresh_session(agent.id);
+        assert_eq!(app.agents[0].session_id.as_deref(), Some("sess-1"));
+        assert!(app.terminals.contains_key(&agent.id));
+        let last = app.messages[&agent.id].last().unwrap();
+        assert!(last.content.contains("No fresh session"));
+    }
+
+    #[test]
+    fn a_catalog_that_cannot_be_saved_is_reported_and_saved_again_later() {
+        let dir = std::env::temp_dir().join(format!("agent-lab-catalog-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("agent_lab.db");
+        let store = Store::open(&db_path).unwrap();
+        let (mut app, _events, _commands) = app_with(store.clone());
+        let other = rusqlite::Connection::open(&db_path).unwrap();
+        other
+            .execute_batch(&format!(
+                "CREATE TRIGGER full BEFORE INSERT ON app_settings
+                 WHEN NEW.key = '{CAPABILITY_CATALOG_KEY}'
+                 BEGIN SELECT RAISE(FAIL, 'disk full'); END;"
+            ))
+            .unwrap();
+
+        app.merge_capabilities(&skills(&["caveman"]), None);
+        assert_eq!(app.capabilities.catalog.skills, set(&["caveman"]));
+        let problem = app.capabilities.save_problem.clone().expect("a problem");
+        assert!(problem.contains("disk full"), "{problem}");
+
+        other.execute_batch("DROP TRIGGER full;").unwrap();
+        app.merge_capabilities(&skills(&["caveman"]), None);
+        assert_eq!(app.capabilities.save_problem, None);
+        let saved = store.load_capability_catalog().unwrap();
+        assert_eq!(saved.skills, set(&["caveman"]));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
