@@ -31,7 +31,6 @@ pub const AUTO_WATCH_DEFAULT_KEY: &str = "overseer.auto_watch_default";
 pub const LO_BACKFILL_PENDING_KEY: &str = "overseer.lo_backfill_pending";
 pub const CAPABILITY_CATALOG_KEY: &str = "claude_capability_catalog_json";
 
-/// The `capability_profiles.selections_json` column.
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 struct StoredSelections {
@@ -1241,7 +1240,6 @@ impl Store {
         Ok(())
     }
 
-    /// Deletes a profile and puts the agents that used it back on Full.
     pub fn delete_capability_profile(&self, profile_id: &str) -> Result<(), DbError> {
         let mut conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
         let tx = conn.transaction()?;
@@ -1257,7 +1255,6 @@ impl Store {
         Ok(())
     }
 
-    /// The saved catalog, or an empty one when nothing was discovered yet.
     pub fn load_capability_catalog(&self) -> Result<CapabilityCatalog, DbError> {
         match self.get_setting(CAPABILITY_CATALOG_KEY)? {
             Some(raw) => Ok(serde_json::from_str(&raw)?),

@@ -76,8 +76,6 @@ pub struct TurnRequest {
     /// (values below 100_000 are ignored).
     pub auto_compact_window: Option<u64>,
     pub browser_mcp: Option<BrowserMcp>,
-    /// What the agent's capability profile switches off (`claude` only);
-    /// `None` loads everything.
     pub capability_limits: Option<CapabilityLimits>,
 }
 
@@ -227,12 +225,8 @@ pub enum RuntimeEvent {
         /// for a CLI list.
         scan_id: Option<u64>,
     },
-    /// Skills, sub-agents, MCP servers and plugins that `claude` can load, from
-    /// a stream's init line or a `ScanCapabilities` folder scan.
     CapabilitiesDiscovered {
         found: CapabilityCatalog,
-        /// Names in backticks in the user's global CLAUDE.md; `None` when this
-        /// source did not read it.
         rule_mentions: Option<BTreeSet<String>>,
     },
     AgyBrowserRegistered(Result<String, String>),
@@ -274,7 +268,6 @@ pub enum ParsedStreamItem {
     ContextTokens(u64),
     /// Commands listed by a CLI `init` line.
     SlashCommands(Vec<crate::runtime::slash::SlashCommandInfo>),
-    /// What a `claude` `init` line says it can load.
     Capabilities(CapabilityCatalog),
     FinalResult {
         text: Option<String>,

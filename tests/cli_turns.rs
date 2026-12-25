@@ -286,8 +286,6 @@ fn env_wrapper_removes_listed_keys() {
     );
 }
 
-// --- Capability limits ---
-
 fn some_limits() -> CapabilityLimits {
     let set = |names: &[&str]| names.iter().map(|s| s.to_string()).collect();
     CapabilityLimits {
@@ -299,7 +297,6 @@ fn some_limits() -> CapabilityLimits {
     }
 }
 
-/// The value of the only `--settings` flag.
 fn only_settings(args: &[String]) -> serde_json::Value {
     let flags = args.iter().filter(|a| *a == "--settings").count();
     assert_eq!(flags, 1, "exactly one --settings flag: {args:?}");
@@ -353,8 +350,6 @@ fn claude_arguments_without_limits_are_unchanged() {
     }
 }
 
-/// A second `--settings` flag would silently replace the first one, and with
-/// it the sandbox.
 #[test]
 fn sandbox_and_limits_share_one_settings_flag() {
     let mut req = request(Provider::Claude, PathBuf::from("/tmp"));

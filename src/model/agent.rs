@@ -124,7 +124,6 @@ impl PermissionMode {
     }
 }
 
-/// Name of the MCP server that Browser Access attaches.
 pub const BROWSER_MCP_NAME: &str = "labbrowser";
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, Default)]
@@ -299,7 +298,6 @@ pub struct AgentConfig {
     pub memory_auto_prune: bool,
     #[serde(default)]
     pub browser_access: BrowserAccess,
-    /// Id of a `CapabilityProfile`; `None` means Full (everything loads).
     #[serde(default)]
     pub capability_profile_id: Option<String>,
 }

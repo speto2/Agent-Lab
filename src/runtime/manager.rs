@@ -78,9 +78,6 @@ pub enum RuntimeCommand {
         /// Echoed back so the app can drop a scan made stale meanwhile.
         scan_id: u64,
     },
-    /// Scan `~/.claude` and these Labs for skills and sub-agents, and read the
-    /// names in the global CLAUDE.md; answers with
-    /// `RuntimeEvent::CapabilitiesDiscovered`.
     ScanCapabilities {
         lab_roots: Vec<std::path::PathBuf>,
     },
@@ -858,7 +855,6 @@ fn spawn_slash_scan(
     });
 }
 
-/// Reads skill and sub-agent folders off the UI thread (blocking file IO).
 fn spawn_capability_scan(
     lab_roots: Vec<std::path::PathBuf>,
     event_tx: mpsc::UnboundedSender<RuntimeEvent>,

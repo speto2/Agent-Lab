@@ -582,7 +582,7 @@ async fn workflow_steps_carry_the_limits_of_each_agents_profile() {
     }
     store.upsert_workflow(&wf).unwrap();
 
-    let seen: Arc<Mutex<Vec<(String, Option<CapabilityLimits>)>>> = Arc::default();
+    let seen = Arc::new(Mutex::new(Vec::new()));
     let log = seen.clone();
     let executor = FnExecutor(move |req: &TurnRequest| {
         log.lock()

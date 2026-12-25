@@ -360,8 +360,6 @@ pub struct AgentLabApp {
     profile_dialog: Option<ProfileDialogState>,
     /// User-created Role & Personality presets (built-ins live in `model::preset`).
     custom_presets: Vec<BehaviorPreset>,
-    /// Capability profiles and the names discovered for them. Shared with the
-    /// open agent windows.
     capabilities: Arc<CapabilityState>,
     workflow_panel_state: WorkflowPanelState,
 
@@ -1593,7 +1591,6 @@ impl eframe::App for AgentLabApp {
             }
         }
 
-        // 12. Capability Profiles Manager Window
         self.show_profile_manager(ctx);
 
         // 13. Roles & Personalities Manager Window

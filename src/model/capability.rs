@@ -1,7 +1,3 @@
-//! Capability profiles: which skills, plugins, sub-agents and MCP servers an
-//! agent may load. Provider-neutral; `runtime::claude` turns the limits into
-//! CLI settings (ADR 0009).
-
 use std::collections::BTreeSet;
 
 use chrono::{DateTime, Utc};
@@ -10,10 +6,8 @@ use uuid::Uuid;
 
 use crate::model::{AgentConfig, Provider, BROWSER_MCP_NAME};
 
-/// Prefix of the display names of the account's claude.ai connectors.
 const CLAUDE_AI_CONNECTOR_PREFIX: &str = "claude.ai ";
 
-/// What a profile keeps of one kind of capability.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Selection {
@@ -51,7 +45,6 @@ pub struct CapabilityProfile {
 }
 
 impl CapabilityProfile {
-    /// A profile that keeps everything.
     pub fn new(name: impl Into<String>) -> Self {
         Self {
             id: format!("profile:{}", Uuid::new_v4()),
@@ -64,8 +57,6 @@ impl CapabilityProfile {
         }
     }
 
-    /// A lean starting point: only what the user's rules mention, and every
-    /// plugin, because a disabled plugin also takes its hooks with it.
     pub fn new_lean(name: impl Into<String>, catalog: &CapabilityCatalog) -> Self {
         let mentioned = |known: &BTreeSet<String>| {
             Selection::Only(
@@ -83,7 +74,6 @@ impl CapabilityProfile {
         }
     }
 
-    /// The names to switch off: everything known minus the selection.
     pub fn limits(&self, catalog: &CapabilityCatalog) -> CapabilityLimits {
         let skills = catalog
             .skills
@@ -110,7 +100,6 @@ impl CapabilityProfile {
         }
     }
 
-    /// Known items that `text` mentions in backticks but this profile removes.
     pub fn left_out_mentions(&self, catalog: &CapabilityCatalog, text: &str) -> BTreeSet<String> {
         let limits = self.limits(catalog);
         backtick_names(text)
@@ -120,16 +109,13 @@ impl CapabilityProfile {
     }
 }
 
-/// Everything known to exist, whether or not an agent uses it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CapabilityCatalog {
     pub skills: BTreeSet<String>,
-    /// Plugin ids, `name@marketplace`.
     pub plugins: BTreeSet<String>,
     pub subagents: BTreeSet<String>,
     pub mcp_servers: BTreeSet<String>,
-    /// Known names that the user's global CLAUDE.md mentions in backticks.
     pub rule_referenced: BTreeSet<String>,
 }
 
@@ -141,9 +127,6 @@ impl CapabilityCatalog {
             && self.mcp_servers.is_empty()
     }
 
-    /// Adds the names in `incoming`. Names are never removed: a lean agent
-    /// reports less than what exists, and a stale name in a deny list is
-    /// harmless. Rule references are left to [`Self::with_rule_references`].
     pub fn merged(&self, incoming: &CapabilityCatalog) -> Self {
         Self {
             skills: &self.skills | &incoming.skills,
@@ -159,7 +142,6 @@ impl CapabilityCatalog {
         }
     }
 
-    /// Replaces the rule references with the known names among `mentions`.
     pub fn with_rule_references(&self, mentions: &BTreeSet<String>) -> Self {
         let known = |name: &String| {
             [
@@ -177,8 +159,6 @@ impl CapabilityCatalog {
         }
     }
 
-    /// The known plugin that a `plugin:skill` name belongs to. Such a skill is
-    /// switched off only together with its plugin.
     pub fn plugin_of_skill(&self, skill: &str) -> Option<&str> {
         let (prefix, _) = skill.split_once(':')?;
         self.plugins
@@ -188,14 +168,12 @@ impl CapabilityCatalog {
     }
 }
 
-/// Names to switch off for one turn.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CapabilityLimits {
     pub skills: BTreeSet<String>,
     pub plugins: BTreeSet<String>,
     pub subagents: BTreeSet<String>,
     pub mcp_servers: BTreeSet<String>,
-    /// Every known claude.ai connector is in `mcp_servers`.
     pub all_claude_ai_connectors: bool,
 }
 
@@ -219,7 +197,6 @@ impl CapabilityLimits {
     }
 }
 
-/// The saved profiles and the catalog they are subtracted from.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CapabilityState {
     pub profiles: Vec<CapabilityProfile>,
@@ -231,8 +208,6 @@ impl CapabilityState {
         self.profiles.iter().find(|p| p.id == id)
     }
 
-    /// The limits for one turn of `agent`, or `None` when it gets everything:
-    /// no profile, a profile that no longer exists, or an `agy` agent.
     pub fn limits_for(&self, agent: &AgentConfig) -> Option<CapabilityLimits> {
         if agent.provider != Provider::Claude {
             return None;
@@ -250,15 +225,10 @@ pub fn is_claude_ai_connector(server: &str) -> bool {
     server.starts_with(CLAUDE_AI_CONNECTOR_PREFIX)
 }
 
-/// Whether a profile controls this server. Browser Access controls
-/// `labbrowser`, and a plugin's own servers (`plugin:<plugin>:<server>`, which
-/// `claude mcp list` parses to `plugin`) follow their plugin.
 fn is_profile_mcp_server(name: &str) -> bool {
     name != BROWSER_MCP_NAME && name != "plugin" && !name.starts_with("plugin:")
 }
 
-/// The inline code spans of a Markdown text, without a leading `/`. Fenced
-/// code blocks are skipped.
 pub fn backtick_names(text: &str) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
     let mut in_fence = false;
@@ -272,7 +242,6 @@ pub fn backtick_names(text: &str) -> BTreeSet<String> {
         }
         let line = line.replace("``", "`");
         let parts: Vec<&str> = line.split('`').collect();
-        // Odd parts are inside backticks; the last part has no closing one.
         let closed = parts.len().saturating_sub(1);
         for span in parts[..closed].iter().skip(1).step_by(2) {
             let name = span.trim().trim_start_matches('/');
@@ -420,7 +389,6 @@ mod tests {
         );
     }
 
-    /// Servers of a plugin come and go with the plugin.
     #[test]
     fn merging_leaves_out_mcp_servers_that_belong_to_a_plugin() {
         let incoming = CapabilityCatalog {

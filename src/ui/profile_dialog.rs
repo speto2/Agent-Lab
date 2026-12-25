@@ -1,5 +1,3 @@
-//! Manager for capability profiles, and the picker that assigns one.
-
 use std::collections::BTreeSet;
 
 use eframe::egui::{self, RichText};
@@ -9,22 +7,18 @@ use crate::model::{
 };
 use crate::ui::theme;
 
-/// Height of each item list; skills alone can be about 170 rows.
 const ITEM_LIST_HEIGHT: f32 = 150.0;
 
 #[derive(Debug, Clone, Default)]
 pub struct ProfileDialogState {
     pub selected_id: Option<String>,
-    /// Draft being created or edited.
     pub editing: Option<CapabilityProfile>,
     pub is_new_draft: bool,
-    /// Delete was clicked once; the dialog shows who uses the profile.
     pub confirm_delete: bool,
     pub error: Option<String>,
     search: SectionSearch,
 }
 
-/// The search text of each section.
 #[derive(Debug, Clone, Default)]
 struct SectionSearch {
     skills: String,
@@ -55,8 +49,6 @@ pub enum ProfileDialogAction {
     Close,
 }
 
-/// "Capabilities" picker: Full, every profile, and "Manage". Returns `true` if
-/// the user clicked "Manage". Only Claude agents can use a profile.
 pub fn show_profile_picker(
     ui: &mut egui::Ui,
     id_salt: impl std::hash::Hash,
@@ -104,7 +96,6 @@ pub fn show_profile_picker(
     open_manager
 }
 
-/// Floating manager for creating, changing, duplicating and deleting profiles.
 pub fn show_profile_dialog(
     ctx: &egui::Context,
     state: &mut ProfileDialogState,
@@ -287,7 +278,6 @@ fn show_editor_buttons(
     action
 }
 
-/// The draft with a trimmed name, or why it cannot be saved.
 fn validated(
     draft: &CapabilityProfile,
     profiles: &[CapabilityProfile],
@@ -356,13 +346,11 @@ fn show_sections(
     .show(ui, &mut draft.plugins, &mut search.plugins);
 }
 
-/// One kind of capability in the editor.
 struct Section<'a> {
     title: &'a str,
     note: &'a str,
     known: &'a BTreeSet<String>,
     rules: &'a BTreeSet<String>,
-    /// Set for plugins: lists each plugin's skills below it.
     plugins_of: Option<&'a CapabilityCatalog>,
 }
 
@@ -377,7 +365,6 @@ impl Section<'_> {
                     *selection = Selection::All;
                 }
                 if ui.radio(!all, "Only selected").clicked() && all {
-                    // Start from what loads today, so nothing disappears unseen.
                     *selection = Selection::Only(self.known.clone());
                 }
                 if let Selection::Only(names) = selection {
@@ -400,7 +387,6 @@ impl Section<'_> {
     }
 
     fn show_items(&self, ui: &mut egui::Ui, names: &mut BTreeSet<String>, search: &mut String) {
-        // Selected names that no longer exist stay listed, so they can be unticked.
         let query = search.trim().to_lowercase();
         let rows: Vec<String> = self
             .known

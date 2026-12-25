@@ -1,6 +1,3 @@
-//! Capability profiles in the app: the discovered catalog, its scans, and the
-//! profile manager.
-
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -14,15 +11,12 @@ use crate::runtime::RuntimeCommand;
 use crate::ui::profile_dialog::{show_profile_dialog, ProfileDialogAction, ProfileDialogState};
 
 impl AgentLabApp {
-    /// Reads the skill and sub-agent folders of the user and of every Lab in
-    /// the background; answers with `RuntimeEvent::CapabilitiesDiscovered`.
     pub(super) fn request_capability_scan(&self) {
         self.runtime.send(RuntimeCommand::ScanCapabilities {
             lab_roots: self.labs.iter().map(|l| l.root_path.clone()).collect(),
         });
     }
 
-    /// Adds newly discovered names to the catalog and saves it if it changed.
     pub(super) fn merge_capabilities(
         &mut self,
         found: &CapabilityCatalog,
@@ -84,7 +78,6 @@ impl AgentLabApp {
         Ok(())
     }
 
-    /// Deletes a profile and puts its agents, and open drafts, back on Full.
     pub(super) fn delete_profile(&mut self, id: &str) -> Result<(), DbError> {
         self.store.delete_capability_profile(id)?;
         Arc::make_mut(&mut self.capabilities)
@@ -103,9 +96,6 @@ impl AgentLabApp {
         Ok(())
     }
 
-    /// Drops the CLI session so a changed profile takes full effect. Unlike
-    /// "New Session" it keeps the chat. A reset during a turn would count as a
-    /// user stop (ADR 0008), so it is refused then.
     pub(super) fn start_fresh_session(&mut self, agent_id: Uuid) {
         if self.turn_is_running(agent_id) || self.terminal_live(agent_id) {
             self.push_system_message(
@@ -203,7 +193,6 @@ mod tests {
                 rule_mentions: Some(set(&["caveman", "git push"])),
             })
             .unwrap();
-        // A CLI init line says nothing about the rules.
         events
             .send(RuntimeEvent::CapabilitiesDiscovered {
                 found: skills(&["other"]),
@@ -242,7 +231,6 @@ mod tests {
         );
     }
 
-    /// The limits of the turn that a chat prompt to this agent sends.
     fn limits_of_a_chat_turn(provider: Provider) -> Option<CapabilityLimits> {
         let store = Store::open_in_memory().unwrap();
         store
@@ -299,7 +287,6 @@ mod tests {
         assert_eq!(cleared.capability_profile_id, None);
     }
 
-    /// An app with one saved profile and one Claude agent that uses it.
     fn app_with_a_profile() -> (AgentLabApp, Commands, CapabilityProfile, AgentConfig) {
         let store = Store::open_in_memory().unwrap();
         let profile = CapabilityProfile::new("Lean");

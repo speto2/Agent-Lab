@@ -1,6 +1,3 @@
-//! Discovers which skills, sub-agents, MCP servers and plugins `claude` can
-//! load: from the `system/init` line of each turn and from a folder scan.
-
 use std::collections::BTreeSet;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -11,10 +8,8 @@ use crate::db::Store;
 use crate::model::{backtick_names, CapabilityCatalog, CapabilityState};
 use crate::runtime::slash::{parse_frontmatter, read_definition, scan_claude_commands};
 
-/// Marketplaces of plugins that a settings file cannot switch off.
 const UNMANAGED_PLUGIN_SOURCES: [&str; 2] = ["@builtin", "@inline"];
 
-/// The names listed by a `claude` `system/init` stream line.
 pub fn catalog_from_init(init: &Value) -> CapabilityCatalog {
     let items = |key: &str| {
         init.get(key)
@@ -53,8 +48,6 @@ pub fn catalog_from_init(init: &Value) -> CapabilityCatalog {
     }
 }
 
-/// Scans the user's `~/.claude` and every Lab's `.claude` for skills, commands
-/// and sub-agents. Blocking file IO. Unreadable files are skipped.
 pub fn scan_capabilities(user_claude_dir: &Path, lab_roots: &[PathBuf]) -> CapabilityCatalog {
     let user_only = [user_claude_dir.to_path_buf()];
     let roots = if lab_roots.is_empty() {
@@ -78,8 +71,6 @@ pub fn scan_capabilities(user_claude_dir: &Path, lab_roots: &[PathBuf]) -> Capab
     }
 }
 
-/// The inline code names in the user's global `CLAUDE.md`; empty when there is
-/// no such file and `None` when it cannot be read.
 pub fn read_rule_mentions(user_claude_dir: &Path) -> Option<BTreeSet<String>> {
     let path = user_claude_dir.join("CLAUDE.md");
     match std::fs::read_to_string(&path) {
@@ -92,8 +83,6 @@ pub fn read_rule_mentions(user_claude_dir: &Path) -> Option<BTreeSet<String>> {
     }
 }
 
-/// The saved profiles and catalog. What cannot be loaded is logged and left
-/// empty, so agents fall back to Full.
 pub fn load_capability_state(store: &Store) -> CapabilityState {
     let profiles = store.load_capability_profiles().unwrap_or_else(|e| {
         tracing::error!("Failed to load capability profiles; agents load everything: {e}");
@@ -125,7 +114,6 @@ fn scan_agent_names(dir: &Path) -> BTreeSet<String> {
         .collect()
 }
 
-/// Parentheses would break the `Agent(name)` permission rule.
 fn is_deniable_agent(name: &str) -> bool {
     !name.is_empty() && !name.contains(['(', ')'])
 }
@@ -192,7 +180,6 @@ mod tests {
         let tree = TempTree::new(&[
             ("home/skills/caveman/SKILL.md", "---\nname: caveman\n---\n"),
             ("home/commands/pr.md", "Open a PR"),
-            // The frontmatter name counts, not the file name.
             ("home/agents/file-a.md", "---\nname: git-preflight\n---\n"),
             ("home/agents/no-name.md", "Just text"),
             ("home/agents/notes.txt", "---\nname: not-markdown\n---\n"),

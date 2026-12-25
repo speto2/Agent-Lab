@@ -458,8 +458,6 @@ pub(super) fn show_config_tab(
     });
 }
 
-/// What the chosen profile means for this agent: it cannot shrink a running
-/// session, and it may leave out something the agent is told to use.
 fn show_profile_notes(
     ui: &mut egui::Ui,
     agent: &AgentConfig,

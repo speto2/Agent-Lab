@@ -4015,8 +4015,6 @@ fn remote_settings_tab_shows_the_pairing_code_and_paired_devices() {
     assert!(!listed.contains(&devices[0].token_hash));
 }
 
-// --- Capability profiles ---
-
 fn capability_names(prefix: &str, count: usize) -> std::collections::BTreeSet<String> {
     (0..count).map(|i| format!("{prefix}-{i:03}")).collect()
 }
@@ -4033,7 +4031,6 @@ fn large_capability_catalog() -> agent_lab::model::CapabilityCatalog {
     }
 }
 
-/// Runs one frame and returns every painted text with its position.
 fn placed_texts(
     ctx: &egui::Context,
     events: Vec<egui::Event>,
@@ -4071,7 +4068,6 @@ fn placed_texts(
     texts
 }
 
-/// Clicks the widget that shows `label`, over as many frames as a click needs.
 fn click_text(ctx: &egui::Context, label: &str, mut ui: impl FnMut(&egui::Context)) {
     placed_texts(ctx, Vec::new(), &mut ui);
     let texts = placed_texts(ctx, Vec::new(), &mut ui);
@@ -4130,7 +4126,6 @@ fn profile_manager_and_add_agent_dialog_render_with_many_items_and_with_none() {
                     &state.profiles,
                 );
             });
-            // The first frame only measures the windows.
             if step == 0 {
                 continue;
             }
@@ -4156,7 +4151,6 @@ fn profile_editor_marks_rule_items_and_lists_skills_under_their_plugin() {
     dialog.start_new(&state.catalog);
     if let Some(draft) = dialog.editing.as_mut() {
         draft.plugins = Selection::Only(state.catalog.plugins.clone());
-        // Keeps the plugin section above the fold.
         draft.subagents = Selection::All;
         draft.mcp_servers = Selection::All;
     }
@@ -4168,7 +4162,6 @@ fn profile_editor_marks_rule_items_and_lists_skills_under_their_plugin() {
     assert!(text.contains("skill-000 (used by your rules)"), "{text}");
     assert!(text.contains("skill-001"), "{text}");
     assert!(!text.contains("skill-150"), "rows are virtual: {text}");
-    // 200 skills; the plugin's own skill is not one of them.
     assert!(text.contains("1 of 200"), "{text}");
     assert!(text.contains("Skills: ecc:plan"), "{text}");
 }
@@ -4261,7 +4254,6 @@ fn the_profile_picker_is_disabled_for_agy() {
         assert_eq!(text.contains("Lean"), enabled, "{text}");
         click_text(&ctx, "Manage", &mut show);
         assert_eq!(manage_clicks, usize::from(enabled));
-        // The stored choice survives a look at an `agy` agent.
         assert_eq!(selected, Some(profiles[0].id.clone()));
     }
 }
@@ -4320,7 +4312,6 @@ fn config_tab_explains_a_profile_during_a_session() {
                 }
             }
         };
-        // The section is below the fold of the default window size.
         placed_texts(&ctx, Vec::new(), &mut show);
         let tab = placed_texts(&ctx, Vec::new(), &mut show);
         let pos = tab.iter().find(|(t, _)| t == "IDENTITY").unwrap().1;

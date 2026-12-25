@@ -21,11 +21,6 @@ use crate::runtime::turn::run_cli_turn;
 /// (bubblewrap on Linux) for one session, without touching settings files.
 pub const CLAUDE_SANDBOX_SETTINGS: &str = r#"{"sandbox":{"enabled":true}}"#;
 
-/// The inline `--settings` JSON for one session, or `None` when it needs none.
-///
-/// This is the only place that may produce a `--settings` value: `claude` uses
-/// just the last `--settings` flag, so a second one would silently drop the
-/// sandbox (ADR 0009).
 fn claude_settings_json(sandbox: bool, limits: Option<&CapabilityLimits>) -> Option<String> {
     let Some(limits) = limits.filter(|l| !l.is_empty()) else {
         return sandbox.then(|| CLAUDE_SANDBOX_SETTINGS.to_string());
@@ -35,7 +30,6 @@ fn claude_settings_json(sandbox: bool, limits: Option<&CapabilityLimits>) -> Opt
         settings.insert("sandbox".into(), json!({"enabled": true}));
     }
     if !limits.skills.is_empty() {
-        // Not "off": that also hides the skill from the user's `/name` list.
         let overrides: Map<String, Value> = limits
             .skills
             .iter()
@@ -125,8 +119,7 @@ pub fn build_claude_interactive_args(
 }
 
 /// Flags shared by headless turns and interactive sessions: model, effort,
-/// persona, settings (sandbox and capability limits), permission mode and extra
-/// directories.
+/// persona, permission mode and extra directories.
 fn claude_session_flags(req: &TurnRequest) -> Vec<OsString> {
     let mut args: Vec<OsString> = Vec::new();
 

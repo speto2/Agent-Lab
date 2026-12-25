@@ -72,7 +72,6 @@ pub struct AgentWindowState {
     pub browser: BrowserViewState,
     pub avatar_picker: Option<ImagePickerState>,
     pub transcript: TranscriptLayout,
-    /// Profiles and catalog for the Config tab, refreshed by the app.
     pub capabilities: Arc<CapabilityState>,
 }
 
@@ -106,7 +105,6 @@ pub enum AgentWindowAction {
     ApproveOnce(Uuid),
     CancelTurn(Uuid),
     ResetSession(Uuid),
-    /// Drop the CLI session but keep the chat.
     StartFreshSession(Uuid),
     SaveConfig(Box<AgentConfig>),
     SwitchPermissionMode {
