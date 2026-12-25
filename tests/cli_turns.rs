@@ -490,6 +490,10 @@ case "$last" in
     echo '{"type":"result","subtype":"success","is_error":false,"result":"other CLI alive: '$alive'","session_id":"s-overlap"}'
     exit 0 ;;
   HANG) echo $$ > "$(dirname "$0")/claude.pid"; exec sleep 30 ;;
+  CAPABILITIES)
+    echo '{"type":"system","subtype":"init","session_id":"s-caps","skills":["caveman"],"agents":["Explore"]}'
+    echo '{"type":"result","subtype":"success","is_error":false,"result":"ok","session_id":"s-caps"}'
+    exit 0 ;;
   BADUTF8)
     printf '\377\376 not utf-8\n'
     echo '{"type":"result","subtype":"success","is_error":false,"result":"survived","session_id":"s-bad"}'
@@ -693,6 +697,21 @@ async fn claude_turn_streams_events_and_returns_outcome() {
     let args = read_args(&bin.join("claude.args"));
     assert!(has_pair(&args, "--settings", CLAUDE_SANDBOX_SETTINGS));
     assert!(has_pair(&args, "--output-format", "stream-json"));
+}
+
+#[tokio::test]
+async fn a_claude_turn_reports_the_capabilities_of_its_init_line() {
+    fake_bin_dir();
+    let mut req = request(Provider::Claude, scratch_dir("caps-lab"));
+    req.prompt = "CAPABILITIES".into();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (_cancel_tx, cancel_rx) = oneshot::channel();
+    run_claude_turn(req, tx, cancel_rx).await.expect("turn ok");
+    assert!(drain(&mut rx).iter().any(|e| matches!(
+        e,
+        RuntimeEvent::CapabilitiesDiscovered { found, rule_mentions: None }
+            if found.skills.contains("caveman") && found.subagents.contains("Explore")
+    )));
 }
 
 #[tokio::test]

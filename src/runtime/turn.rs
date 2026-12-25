@@ -122,6 +122,12 @@ impl<'a> TurnStream<'a> {
                     scan_id: None,
                 });
             }
+            ParsedStreamItem::Capabilities(found) => {
+                self.emit(RuntimeEvent::CapabilitiesDiscovered {
+                    found,
+                    rule_mentions: None,
+                });
+            }
             ParsedStreamItem::FinalResult {
                 text,
                 session_id,

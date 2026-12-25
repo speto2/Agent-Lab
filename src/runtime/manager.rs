@@ -78,6 +78,12 @@ pub enum RuntimeCommand {
         /// Echoed back so the app can drop a scan made stale meanwhile.
         scan_id: u64,
     },
+    /// Scan `~/.claude` and these Labs for skills and sub-agents, and read the
+    /// names in the global CLAUDE.md; answers with
+    /// `RuntimeEvent::CapabilitiesDiscovered`.
+    ScanCapabilities {
+        lab_roots: Vec<std::path::PathBuf>,
+    },
     RegisterAgyBrowser {
         host: String,
         port: u16,
@@ -213,10 +219,7 @@ struct TurnRunner {
 
 impl TurnRunner {
     fn session_policy(&self) -> SessionPolicy {
-        self.session_policy
-            .lock()
-            .map(|g| *g)
-            .unwrap_or_default()
+        self.session_policy.lock().map(|g| *g).unwrap_or_default()
     }
 
     fn compact_in_cooldown(&self, agent_id: Uuid) -> bool {
@@ -386,10 +389,9 @@ impl TurnRunner {
         req.auto_compact_window = (provider == Provider::Claude
             && policy.auto_compact_tokens >= 100_000)
             .then_some(policy.auto_compact_tokens);
-        let compact_base_req = (provider == Provider::Agy
-            && !is_raw_prompt
-            && policy.auto_compact_tokens > 0)
-            .then(|| req.clone());
+        let compact_base_req =
+            (provider == Provider::Agy && !is_raw_prompt && policy.auto_compact_tokens > 0)
+                .then(|| req.clone());
 
         let result = self.run_cli(req, inner_tx, cancel_rx, timeout_limit).await;
 
@@ -544,11 +546,7 @@ pub fn spawn_runtime(store: Store, initial_scheduler_enabled: bool) -> RuntimeHa
 
                 // Initial discovery & git status fetch
                 spawn_discovery(event_tx.clone(), repaint_for_thread.clone());
-                spawn_git_status_poll(
-                    store.clone(),
-                    event_tx.clone(),
-                    repaint_for_thread.clone(),
-                );
+                spawn_git_status_poll(store.clone(), event_tx.clone(), repaint_for_thread.clone());
 
                 // Periodic discovery poller (every 60 seconds)
                 let disc_tx = event_tx.clone();
@@ -571,7 +569,11 @@ pub fn spawn_runtime(store: Store, initial_scheduler_enabled: bool) -> RuntimeHa
                     ticker.tick().await; // skip immediate
                     loop {
                         ticker.tick().await;
-                        spawn_git_status_poll(git_store.clone(), git_tx.clone(), git_repaint.clone());
+                        spawn_git_status_poll(
+                            git_store.clone(),
+                            git_tx.clone(),
+                            git_repaint.clone(),
+                        );
                     }
                 });
 
@@ -690,6 +692,13 @@ pub fn spawn_runtime(store: Store, initial_scheduler_enabled: bool) -> RuntimeHa
                                 provider,
                                 lab_root,
                                 scan_id,
+                                event_tx.clone(),
+                                repaint_for_thread.clone(),
+                            );
+                        }
+                        RuntimeCommand::ScanCapabilities { lab_roots } => {
+                            spawn_capability_scan(
+                                lab_roots,
                                 event_tx.clone(),
                                 repaint_for_thread.clone(),
                             );
@@ -824,9 +833,7 @@ fn spawn_slash_scan(
             Provider::Claude => {
                 crate::runtime::slash::scan_claude_commands(&home.join(".claude"), &lab_root)
             }
-            Provider::Agy => {
-                crate::runtime::slash::scan_agy_commands(&home, &lab_root)
-            }
+            Provider::Agy => crate::runtime::slash::scan_agy_commands(&home, &lab_root),
         })
         .await;
         let commands = match scan {
@@ -842,6 +849,44 @@ fn spawn_slash_scan(
             commands,
             from_cli: false,
             scan_id: Some(scan_id),
+        });
+        if let Ok(guard) = repaint_ctx.lock() {
+            if let Some(ref ctx) = *guard {
+                ctx.request_repaint();
+            }
+        }
+    });
+}
+
+/// Reads skill and sub-agent folders off the UI thread (blocking file IO).
+fn spawn_capability_scan(
+    lab_roots: Vec<std::path::PathBuf>,
+    event_tx: mpsc::UnboundedSender<RuntimeEvent>,
+    repaint_ctx: Arc<Mutex<Option<eframe::egui::Context>>>,
+) {
+    tokio::spawn(async move {
+        let Some(home) = directories::UserDirs::new().map(|d| d.home_dir().to_path_buf()) else {
+            tracing::warn!("Capability scan skipped: no home directory");
+            return;
+        };
+        let scan = tokio::task::spawn_blocking(move || {
+            let user_dir = home.join(".claude");
+            (
+                crate::runtime::capabilities::scan_capabilities(&user_dir, &lab_roots),
+                crate::runtime::capabilities::read_rule_mentions(&user_dir),
+            )
+        })
+        .await;
+        let (found, rule_mentions) = match scan {
+            Ok(result) => result,
+            Err(e) => {
+                tracing::error!("Capability scan failed: {e}");
+                return;
+            }
+        };
+        let _ = event_tx.send(RuntimeEvent::CapabilitiesDiscovered {
+            found,
+            rule_mentions,
         });
         if let Ok(guard) = repaint_ctx.lock() {
             if let Some(ref ctx) = *guard {

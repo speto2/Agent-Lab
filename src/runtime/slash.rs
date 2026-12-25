@@ -367,7 +367,12 @@ fn scan_skills(dir: &Path) -> Vec<SlashCommandInfo> {
     };
     let mut dirs: Vec<(String, std::path::PathBuf)> = entries
         .filter_map(Result::ok)
-        .map(|entry| (entry.file_name().to_string_lossy().to_string(), entry.path()))
+        .map(|entry| {
+            (
+                entry.file_name().to_string_lossy().to_string(),
+                entry.path(),
+            )
+        })
         .collect();
     dirs.sort_by(|a, b| a.0.cmp(&b.0));
 
@@ -418,7 +423,7 @@ fn scan_commands(dir: &Path) -> Vec<SlashCommandInfo> {
         .collect()
 }
 
-fn read_definition(path: &Path) -> Option<String> {
+pub(super) fn read_definition(path: &Path) -> Option<String> {
     let meta = std::fs::metadata(path).ok()?;
     if !meta.is_file() || meta.len() > MAX_DEFINITION_BYTES {
         return None;
@@ -433,15 +438,15 @@ fn read_definition(path: &Path) -> Option<String> {
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
-struct Frontmatter {
-    name: Option<String>,
+pub(super) struct Frontmatter {
+    pub(super) name: Option<String>,
     description: Option<String>,
 }
 
 /// Reads `name` and `description` from a leading `---` YAML block (a UTF-8
 /// BOM before it is allowed). Handles plain (also multi-line), quoted and
 /// block (`>` / `|`) scalars; anything else is ignored.
-fn parse_frontmatter(text: &str) -> Frontmatter {
+pub(super) fn parse_frontmatter(text: &str) -> Frontmatter {
     let mut lines = text.trim_start_matches('\u{feff}').lines();
     if lines.next().map(str::trim) != Some("---") {
         return Frontmatter::default();

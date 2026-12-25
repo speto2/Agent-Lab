@@ -1,5 +1,6 @@
 mod events;
 mod overseer;
+mod profiles;
 mod remote;
 mod terminals;
 mod turns;
@@ -8,15 +9,16 @@ use chrono::{DateTime, Utc};
 use eframe::egui;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 use crate::db::Store;
 use crate::model::{
     ActivityEntry, AgentConfig, AgentStatus, AgentUsageStats, AgyQuotaSnapshot, BehaviorPreset,
-    BrowserAccess, ChatMessage, ClaudeRateLimitWindow, ClaudeUsageSnapshot, DiscoveredMcp, Lab,
-    LabGitStatus, LabLink, MemoryEntry, MemorySource, ModelOption, PresetKind, ToolCallRecord,
-    Workflow, WorkflowRun,
+    BrowserAccess, CapabilityState, ChatMessage, ClaudeRateLimitWindow, ClaudeUsageSnapshot,
+    DiscoveredMcp, Lab, LabGitStatus, LabLink, MemoryEntry, MemorySource, ModelOption, PresetKind,
+    ToolCallRecord, Workflow, WorkflowRun,
 };
 use crate::runtime::cdp::{self, BrowserConnectionStatus, BrowserTarget};
 use crate::runtime::scheduler::compute_next_run;
@@ -108,6 +110,7 @@ pub fn runtime_event_turn(ev: &RuntimeEvent) -> Option<TurnId> {
         | RuntimeEvent::TurnFailed { turn_id, .. }
         | RuntimeEvent::WorkflowTriggeredMessage { turn_id, .. } => Some(*turn_id),
         RuntimeEvent::SlashCommandsDiscovered { .. }
+        | RuntimeEvent::CapabilitiesDiscovered { .. }
         | RuntimeEvent::DiscoveryUpdated { .. }
         | RuntimeEvent::ClaudeRateLimitUpdated(_)
         | RuntimeEvent::WorkflowRunUpdated(_)
@@ -137,6 +140,7 @@ pub fn runtime_event_agent(ev: &RuntimeEvent) -> Option<Uuid> {
         | RuntimeEvent::WorkflowTriggeredMessage { agent_id, .. }
         | RuntimeEvent::SlashCommandsDiscovered { agent_id, .. } => Some(*agent_id),
         RuntimeEvent::DiscoveryUpdated { .. }
+        | RuntimeEvent::CapabilitiesDiscovered { .. }
         | RuntimeEvent::ClaudeRateLimitUpdated(_)
         | RuntimeEvent::WorkflowRunUpdated(_)
         | RuntimeEvent::HandoffPacketFired { .. }
@@ -349,6 +353,9 @@ pub struct AgentLabApp {
     persona_dialog: Option<PersonaDialogState>,
     /// User-created Role & Personality presets (built-ins live in `model::preset`).
     custom_presets: Vec<BehaviorPreset>,
+    /// Capability profiles and the names discovered for them. Shared with the
+    /// open agent windows.
+    capabilities: Arc<CapabilityState>,
     workflow_panel_state: WorkflowPanelState,
 
     // Overseers
@@ -396,6 +403,7 @@ impl AgentLabApp {
         let links = store.load_all_links().unwrap_or_default();
         let agents = store.load_all_agents().unwrap_or_default();
         let custom_presets = store.load_custom_presets().unwrap_or_default();
+        let capabilities = Arc::new(crate::runtime::capabilities::load_capability_state(&store));
         let workflows = store.load_all_workflows().unwrap_or_default();
         let runs = store.load_recent_workflow_runs(40).unwrap_or_default();
 
@@ -464,7 +472,7 @@ impl AgentLabApp {
         dispatch_guard.set_max_depth(app_settings.max_chain_depth);
         let remote = remote::RemoteAccess::load(&store);
 
-        Self {
+        let app = Self {
             store,
             runtime,
             repaint_registered: false,
@@ -511,6 +519,7 @@ impl AgentLabApp {
             connect_labs_dialog: None,
             persona_dialog: None,
             custom_presets,
+            capabilities,
             workflow_panel_state: WorkflowPanelState::default(),
             auto_watch_default,
             pending_feedback: HashMap::new(),
@@ -534,7 +543,9 @@ impl AgentLabApp {
             in_flight_browser_tools: HashMap::new(),
             browser_target_owners: HashMap::new(),
             remote,
-        }
+        };
+        app.request_capability_scan();
+        app
     }
 
     fn agent_name(&self, agent_id: Uuid) -> String {
