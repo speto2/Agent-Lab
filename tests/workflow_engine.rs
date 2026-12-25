@@ -528,7 +528,10 @@ async fn workflow_steps_apply_agent_role_and_personality_presets() {
     let reqs = exec.recorded.lock().unwrap();
     assert_eq!(reqs.len(), 1);
     assert!(reqs[0].agent.system_prompt.contains("## Role: Reviewer"));
-    assert!(reqs[0].agent.system_prompt.contains("## Personality: Surgical"));
+    assert!(reqs[0]
+        .agent
+        .system_prompt
+        .contains("## Personality: Surgical"));
     assert!(reqs[0]
         .agent
         .system_prompt
@@ -539,4 +542,76 @@ async fn workflow_steps_apply_agent_role_and_personality_presets() {
         .expect("workflow step must carry behavior_reminder");
     assert!(rem.contains("## Role: Reviewer"));
     assert!(rem.contains("## Personality: Surgical"));
+}
+
+#[tokio::test]
+async fn workflow_steps_carry_the_limits_of_each_agents_profile() {
+    use agent_lab::model::{CapabilityCatalog, CapabilityLimits, CapabilityProfile, Selection};
+    use std::sync::Mutex;
+
+    let set = |names: &[&str]| names.iter().map(|s| s.to_string()).collect();
+    let store = Store::open_in_memory().unwrap();
+    let lab = Lab::new("Lab", PathBuf::from("/tmp"), [0.0, 0.0]);
+    store.upsert_lab(&lab).unwrap();
+    store
+        .save_capability_catalog(&CapabilityCatalog {
+            skills: set(&["caveman", "vue-review"]),
+            ..CapabilityCatalog::default()
+        })
+        .unwrap();
+    let lean = CapabilityProfile {
+        skills: Selection::Only(set(&["caveman"])),
+        ..CapabilityProfile::new("Lean")
+    };
+    store.upsert_capability_profile(&lean).unwrap();
+
+    let mut wf = Workflow::new("Profiles");
+    for (order, (name, provider, profile)) in [
+        ("lean", Provider::Claude, Some(lean.id.clone())),
+        ("full", Provider::Claude, None),
+        ("gone", Provider::Claude, Some("profile:gone".to_string())),
+        ("agy", Provider::Agy, Some(lean.id.clone())),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut agent = AgentConfig::new(lab.id, name, "Worker", provider);
+        agent.capability_profile_id = profile;
+        store.upsert_agent(&agent).unwrap();
+        wf.steps.push(WorkflowStep::new(order + 1, agent.id, "go"));
+    }
+    store.upsert_workflow(&wf).unwrap();
+
+    let seen: Arc<Mutex<Vec<(String, Option<CapabilityLimits>)>>> = Arc::default();
+    let log = seen.clone();
+    let executor = FnExecutor(move |req: &TurnRequest| {
+        log.lock()
+            .unwrap()
+            .push((req.agent.name.clone(), req.capability_limits.clone()));
+        Ok("ok".to_string())
+    });
+    let (tx, _rx) = mpsc::unbounded_channel();
+    execute_workflow(
+        wf,
+        String::new(),
+        "Test".to_string(),
+        store,
+        Arc::new(executor),
+        tx,
+    )
+    .await;
+
+    let limits = CapabilityLimits {
+        skills: set(&["vue-review"]),
+        ..CapabilityLimits::default()
+    };
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [
+            ("lean".to_string(), Some(limits)),
+            ("full".to_string(), None),
+            ("gone".to_string(), None),
+            ("agy".to_string(), None),
+        ]
+    );
 }

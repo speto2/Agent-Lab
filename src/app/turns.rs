@@ -161,6 +161,7 @@ impl AgentLabApp {
 
         let browser_mcp = (agent.browser_access == BrowserAccess::Attach)
             .then(|| self.app_settings.browser_mcp_raw());
+        let capability_limits = self.capabilities.limits_for(&agent);
 
         self.runtime.send(RuntimeCommand::SendPrompt {
             req: Box::new(TurnRequest {
@@ -179,7 +180,7 @@ impl AgentLabApp {
                 force_system_prompt,
                 auto_compact_window: None,
                 browser_mcp,
-                capability_limits: None,
+                capability_limits,
             }),
         });
     }

@@ -42,7 +42,10 @@ impl AgentLabApp {
 mod tests {
     use super::*;
     use crate::db::{Store, CAPABILITY_CATALOG_KEY};
-    use crate::model::{DiscoveredMcp, McpStatus, Provider};
+    use crate::model::{
+        AgentConfig, CapabilityLimits, CapabilityProfile, DiscoveredMcp, Lab, McpStatus, Provider,
+        Selection,
+    };
     use crate::runtime::{RuntimeEvent, RuntimeHandle};
     use std::path::PathBuf;
     use tokio::sync::mpsc;
@@ -148,10 +151,44 @@ mod tests {
         );
     }
 
+    /// The limits of the turn that a chat prompt to this agent sends.
+    fn limits_of_a_chat_turn(provider: Provider) -> Option<CapabilityLimits> {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .save_capability_catalog(&skills(&["caveman", "vue-review"]))
+            .unwrap();
+        let lean = CapabilityProfile {
+            skills: Selection::Only(set(&["caveman"])),
+            ..CapabilityProfile::new("Lean")
+        };
+        store.upsert_capability_profile(&lean).unwrap();
+        let lab = Lab::new("Lab", PathBuf::from("/tmp/caps-lab"), [0.0, 0.0]);
+        store.upsert_lab(&lab).unwrap();
+        let mut agent = AgentConfig::new(lab.id, "Worker", "Eng", provider);
+        agent.capability_profile_id = Some(lean.id);
+        store.upsert_agent(&agent).unwrap();
+
+        let (mut app, _events, mut commands) = app_with(store);
+        app.send_prompt_to_agent(agent.id, "go".to_string());
+        while let Ok(command) = commands.try_recv() {
+            if let RuntimeCommand::SendPrompt { req } = command {
+                return req.capability_limits;
+            }
+        }
+        panic!("no turn was sent");
+    }
+
+    #[test]
+    fn a_chat_turn_carries_the_limits_of_the_agents_profile() {
+        let limits = limits_of_a_chat_turn(Provider::Claude).expect("limits");
+        assert_eq!(limits.skills, set(&["vue-review"]));
+        assert_eq!(limits_of_a_chat_turn(Provider::Agy), None);
+    }
+
     #[test]
     fn startup_asks_for_a_capability_scan() {
         let store = Store::open_in_memory().unwrap();
-        let lab = crate::model::Lab::new("Lab", PathBuf::from("/tmp/caps-lab"), [0.0, 0.0]);
+        let lab = Lab::new("Lab", PathBuf::from("/tmp/caps-lab"), [0.0, 0.0]);
         store.upsert_lab(&lab).unwrap();
         let (_app, _events, mut commands) = app_with(store);
         let mut scans = Vec::new();
