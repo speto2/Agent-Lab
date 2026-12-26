@@ -10,10 +10,8 @@ use uuid::Uuid;
 
 use crate::db::Store;
 use crate::model::{AgentStatus, AgentUsageStats, LabGitStatus, Provider, TaskSession};
-use crate::runtime::agy::{
-    fetch_agy_mcps, fetch_agy_models, fetch_agy_usage, run_agy_turn_tracked,
-};
-use crate::runtime::claude::{fetch_claude_mcps, read_claude_local_stats, run_claude_turn_tracked};
+use crate::runtime::agy::{fetch_agy_mcps, fetch_agy_models, fetch_agy_usage, run_agy_turn_with};
+use crate::runtime::claude::{fetch_claude_mcps, read_claude_local_stats, run_claude_turn_with};
 use crate::runtime::protocol::{
     parse_git_status_porcelain, run_discovery_command, RuntimeEvent, SessionPolicy,
     SessionResetReason, TurnId, TurnOutcome, TurnRequest, TURN_CANCELLED,
@@ -205,8 +203,13 @@ fn launch_cli(
     cli_started: Arc<AtomicBool>,
 ) -> CliTurn {
     match req.agent.provider {
-        Provider::Agy => Box::pin(run_agy_turn_tracked(req, events, cancel_rx, cli_started)),
-        Provider::Claude => Box::pin(run_claude_turn_tracked(req, events, cancel_rx, cli_started)),
+        Provider::Agy => Box::pin(run_agy_turn_with(req, events, cancel_rx, Some(cli_started))),
+        Provider::Claude => Box::pin(run_claude_turn_with(
+            req,
+            events,
+            cancel_rx,
+            Some(cli_started),
+        )),
     }
 }
 

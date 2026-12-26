@@ -1901,3 +1901,40 @@ fn second_send_task_to_same_worker_in_one_reply_is_rejected() {
     assert!(matches!(report2.results[0].1, ActionOutcome::Applied(_)));
     assert!(matches!(report2.results[1].1, ActionOutcome::Applied(_)));
 }
+
+#[test]
+fn rejected_first_send_task_does_not_block_valid_second_to_same_worker() {
+    use agent_lab::overseer::executor::process_reply;
+
+    let mut fx = Fx::new();
+    let eo = fx.eo();
+    let lo = fx.lo("Backend");
+
+    let eo_reply = r#"```agentlab-actions
+[
+  {"action":"SendTask","target":"Backend","prompt":"nope","session":"fresh"},
+  {"action":"SendTask","target":"Backend","prompt":"valid","session":"continue"}
+]
+```"#;
+    let eo_report = {
+        let (mut w, g) = fx.world();
+        process_reply(&mut w, g, eo, eo_reply, Instant::now())
+    };
+    assert_eq!(eo_report.results.len(), 2);
+    assert!(rejected(&eo_report.results[0].1));
+    assert!(matches!(eo_report.results[1].1, ActionOutcome::Applied(_)));
+
+    let lo_reply = r#"```agentlab-actions
+[
+  {"action":"SendTask","target":"Builder","prompt":"   ","session":"fresh"},
+  {"action":"SendTask","target":"Builder","prompt":"real task","session":"fresh"}
+]
+```"#;
+    let lo_report = {
+        let (mut w, g) = fx.world();
+        process_reply(&mut w, g, lo, lo_reply, Instant::now())
+    };
+    assert_eq!(lo_report.results.len(), 2);
+    assert!(rejected(&lo_report.results[0].1));
+    assert!(matches!(lo_report.results[1].1, ActionOutcome::Applied(_)));
+}

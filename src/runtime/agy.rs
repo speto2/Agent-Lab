@@ -152,16 +152,14 @@ pub async fn run_agy_turn(
     event_tx: mpsc::UnboundedSender<RuntimeEvent>,
     cancel_rx: oneshot::Receiver<()>,
 ) -> Result<TurnOutcome, String> {
-    let mut cmd = Command::new("agy");
-    cmd.args(build_agy_args(&req));
-    run_cli_turn(Provider::Agy, cmd, &req, &event_tx, cancel_rx, None).await
+    run_agy_turn_with(req, event_tx, cancel_rx, None).await
 }
 
-pub(crate) async fn run_agy_turn_tracked(
+pub(crate) async fn run_agy_turn_with(
     req: TurnRequest,
     event_tx: mpsc::UnboundedSender<RuntimeEvent>,
     cancel_rx: oneshot::Receiver<()>,
-    cli_started: Arc<AtomicBool>,
+    cli_started: Option<Arc<AtomicBool>>,
 ) -> Result<TurnOutcome, String> {
     let mut cmd = Command::new("agy");
     cmd.args(build_agy_args(&req));
@@ -171,7 +169,7 @@ pub(crate) async fn run_agy_turn_tracked(
         &req,
         &event_tx,
         cancel_rx,
-        Some(&cli_started),
+        cli_started.as_deref(),
     )
     .await
 }

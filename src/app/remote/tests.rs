@@ -2910,3 +2910,49 @@ fn user_approval_and_auto_watch_turns_never_request_fresh_session() {
         .expect("auto-watch turn dispatched");
     assert_eq!(watch_req.task_session, None);
 }
+
+#[test]
+fn replaced_turn_failure_touches_usage_only_when_cli_started() {
+    use crate::model::AgentUsageStats;
+
+    let mut b = bench();
+    let agent_id = b.agent_id;
+    let t1 = TurnId::fresh();
+    let t2 = TurnId::fresh();
+    b.app.begin_turn(agent_id, t1);
+    b.app.begin_turn(agent_id, t2);
+
+    let old_time = Utc::now() - chrono::Duration::seconds(600);
+    let mut stats = AgentUsageStats::empty(agent_id);
+    stats.total_turns = 3;
+    stats.last_active = Some(old_time);
+    b.app.usage_stats.insert(agent_id, stats);
+
+    b.events
+        .send(RuntimeEvent::TurnFailed {
+            agent_id,
+            turn_id: t1,
+            error: "refused".to_string(),
+            cli_started: false,
+        })
+        .unwrap();
+    b.app.drain_runtime_events();
+    assert_eq!(b.app.usage_stats[&agent_id].last_active, Some(old_time));
+
+    b.events
+        .send(RuntimeEvent::TurnFailed {
+            agent_id,
+            turn_id: t1,
+            error: "cancelled".to_string(),
+            cli_started: true,
+        })
+        .unwrap();
+    b.app.drain_runtime_events();
+    assert!(
+        b.app.usage_stats[&agent_id]
+            .last_active
+            .is_some_and(|t| t > old_time),
+        "replaced turn failure after CLI start must update in-memory last_active"
+    );
+    assert_eq!(b.app.usage_stats[&agent_id].total_turns, 3);
+}

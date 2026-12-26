@@ -1565,6 +1565,95 @@ fn browser_preflight_failure_does_not_touch_last_active() {
     assert_eq!(after.last_active, Some(old_time));
 }
 
+#[test]
+fn real_runner_tracks_cli_started_on_crash_timeout_and_spawn_failure() {
+    use agent_lab::db::Store;
+    use agent_lab::model::AgentUsageStats;
+    use agent_lab::runtime::{spawn_runtime, RuntimeCommand};
+    use chrono::{Duration as ChronoDuration, Utc};
+
+    let _bin = fake_bin_dir();
+    let store = Store::open_in_memory().unwrap();
+    let base_req = request(Provider::Claude, scratch_dir("cli-started-real"));
+    store.upsert_lab(&base_req.lab).unwrap();
+    store.upsert_agent(&base_req.agent).unwrap();
+    let mut handle = spawn_runtime(store.clone(), false);
+
+    let run_and_wait_failed = |handle: &mut agent_lab::runtime::RuntimeHandle, req: TurnRequest| {
+        let agent_id = req.agent.id;
+        handle.send(RuntimeCommand::SendPrompt { req: Box::new(req) });
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            if let Some(RuntimeEvent::TurnFailed {
+                agent_id: id,
+                cli_started,
+                ..
+            }) = handle.try_recv_event()
+            {
+                if id == agent_id {
+                    return cli_started;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("timed out waiting for TurnFailed");
+    };
+
+    let seed_old = |store: &Store, agent_id| {
+        let old = Utc::now() - ChronoDuration::seconds(600);
+        let mut stats = AgentUsageStats::empty(agent_id);
+        stats.total_turns = 1;
+        stats.last_context_tokens = 50_000;
+        stats.last_active = Some(old);
+        store.upsert_usage_stats(&stats).unwrap();
+        old
+    };
+
+    let old_crash = seed_old(&store, base_req.agent.id);
+    let mut crash_req = base_req.clone();
+    crash_req.turn_id = TurnId::fresh();
+    crash_req.prompt = "FAIL".into();
+    assert!(run_and_wait_failed(&mut handle, crash_req));
+    let after_crash = store
+        .load_all_usage_stats()
+        .unwrap()
+        .into_iter()
+        .find(|s| s.agent_id == base_req.agent.id)
+        .unwrap();
+    assert!(after_crash.last_active.is_some_and(|t| t > old_crash));
+    assert_eq!(after_crash.total_turns, 1);
+
+    let old_timeout = seed_old(&store, base_req.agent.id);
+    let mut timeout_req = base_req.clone();
+    timeout_req.turn_id = TurnId::fresh();
+    timeout_req.prompt = "SLOW".into();
+    timeout_req.timeout_secs = Some(1);
+    assert!(run_and_wait_failed(&mut handle, timeout_req));
+    let after_timeout = store
+        .load_all_usage_stats()
+        .unwrap()
+        .into_iter()
+        .find(|s| s.agent_id == base_req.agent.id)
+        .unwrap();
+    assert!(after_timeout.last_active.is_some_and(|t| t > old_timeout));
+    assert_eq!(after_timeout.total_turns, 1);
+
+    let old_spawn = seed_old(&store, base_req.agent.id);
+    let mut spawn_req = base_req.clone();
+    spawn_req.turn_id = TurnId::fresh();
+    spawn_req.lab.root_path = scratch_dir("spawn-fail-dir").join("does-not-exist");
+    spawn_req.prompt = "hi".into();
+    assert!(!run_and_wait_failed(&mut handle, spawn_req));
+    let after_spawn = store
+        .load_all_usage_stats()
+        .unwrap()
+        .into_iter()
+        .find(|s| s.agent_id == base_req.agent.id)
+        .unwrap();
+    assert_eq!(after_spawn.last_active, Some(old_spawn));
+    assert_eq!(after_spawn.total_turns, 1);
+}
+
 fn agent_that_compacts_forever(
     name: &str,
     session: &str,
