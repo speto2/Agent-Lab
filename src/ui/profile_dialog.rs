@@ -473,7 +473,12 @@ fn show_agy_sections(
         &mut search.mcp_servers,
         catalog,
     );
-    show_agy_plugins_section(ui, &mut draft.agy.plugins, &mut search.plugins, catalog);
+    show_agy_plugins_section(
+        ui,
+        &mut draft.agy.excluded_plugins,
+        &mut search.plugins,
+        catalog,
+    );
 }
 
 fn show_agy_mcp_section(
@@ -569,7 +574,7 @@ fn show_agy_mcp_section(
 
 fn show_agy_plugins_section(
     ui: &mut egui::Ui,
-    selection: &mut Selection,
+    excluded: &mut BTreeSet<String>,
     search: &mut String,
     catalog: &AgyCapabilityCatalog,
 ) {
@@ -578,104 +583,97 @@ fn show_agy_plugins_section(
     ui.push_id("agy_plugins", |ui| {
         ui.horizontal(|ui| {
             ui.label(RichText::new("Plugins").strong());
-            let all = matches!(selection, Selection::All);
-            if ui.radio(all, "All").clicked() {
-                *selection = Selection::All;
-            }
-            if ui.radio(!all, "Only selected").clicked() && all {
-                *selection = Selection::Only(known.clone());
-            }
-            if let Selection::Only(names) = selection {
-                let ticked = known.intersection(names).count();
-                ui.label(
-                    RichText::new(format!("{ticked} of {}", known.len())).color(pal.text_muted),
-                );
-            }
+            let enabled_count = known.iter().filter(|name| !excluded.contains(*name)).count();
+            let summary = if excluded.is_empty() {
+                "All".to_string()
+            } else {
+                format!("{enabled_count} of {}", known.len())
+            };
+            ui.label(RichText::new(summary).color(pal.text_muted));
         });
         ui.label(
             RichText::new(
-                "Left out as a whole, with its skills, hooks and rules. That includes safety hooks.",
+                "Left out as a whole, with its skills, hooks and rules. That includes safety hooks. \
+                 Plugins installed later stay selected until you untick them.",
             )
             .size(11.0)
             .color(pal.text_muted),
         );
-        if let Selection::Only(names) = selection {
-            let dropped_with_hooks_or_rules: Vec<&str> = catalog
-                .plugins
-                .iter()
-                .filter(|(name, info)| info.has_hooks_or_rules() && !names.contains(*name))
-                .map(|(name, _)| name.as_str())
-                .collect();
-            if !dropped_with_hooks_or_rules.is_empty() {
-                ui.label(
-                    RichText::new(format!(
-                        "Unticking plugins with hooks or rules stops them too: {}",
-                        dropped_with_hooks_or_rules.join(", ")
-                    ))
-                    .size(11.0)
-                    .color(pal.color_warn),
-                );
+        let dropped_with_hooks_or_rules: Vec<&str> = catalog
+            .plugins
+            .iter()
+            .filter(|(name, info)| info.has_hooks_or_rules() && excluded.contains(*name))
+            .map(|(name, _)| name.as_str())
+            .collect();
+        if !dropped_with_hooks_or_rules.is_empty() {
+            ui.label(
+                RichText::new(format!(
+                    "Unticking plugins with hooks or rules stops them too: {}",
+                    dropped_with_hooks_or_rules.join(", ")
+                ))
+                .size(11.0)
+                .color(pal.color_warn),
+            );
+        }
+        let query = search.trim().to_lowercase();
+        let rows: Vec<String> = known
+            .union(excluded)
+            .filter(|name| name.to_lowercase().contains(&query))
+            .cloned()
+            .collect();
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(search)
+                    .desired_width(180.0)
+                    .hint_text("Search"),
+            );
+            if ui.small_button("Select all").clicked() {
+                excluded.retain(|name| !rows.contains(name));
             }
-            let query = search.trim().to_lowercase();
-            let rows: Vec<String> = known
-                .union(names)
-                .filter(|name| name.to_lowercase().contains(&query))
-                .cloned()
-                .collect();
-            ui.horizontal(|ui| {
-                ui.add(
-                    egui::TextEdit::singleline(search)
-                        .desired_width(180.0)
-                        .hint_text("Search"),
-                );
-                if ui.small_button("Select all").clicked() {
-                    names.extend(rows.iter().cloned());
-                }
-                if ui.small_button("Clear").clicked() {
-                    names.retain(|name| !rows.contains(name));
-                }
-            });
-            if rows.is_empty() {
-                let text = if known.is_empty() {
-                    "Nothing discovered yet. Names appear after a scan."
-                } else {
-                    "No match."
-                };
-                ui.label(RichText::new(text).color(pal.text_muted));
+            if ui.small_button("Clear").clicked() {
+                excluded.extend(rows.iter().cloned());
+            }
+        });
+        if rows.is_empty() {
+            let text = if known.is_empty() {
+                "Nothing discovered yet. Names appear after a scan."
             } else {
-                egui::ScrollArea::vertical()
-                    .id_salt("agy_plugin_items")
-                    .max_height(ITEM_LIST_HEIGHT)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        for name in &rows {
-                            let label = match catalog.plugins.get(name) {
-                                Some(info) if !info.hooks.is_empty() && !info.rules.is_empty() => {
-                                    format!("{name} (hooks, rules)")
-                                }
-                                Some(info) if !info.hooks.is_empty() => {
-                                    format!("{name} (hooks)")
-                                }
-                                Some(info) if !info.rules.is_empty() => {
-                                    format!("{name} (rules)")
-                                }
-                                Some(_) => name.clone(),
-                                None => format!("{name} (not found)"),
-                            };
-                            let mut ticked = names.contains(name);
-                            if ui.checkbox(&mut ticked, label).changed() {
-                                if ticked {
-                                    names.insert(name.clone());
-                                } else {
-                                    names.remove(name);
-                                }
+                "No match."
+            };
+            ui.label(RichText::new(text).color(pal.text_muted));
+        } else {
+            egui::ScrollArea::vertical()
+                .id_salt("agy_plugin_items")
+                .max_height(ITEM_LIST_HEIGHT)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    for name in &rows {
+                        let label = match catalog.plugins.get(name) {
+                            Some(info) if !info.hooks.is_empty() && !info.rules.is_empty() => {
+                                format!("{name} (hooks, rules)")
                             }
-                            if let Some(info) = catalog.plugins.get(name) {
-                                show_agy_plugin_details(ui, name, info);
+                            Some(info) if !info.hooks.is_empty() => {
+                                format!("{name} (hooks)")
+                            }
+                            Some(info) if !info.rules.is_empty() => {
+                                format!("{name} (rules)")
+                            }
+                            Some(_) => name.clone(),
+                            None => format!("{name} (not found)"),
+                        };
+                        let mut ticked = !excluded.contains(name);
+                        if ui.checkbox(&mut ticked, label).changed() {
+                            if ticked {
+                                excluded.remove(name);
+                            } else {
+                                excluded.insert(name.clone());
                             }
                         }
-                    });
-            }
+                        if let Some(info) = catalog.plugins.get(name) {
+                            show_agy_plugin_details(ui, name, info);
+                        }
+                    }
+                });
         }
     });
     ui.add_space(6.0);

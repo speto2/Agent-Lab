@@ -1653,11 +1653,25 @@ fn existing_profiles_without_agy_field_default_to_all_and_agy_catalog_round_trip
     let mut updated = loaded[0].clone();
     updated.agy = AgySelections {
         skills: Selection::Only(names(&["icm-architect"])),
-        plugins: Selection::Only(names(&["agy-fast"])),
+        excluded_plugins: names(&["ponytail"]),
         mcp_servers: Selection::Only(names(&["agy-fast_fast"])),
     };
     store.upsert_capability_profile(&updated).unwrap();
     assert_eq!(store.load_capability_profiles().unwrap()[0], updated);
+
+    rusqlite::Connection::open(&db_path)
+        .unwrap()
+        .execute(
+            "UPDATE capability_profiles SET selections_json = ?1 WHERE id = ?2",
+            rusqlite::params![
+                r#"{"skills":"all","plugins":"all","subagents":"all","mcp_servers":"all","agy":{"skills":"all","plugins":{"only":["agy-fast"]},"mcp_servers":"all"}}"#,
+                legacy.id
+            ],
+        )
+        .unwrap();
+    let migrated = store.load_capability_profiles().unwrap();
+    assert!(!migrated[0].unreadable);
+    assert!(migrated[0].agy.excluded_plugins.is_empty());
 
     assert_eq!(
         store.load_agy_capability_catalog().unwrap(),
@@ -1680,6 +1694,17 @@ fn existing_profiles_without_agy_field_default_to_all_and_agy_catalog_round_trip
     };
     store.save_agy_capability_catalog(&agy_cat).unwrap();
     assert_eq!(store.load_agy_capability_catalog().unwrap(), agy_cat);
+
+    store
+        .set_setting(
+            AGY_CAPABILITY_CATALOG_KEY,
+            r#"{"skills":[],"plugins":{},"mcp_servers":["No","context7","bad*","a(b)","with space"]}"#,
+        )
+        .unwrap();
+    assert_eq!(
+        store.load_agy_capability_catalog().unwrap().mcp_servers,
+        names(&["context7"])
+    );
 
     store
         .set_setting(AGY_CAPABILITY_CATALOG_KEY, "{oops")

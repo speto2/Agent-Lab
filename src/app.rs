@@ -529,7 +529,13 @@ impl AgentLabApp {
             profile_dialog: None,
             custom_presets,
             capabilities,
-            agy_profile_root: crate::runtime::capabilities::default_agy_profile_root(),
+            agy_profile_root: if overseer_root.file_name().and_then(|n| n.to_str())
+                == Some("overseer")
+            {
+                overseer_root.with_file_name("agy-profiles")
+            } else {
+                overseer_root.join("agy-profiles")
+            },
             workflow_panel_state: WorkflowPanelState::default(),
             auto_watch_default,
             pending_feedback: HashMap::new(),
@@ -583,6 +589,7 @@ impl AgentLabApp {
     /// Cancels any running turn for a deleted agent and drops all of its
     /// in-memory state. The caller is responsible for the SQLite delete.
     fn forget_agent(&mut self, agent_id: Uuid) {
+        let was_running = self.turn_is_running(agent_id);
         self.runtime.send(RuntimeCommand::CancelAgent {
             agent_id,
             through: TurnId::fresh(),
@@ -592,7 +599,9 @@ impl AgentLabApp {
         self.open_agent_windows.retain(|id| *id != agent_id);
         self.agent_window_states.remove(&agent_id);
         self.close_terminal(agent_id);
-        crate::runtime::capabilities::remove_agy_profile_dir(&self.agy_profile_root, agent_id);
+        if !was_running {
+            crate::runtime::capabilities::remove_agy_profile_dir(&self.agy_profile_root, agent_id);
+        }
         self.messages.remove(&agent_id);
         self.statuses.remove(&agent_id);
         self.activities.remove(&agent_id);
@@ -1126,7 +1135,11 @@ impl eframe::App for AgentLabApp {
                 Some(owner_id) if owner_id != agent_id => Some(self.agent_name(owner_id)),
                 _ => None,
             };
-            let visible_slash = self.visible_slash_commands(&agent);
+            let visible_slash = profiles::visible_slash_commands(
+                self.slash_catalogs.get(&agent_id),
+                &self.capabilities,
+                &agent,
+            );
             let win_state = self.agent_window_states.entry(agent_id).or_default();
             win_state.capabilities = Arc::clone(&self.capabilities);
             if agent.browser_access == BrowserAccess::Attach {

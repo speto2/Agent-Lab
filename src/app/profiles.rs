@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -131,42 +132,6 @@ impl AgentLabApp {
         Ok(())
     }
 
-    pub(super) fn visible_slash_commands(
-        &self,
-        agent: &AgentConfig,
-    ) -> Vec<crate::runtime::slash::SlashCommandInfo> {
-        let Some(catalog) = self.slash_catalogs.get(&agent.id) else {
-            return Vec::new();
-        };
-        if agent.provider != crate::model::Provider::Agy {
-            return catalog.commands.clone();
-        }
-        let Some(limits) = self.capabilities.limits_for(agent) else {
-            return catalog.commands.clone();
-        };
-        if limits.skills.is_empty() && limits.plugins.is_empty() {
-            return catalog.commands.clone();
-        }
-        catalog
-            .commands
-            .iter()
-            .filter(|cmd| {
-                if !cmd.is_skill {
-                    return true;
-                }
-                if limits.skills.contains(&cmd.name) {
-                    return false;
-                }
-                !self
-                    .capabilities
-                    .agy_catalog
-                    .plugin_of_skill(&cmd.name)
-                    .is_some_and(|plugin| limits.plugins.contains(plugin))
-            })
-            .cloned()
-            .collect()
-    }
-
     pub(super) fn start_fresh_session(&mut self, agent_id: Uuid) {
         if self.turn_is_running(agent_id) || self.terminal_live(agent_id) {
             self.push_system_message(
@@ -199,6 +164,44 @@ fn clear_profile(config: &mut AgentConfig, id: &str) {
     if config.capability_profile_id.as_deref() == Some(id) {
         config.capability_profile_id = None;
     }
+}
+
+pub(super) fn visible_slash_commands<'a>(
+    catalog: Option<&'a crate::runtime::slash::SlashCatalog>,
+    capabilities: &crate::model::CapabilityState,
+    agent: &AgentConfig,
+) -> Cow<'a, [crate::runtime::slash::SlashCommandInfo]> {
+    let Some(catalog) = catalog else {
+        return Cow::Borrowed(&[]);
+    };
+    if agent.provider != crate::model::Provider::Agy {
+        return Cow::Borrowed(catalog.commands.as_slice());
+    }
+    let Some(limits) = capabilities.limits_for(agent) else {
+        return Cow::Borrowed(catalog.commands.as_slice());
+    };
+    if limits.skills.is_empty() && limits.plugins.is_empty() {
+        return Cow::Borrowed(catalog.commands.as_slice());
+    }
+    Cow::Owned(
+        catalog
+            .commands
+            .iter()
+            .filter(|cmd| {
+                if !cmd.is_skill {
+                    return true;
+                }
+                if limits.skills.contains(&cmd.name) {
+                    return false;
+                }
+                !capabilities
+                    .agy_catalog
+                    .plugin_of_skill(&cmd.name)
+                    .is_some_and(|plugin| limits.plugins.contains(plugin))
+            })
+            .cloned()
+            .collect(),
+    )
 }
 
 #[cfg(test)]
@@ -567,7 +570,7 @@ mod tests {
         let lean = CapabilityProfile {
             agy: AgySelections {
                 skills: Selection::Only(set(&["keep-skill"])),
-                plugins: Selection::Only(BTreeSet::new()),
+                excluded_plugins: set(&["ponytail"]),
                 mcp_servers: Selection::All,
             },
             ..CapabilityProfile::new("Lean")
@@ -592,11 +595,85 @@ mod tests {
                 from_cli: false,
             },
         );
-        let visible: Vec<String> = app
-            .visible_slash_commands(&agent)
-            .into_iter()
-            .map(|c| c.name)
-            .collect();
+        let visible: Vec<String> =
+            visible_slash_commands(app.slash_catalogs.get(&agent.id), &app.capabilities, &agent)
+                .iter()
+                .map(|c| c.name.clone())
+                .collect();
         assert_eq!(visible, vec!["keep-skill", "compact"]);
+    }
+
+    #[test]
+    fn deleting_a_running_agent_waits_until_cancelled_turn_ends_before_removing_profile_dir() {
+        let dir = std::env::temp_dir().join(format!("agent-lab-cancel-del-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let lab = Lab::new("Lab", dir.clone(), [0.0, 0.0]);
+        store.upsert_lab(&lab).unwrap();
+        let agent = AgentConfig::new(lab.id, "Worker", "Eng", Provider::Agy);
+        store.upsert_agent(&agent).unwrap();
+
+        let (runtime, events, _commands) = RuntimeHandle::for_test_with_commands();
+        let mut app = AgentLabApp::new(store, runtime, false, dir.join("overseer"));
+        let profile_dir = app.agy_profile_root.join(agent.id.to_string());
+        std::fs::create_dir_all(profile_dir.join(".agents")).unwrap();
+
+        app.send_prompt_to_agent(agent.id, "go".to_string());
+        assert!(app.turn_is_running(agent.id));
+        app.forget_agent(agent.id);
+        assert!(profile_dir.exists());
+
+        events
+            .send(RuntimeEvent::TurnFailed {
+                agent_id: agent.id,
+                turn_id: crate::runtime::TurnId::fresh(),
+                error: "Turn cancelled by user".to_string(),
+                cli_started: true,
+            })
+            .unwrap();
+        app.drain_runtime_events();
+        assert!(!profile_dir.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn start_terminal_prepares_agy_profile_dir_and_warns_on_failure() {
+        let dir = std::env::temp_dir().join(format!("agent-lab-term-prof-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let mut plugins = std::collections::BTreeMap::new();
+        plugins.insert(
+            "ponytail".to_string(),
+            crate::model::AgyPluginInfo::default(),
+        );
+        store
+            .save_agy_capability_catalog(&AgyCapabilityCatalog {
+                plugins,
+                ..AgyCapabilityCatalog::default()
+            })
+            .unwrap();
+        let lean = CapabilityProfile {
+            agy: crate::model::AgySelections {
+                excluded_plugins: set(&["ponytail"]),
+                ..crate::model::AgySelections::default()
+            },
+            ..CapabilityProfile::new("Lean")
+        };
+        store.upsert_capability_profile(&lean).unwrap();
+        let lab = Lab::new("Lab", dir.clone(), [0.0, 0.0]);
+        store.upsert_lab(&lab).unwrap();
+        let mut agent = AgentConfig::new(lab.id, "Worker", "Eng", Provider::Agy);
+        agent.capability_profile_id = Some(lean.id);
+        store.upsert_agent(&agent).unwrap();
+
+        let (runtime, _events, _commands) = RuntimeHandle::for_test_with_commands();
+        let mut app = AgentLabApp::new(store, runtime, false, dir.join("overseer"));
+        std::fs::write(&app.agy_profile_root, "not a directory").unwrap();
+        app.start_terminal(agent.id, &egui::Context::default());
+        app.close_terminal(agent.id);
+        assert!(app.messages[&agent.id]
+            .iter()
+            .any(|m| m.content.contains("Could not write agy profile folder")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

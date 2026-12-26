@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
+use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use tokio::process::Command;
@@ -7,13 +8,12 @@ use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 
 use crate::model::{
-    AgyPluginInfo, AgyQuotaSnapshot, BrowserAccess, CapabilityLimits, DiscoveredMcp, McpStatus,
-    ModelOption, PermissionMode, Provider, BROWSER_MCP_NAME,
+    is_valid_agy_mcp_server_name, AgyPluginInfo, AgyQuotaSnapshot, BrowserAccess, CapabilityLimits,
+    DiscoveredMcp, McpStatus, ModelOption, PermissionMode, Provider, BROWSER_MCP_NAME,
 };
 use crate::runtime::browser::BROWSER_ATTACH_PROMPT_HINT;
 use crate::runtime::capabilities::{
     default_agy_profile_root, parse_agy_plugin_list_json, prepare_agy_profile_dir,
-    remove_agy_profile_dir,
 };
 use crate::runtime::protocol::{
     parse_agy_mcp_list, parse_agy_models_output, parse_agy_usage_json, run_discovery_command,
@@ -32,6 +32,13 @@ pub fn agy_permission_denies(
     if let Some(limits) = limits {
         for server in &limits.mcp_servers {
             if server == BROWSER_MCP_NAME {
+                continue;
+            }
+            if !is_valid_agy_mcp_server_name(server) {
+                tracing::warn!(
+                    server = %server,
+                    "Skipping invalid agy MCP server name in deny list; server stays loaded"
+                );
                 continue;
             }
             let rule = format!("mcp({server}/*)");
@@ -197,35 +204,53 @@ pub async fn run_agy_turn(
     run_agy_turn_with(req, event_tx, cancel_rx, None).await
 }
 
+pub fn prepare_agy_turn_profile(
+    req: &mut TurnRequest,
+    root: &Path,
+    event_tx: &mpsc::UnboundedSender<RuntimeEvent>,
+) {
+    if req.agy_profile_dir.is_some() {
+        return;
+    }
+    let Some(ref limits) = req.capability_limits else {
+        return;
+    };
+    match prepare_agy_profile_dir(root, req.agent.id, limits) {
+        Ok(dir) => req.agy_profile_dir = dir,
+        Err(err) => {
+            tracing::warn!(
+                agent_id = %req.agent.id,
+                "Failed to prepare agy profile folder; starting with all plugins and skills: {err}"
+            );
+            let _ = event_tx.send(RuntimeEvent::TurnWarning {
+                agent_id: req.agent.id,
+                message: format!(
+                    "Could not write agy profile folder ({err}); starting with all plugins \
+                     and skills loaded. MCP denies still apply."
+                ),
+            });
+        }
+    }
+}
+
 pub(crate) async fn run_agy_turn_with(
-    mut req: TurnRequest,
+    req: TurnRequest,
     event_tx: mpsc::UnboundedSender<RuntimeEvent>,
     cancel_rx: oneshot::Receiver<()>,
     cli_started: Option<Arc<AtomicBool>>,
 ) -> Result<TurnOutcome, String> {
-    if req.agy_profile_dir.is_none() {
-        let root = default_agy_profile_root();
-        if let Some(ref limits) = req.capability_limits {
-            match prepare_agy_profile_dir(&root, req.agent.id, limits) {
-                Ok(dir) => req.agy_profile_dir = dir,
-                Err(err) => {
-                    tracing::warn!(
-                        agent_id = %req.agent.id,
-                        "Failed to prepare agy profile folder; starting with all plugins and skills: {err}"
-                    );
-                    let _ = event_tx.send(RuntimeEvent::TurnWarning {
-                        agent_id: req.agent.id,
-                        message: format!(
-                            "Could not write agy profile folder ({err}); starting with all plugins \
-                             and skills loaded. MCP denies still apply."
-                        ),
-                    });
-                }
-            }
-        } else {
-            remove_agy_profile_dir(&root, req.agent.id);
-        }
-    }
+    let root = default_agy_profile_root();
+    run_agy_turn_with_root(req, &root, event_tx, cancel_rx, cli_started).await
+}
+
+pub async fn run_agy_turn_with_root(
+    mut req: TurnRequest,
+    profile_root: &Path,
+    event_tx: mpsc::UnboundedSender<RuntimeEvent>,
+    cancel_rx: oneshot::Receiver<()>,
+    cli_started: Option<Arc<AtomicBool>>,
+) -> Result<TurnOutcome, String> {
+    prepare_agy_turn_profile(&mut req, profile_root, &event_tx);
     let mut cmd = Command::new("agy");
     cmd.args(build_agy_args(&req));
     run_cli_turn(
@@ -243,8 +268,18 @@ pub async fn fetch_agy_plugins() -> BTreeMap<String, AgyPluginInfo> {
     let Some(out) =
         run_discovery_command("agy", &["plugin", "list", "--json"], DISCOVERY_TIMEOUT).await
     else {
+        tracing::warn!("Failed to run `agy plugin list --json`; agy plugins may be incomplete");
         return BTreeMap::new();
     };
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        tracing::warn!(
+            status = %out.status,
+            stderr = %stderr.trim(),
+            "`agy plugin list --json` failed; agy plugins may be incomplete"
+        );
+        return BTreeMap::new();
+    }
     let stdout = String::from_utf8_lossy(&out.stdout);
     parse_agy_plugin_list_json(&stdout)
 }

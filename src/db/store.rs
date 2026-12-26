@@ -1282,7 +1282,7 @@ impl Store {
 
     pub fn load_agy_capability_catalog(&self) -> Result<AgyCapabilityCatalog, DbError> {
         match self.get_setting(AGY_CAPABILITY_CATALOG_KEY)? {
-            Some(raw) => Ok(serde_json::from_str(&raw)?),
+            Some(raw) => Ok(serde_json::from_str::<AgyCapabilityCatalog>(&raw)?.sanitized()),
             None => Ok(AgyCapabilityCatalog::default()),
         }
     }

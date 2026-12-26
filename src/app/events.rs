@@ -18,6 +18,15 @@ impl AgentLabApp {
             // cancellation result) must not resurrect its in-memory state.
             if let Some(agent_id) = runtime_event_agent(&ev) {
                 if !self.agents.iter().any(|a| a.id == agent_id) {
+                    if matches!(
+                        ev,
+                        RuntimeEvent::TurnCompleted { .. } | RuntimeEvent::TurnFailed { .. }
+                    ) {
+                        crate::runtime::capabilities::remove_agy_profile_dir(
+                            &self.agy_profile_root,
+                            agent_id,
+                        );
+                    }
                     continue;
                 }
             }

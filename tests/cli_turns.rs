@@ -2913,4 +2913,61 @@ fn agy_merges_profile_mcp_denies_with_labbrowser_and_adds_profile_dir() {
             .unwrap(),
         "edit_file"
     );
+
+    let bad_limits = CapabilityLimits {
+        mcp_servers: [
+            "valid_srv",
+            "bad*",
+            "paren(1)",
+            "has space",
+            "slash/srv",
+            "\"quoted\"",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect(),
+        ..CapabilityLimits::default()
+    };
+    let filtered = agy_permission_denies(BrowserAccess::Attach, Some(&bad_limits));
+    assert_eq!(filtered, vec!["mcp(valid_srv/*)"]);
+}
+
+#[test]
+fn prepare_agy_turn_profile_writes_folder_and_emits_turn_warning_on_failure() {
+    use agent_lab::model::CapabilityLimits;
+    use agent_lab::runtime::agy::prepare_agy_turn_profile;
+    use std::collections::BTreeSet;
+
+    let root = scratch_dir("agy-turn-prof-root");
+    let mut req = request(Provider::Agy, scratch_dir("agy-turn-prof-lab"));
+    req.capability_limits = Some(CapabilityLimits {
+        plugins: ["ponytail"]
+            .into_iter()
+            .map(String::from)
+            .collect::<BTreeSet<_>>(),
+        ..CapabilityLimits::default()
+    });
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    prepare_agy_turn_profile(&mut req, &root, &tx);
+    let expected_dir = root.join(req.agent.id.to_string());
+    assert_eq!(req.agy_profile_dir.as_ref(), Some(&expected_dir));
+    assert!(expected_dir.join(".agents/plugins.json").is_file());
+    assert!(rx.try_recv().is_err());
+
+    let bad_root = root.join("not-a-dir");
+    std::fs::write(&bad_root, "file").unwrap();
+    req.agy_profile_dir = None;
+    prepare_agy_turn_profile(&mut req, &bad_root, &tx);
+    assert_eq!(req.agy_profile_dir, None);
+    let ev = rx.try_recv().expect("TurnWarning");
+    match ev {
+        RuntimeEvent::TurnWarning { agent_id, message } => {
+            assert_eq!(agent_id, req.agent.id);
+            assert!(
+                message.contains("Could not write agy profile folder"),
+                "{message}"
+            );
+        }
+        other => panic!("unexpected event: {other:?}"),
+    }
 }

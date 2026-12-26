@@ -106,8 +106,16 @@ pub fn scan_agy_standalone_skills(home: &Path, lab_roots: &[PathBuf]) -> BTreeSe
 }
 
 pub fn parse_agy_plugin_list_json(raw: &str) -> BTreeMap<String, AgyPluginInfo> {
-    let Ok(Value::Array(items)) = serde_json::from_str::<Value>(raw) else {
-        return BTreeMap::new();
+    let items = match serde_json::from_str::<Value>(raw) {
+        Ok(Value::Array(items)) => items,
+        Ok(_) => {
+            tracing::warn!("Unexpected non-array JSON from `agy plugin list --json`");
+            return BTreeMap::new();
+        }
+        Err(e) => {
+            tracing::warn!("Failed to parse `agy plugin list --json`: {e}");
+            return BTreeMap::new();
+        }
     };
     let strings = |obj: &Value, key: &str| -> BTreeSet<String> {
         obj.get(key)
@@ -156,8 +164,29 @@ pub fn agy_profile_dir_path(root: &Path, agent_id: Uuid) -> PathBuf {
     root.join(agent_id.to_string())
 }
 
+fn reject_if_symlink(path: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            tracing::warn!(
+                path = %path.display(),
+                "Refusing to follow or delete symlinked agy profile path"
+            );
+            Err(format!("Refusing symlinked path {}", path.display()))
+        }
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("Failed to inspect {}: {e}", path.display())),
+    }
+}
+
 pub fn remove_agy_profile_dir(root: &Path, agent_id: Uuid) {
+    if reject_if_symlink(root).is_err() {
+        return;
+    }
     let dir = agy_profile_dir_path(root, agent_id);
+    if reject_if_symlink(&dir).is_err() {
+        return;
+    }
     match std::fs::remove_dir_all(&dir) {
         Ok(()) => {}
         Err(e) if e.kind() == ErrorKind::NotFound => {}
@@ -174,11 +203,13 @@ pub fn prepare_agy_profile_dir(
     agent_id: Uuid,
     limits: &CapabilityLimits,
 ) -> Result<Option<PathBuf>, String> {
+    reject_if_symlink(root)?;
+    let dir = agy_profile_dir_path(root, agent_id);
+    reject_if_symlink(&dir)?;
     if limits.plugins.is_empty() && limits.skills.is_empty() {
         remove_agy_profile_dir(root, agent_id);
         return Ok(None);
     }
-    let dir = agy_profile_dir_path(root, agent_id);
     if dir.symlink_metadata().is_ok() {
         std::fs::remove_dir_all(&dir)
             .map_err(|e| format!("Failed to reset {}: {e}", dir.display()))?;
@@ -208,6 +239,9 @@ pub fn prepare_agy_profile_dir(
 }
 
 pub fn sweep_agy_profile_dirs(root: &Path, keep_agent_ids: &HashSet<Uuid>) {
+    if reject_if_symlink(root).is_err() {
+        return;
+    }
     let entries = match std::fs::read_dir(root) {
         Ok(entries) => entries,
         Err(e) if e.kind() == ErrorKind::NotFound => return,
@@ -226,7 +260,24 @@ pub fn sweep_agy_profile_dirs(root: &Path, keep_agent_ids: &HashSet<Uuid>) {
             continue;
         }
         let path = entry.path();
-        let res = if path.is_dir() {
+        let file_type = match entry.file_type() {
+            Ok(ft) => ft,
+            Err(e) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    "Failed to inspect agy profile entry during sweep: {e}"
+                );
+                continue;
+            }
+        };
+        if file_type.is_symlink() {
+            tracing::warn!(
+                path = %path.display(),
+                "Refusing to delete symlinked entry in agy profile folder"
+            );
+            continue;
+        }
+        let res = if file_type.is_dir() {
             std::fs::remove_dir_all(&path)
         } else {
             std::fs::remove_file(&path)
@@ -482,6 +533,13 @@ mod tests {
             set(&["ponytail", "ponytail-review"])
         );
         assert!(parse_agy_plugin_list_json("not json").is_empty());
+        let bad_logs = logs_of(|| {
+            assert!(parse_agy_plugin_list_json("not json").is_empty());
+        });
+        assert!(
+            bad_logs.contains("Failed to parse `agy plugin list --json`"),
+            "{bad_logs}"
+        );
     }
 
     #[test]
@@ -551,5 +609,45 @@ mod tests {
         assert!(root.join(keep_id.to_string()).exists());
         assert!(!root.join(drop_id.to_string()).exists());
         assert!(!root.join("stray-dir").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_profile_root_and_entries_are_refused_without_deleting_targets() {
+        let tree = TempTree::new(&[
+            ("real_target/keep.txt", "do not delete"),
+            ("entry_target/keep.txt", "do not delete"),
+        ]);
+        let real_target = tree.0.join("real_target");
+        let entry_target = tree.0.join("entry_target");
+        let symlink_root = tree.0.join("symlink_root");
+        std::os::unix::fs::symlink(&real_target, &symlink_root).unwrap();
+
+        sweep_agy_profile_dirs(&symlink_root, &HashSet::new());
+        assert!(real_target.join("keep.txt").exists());
+
+        let agent_id = Uuid::new_v4();
+        let limits = CapabilityLimits {
+            plugins: set(&["ponytail"]),
+            ..CapabilityLimits::default()
+        };
+        assert!(prepare_agy_profile_dir(&symlink_root, agent_id, &limits).is_err());
+        assert!(real_target.join("keep.txt").exists());
+
+        let real_root = tree.0.join("real_root");
+        std::fs::create_dir_all(&real_root).unwrap();
+        let linked_entry = real_root.join(agent_id.to_string());
+        std::os::unix::fs::symlink(&entry_target, &linked_entry).unwrap();
+
+        sweep_agy_profile_dirs(&real_root, &HashSet::new());
+        assert!(entry_target.join("keep.txt").exists());
+        assert!(linked_entry.symlink_metadata().is_ok());
+
+        remove_agy_profile_dir(&real_root, agent_id);
+        assert!(entry_target.join("keep.txt").exists());
+        assert!(linked_entry.symlink_metadata().is_ok());
+
+        assert!(prepare_agy_profile_dir(&real_root, agent_id, &limits).is_err());
+        assert!(entry_target.join("keep.txt").exists());
     }
 }

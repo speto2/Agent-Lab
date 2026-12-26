@@ -797,22 +797,58 @@ fn classifies_browser_mcp_tools_to_tool_browser_station() {
 }
 
 #[test]
-fn denied_mcp_call_does_not_trigger_permission_block() {
-    use agent_lab::runtime::protocol::looks_like_permission_block;
+fn denied_mcp_call_is_suppressed_only_for_expected_servers_and_never_hides_other_denials() {
+    use agent_lab::runtime::protocol::{is_expected_agy_mcp_deny, looks_like_permission_block};
+    use std::collections::BTreeSet;
 
-    assert!(!looks_like_permission_block(
-        "Permission denied for mcp(context7/query-docs)"
+    let denied: BTreeSet<String> = ["context7", "agy-fast_fast", "labbrowser"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+
+    assert!(is_expected_agy_mcp_deny(
+        "Permission denied for mcp(context7/query-docs)",
+        &denied
     ));
-    assert!(!looks_like_permission_block(
-        "Error: permission denied for mcp(agy-fast_fast/fast_batch_search)"
+    assert!(is_expected_agy_mcp_deny(
+        "Encountered error in tool execution: permission check failed for mcp \"agy-fast_fast/quick_outline\": Permission denied for mcp(agy-fast_fast/quick_outline). Matches user-configured deny rule.",
+        &denied
     ));
-    assert!(!looks_like_permission_block(
-        "Permission denied for mcp(labbrowser/new_page)"
+    assert!(is_expected_agy_mcp_deny(
+        "Permission denied for mcp(labbrowser/new_page)",
+        &denied
+    ));
+    assert!(!is_expected_agy_mcp_deny(
+        "Permission denied for mcp(other-server/tool)",
+        &denied
+    ));
+    assert!(!is_expected_agy_mcp_deny(
+        "Permission denied for mcp(context7/query-docs)\nPermission denied for Bash: rm -rf /tmp",
+        &denied
+    ));
+    assert!(!is_expected_agy_mcp_deny(
+        "Permission denied for mcp(context7/query-docs)",
+        &BTreeSet::new()
     ));
     assert!(looks_like_permission_block(
         "Permission denied for Bash: rm -rf /tmp/foo"
     ));
     assert!(looks_like_permission_block(
         "Tool requires approval in plan mode (permission blocked)"
+    ));
+}
+
+#[test]
+fn parse_agy_mcp_list_ignores_no_mcp_servers_configured() {
+    assert!(parse_agy_mcp_list("No MCP servers configured.\n").is_empty());
+    assert!(parse_agy_mcp_list("no mcp servers configured.").is_empty());
+}
+
+#[test]
+fn mixed_mcp_and_bash_denial_still_triggers_permission_block() {
+    use agent_lab::runtime::protocol::looks_like_permission_block;
+
+    assert!(looks_like_permission_block(
+        "Permission denied for mcp(context7/query-docs)\nPermission denied for Bash: rm -rf /tmp"
     ));
 }

@@ -1298,14 +1298,32 @@ fn extract_tool_result_text(v: Option<&Value>) -> String {
 
 pub fn looks_like_permission_block(text: &str) -> bool {
     let l = text.to_lowercase();
-    if l.contains("permission denied for mcp(") {
-        return false;
-    }
     l.contains("permission")
         && (l.contains("denied")
             || l.contains("not allowed")
             || l.contains("requires approval")
             || l.contains("blocked"))
+}
+
+pub fn is_expected_agy_mcp_deny(text: &str, denied_servers: &BTreeSet<String>) -> bool {
+    if denied_servers.is_empty() {
+        return false;
+    }
+    let mut remainder = text.to_lowercase();
+    let mut matched = false;
+    for server in denied_servers {
+        let server_lower = server.to_lowercase();
+        let deny_pat = format!("permission denied for mcp({server_lower}/");
+        if remainder.contains(&deny_pat) {
+            matched = true;
+            remainder = remainder.replace(&deny_pat, "");
+        }
+        let check_pat = format!("permission check failed for mcp \"{server_lower}/");
+        if remainder.contains(&check_pat) {
+            remainder = remainder.replace(&check_pat, "");
+        }
+    }
+    matched && !looks_like_permission_block(&remainder)
 }
 
 /// Claude CLI >= 2.1 reports every window under `unifiedWindows` and omits the
@@ -1521,18 +1539,26 @@ pub fn parse_agy_mcp_list(raw: &str) -> Vec<DiscoveredMcp> {
     let mut mcps = Vec::new();
     for line in raw.lines() {
         let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with("NAME") || trimmed.starts_with("---") {
+        if trimmed.is_empty()
+            || trimmed.starts_with("NAME")
+            || trimmed.starts_with("---")
+            || trimmed.to_ascii_lowercase().starts_with("no mcp")
+        {
             continue;
         }
         let parts: Vec<&str> = trimmed.split_whitespace().collect();
         if parts.len() >= 3 {
-            let name = parts[0].to_string();
-            let transport = parts[1].to_string();
             let status = match parts[2].to_lowercase().as_str() {
                 "enabled" | "connected" => McpStatus::Connected,
                 "disabled" => McpStatus::Disabled,
-                _ => McpStatus::Unknown,
+                "disconnected" | "error" | "needs-auth" => McpStatus::Unknown,
+                _ => continue,
             };
+            let name = parts[0].to_string();
+            if !crate::model::is_valid_agy_mcp_server_name(&name) {
+                continue;
+            }
+            let transport = parts[1].to_string();
             let endpoint = if parts.len() > 3 {
                 parts[3..].join(" ")
             } else {

@@ -4293,7 +4293,7 @@ fn profile_editor_agy_tab_shows_honest_notes_plugin_warnings_and_mcp_attribution
     let profile = CapabilityProfile {
         agy: AgySelections {
             skills: Selection::Only(BTreeSet::new()),
-            plugins: Selection::Only(BTreeSet::new()),
+            excluded_plugins: ["agy-fast".to_string()].into(),
             mcp_servers: Selection::Only(BTreeSet::new()),
         },
         ..CapabilityProfile::new("Lean")

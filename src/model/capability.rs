@@ -44,7 +44,7 @@ impl Selection {
 #[serde(default)]
 pub struct AgySelections {
     pub skills: Selection,
-    pub plugins: Selection,
+    pub excluded_plugins: BTreeSet<String>,
     pub mcp_servers: Selection,
 }
 
@@ -99,10 +99,16 @@ impl AgyCapabilityCatalog {
             mcp_servers: self
                 .mcp_servers
                 .union(&incoming.mcp_servers)
-                .filter(|name| name.as_str() != BROWSER_MCP_NAME)
+                .filter(|name| is_profile_agy_mcp_server(name))
                 .cloned()
                 .collect(),
         }
+    }
+
+    pub fn sanitized(mut self) -> Self {
+        self.mcp_servers
+            .retain(|name| is_profile_agy_mcp_server(name) && name != "No");
+        self
     }
 
     pub fn qualified_plugin_mcp(plugin: &str, server: &str) -> String {
@@ -117,24 +123,20 @@ impl AgyCapabilityCatalog {
     }
 
     pub fn standalone_skills(&self) -> BTreeSet<String> {
-        self.skills
-            .iter()
-            .filter(|name| self.plugin_of_skill(name).is_none())
-            .cloned()
-            .collect()
+        self.skills.clone()
     }
 
     pub fn all_mcp_servers(&self) -> BTreeMap<String, Option<String>> {
         let mut out = BTreeMap::new();
         for server in &self.mcp_servers {
-            if server != BROWSER_MCP_NAME {
+            if is_profile_agy_mcp_server(server) {
                 out.insert(server.clone(), None);
             }
         }
         for (plugin, info) in &self.plugins {
             for server in &info.mcp_servers {
                 let qualified = Self::qualified_plugin_mcp(plugin, server);
-                if qualified != BROWSER_MCP_NAME {
+                if is_profile_agy_mcp_server(&qualified) {
                     out.insert(qualified, Some(plugin.clone()));
                 }
             }
@@ -233,7 +235,7 @@ impl CapabilityProfile {
         let all_mcps = catalog.all_mcp_server_names();
         CapabilityLimits {
             skills: self.agy.skills.left_out(&standalone),
-            plugins: self.agy.plugins.left_out(catalog.plugins.keys()),
+            plugins: self.agy.excluded_plugins.clone(),
             subagents: BTreeSet::new(),
             mcp_servers: self.agy.mcp_servers.left_out(&all_mcps),
             all_claude_ai_connectors: false,
@@ -376,6 +378,22 @@ pub fn is_claude_ai_connector(server: &str) -> bool {
 
 fn is_profile_mcp_server(name: &str) -> bool {
     name != BROWSER_MCP_NAME && name != "plugin" && !name.starts_with("plugin:")
+}
+
+pub fn is_valid_agy_mcp_server_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.chars().any(|c| {
+            c.is_whitespace()
+                || c.is_control()
+                || matches!(
+                    c,
+                    '*' | '(' | ')' | '/' | '\\' | '"' | '\'' | ',' | '?' | '[' | ']'
+                )
+        })
+}
+
+fn is_profile_agy_mcp_server(name: &str) -> bool {
+    name != BROWSER_MCP_NAME && is_valid_agy_mcp_server_name(name)
 }
 pub fn rule_names(text: &str) -> BTreeSet<String> {
     let mut names = backtick_names(text);
@@ -678,7 +696,7 @@ mod tests {
             skills: Selection::Only(BTreeSet::new()),
             agy: AgySelections {
                 skills: Selection::Only(set(&["keep-skill"])),
-                plugins: Selection::Only(set(&["agy-fast"])),
+                excluded_plugins: set(&["context-mode"]),
                 mcp_servers: Selection::Only(set(&["agy-fast_fast"])),
             },
             ..profile()
@@ -703,7 +721,7 @@ mod tests {
             },
         );
         let agy_catalog = AgyCapabilityCatalog {
-            skills: set(&["keep-skill", "drop-skill", "ctx-stats"]),
+            skills: set(&["keep-skill", "drop-skill"]),
             plugins: agy_plugins,
             mcp_servers: set(&["context7", BROWSER_MCP_NAME]),
         };
@@ -729,6 +747,15 @@ mod tests {
             set(&["context7", "context-mode_context-mode"])
         );
         assert!(!agy_limits.all_claude_ai_connectors);
+
+        let mut expanded_catalog = state.agy_catalog.clone();
+        expanded_catalog
+            .plugins
+            .insert("new-safety-plugin".to_string(), AgyPluginInfo::default());
+        assert_eq!(
+            lean.agy_limits(&expanded_catalog).plugins,
+            set(&["context-mode"])
+        );
 
         agent.provider = Provider::Claude;
         agent.capability_profile_id = Some("profile:gone".to_string());
@@ -805,6 +832,31 @@ mod tests {
                 ("context7".to_string(), None),
             ])
         );
+    }
+
+    #[test]
+    fn standalone_agy_skill_with_same_name_as_plugin_skill_can_be_excluded() {
+        let mut plugins = BTreeMap::new();
+        plugins.insert(
+            "ponytail".to_string(),
+            AgyPluginInfo {
+                skills: set(&["review"]),
+                ..AgyPluginInfo::default()
+            },
+        );
+        let agy_catalog = AgyCapabilityCatalog {
+            skills: set(&["review"]),
+            plugins,
+            mcp_servers: BTreeSet::new(),
+        };
+        let lean = CapabilityProfile {
+            agy: AgySelections {
+                skills: Selection::Only(BTreeSet::new()),
+                ..AgySelections::default()
+            },
+            ..profile()
+        };
+        assert_eq!(lean.agy_limits(&agy_catalog).skills, set(&["review"]));
     }
 
     #[test]
