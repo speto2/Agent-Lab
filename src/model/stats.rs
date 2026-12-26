@@ -76,6 +76,10 @@ impl AgentUsageStats {
             self.last_context_tokens = usage.context_tokens;
         }
     }
+
+    pub fn touch(&mut self) {
+        self.last_active = Some(Utc::now());
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

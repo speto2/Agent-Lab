@@ -255,6 +255,18 @@ impl TurnRunner {
         });
     }
 
+    fn touch_usage_stats(&self, agent_id: Uuid) {
+        let mut stats = self
+            .store
+            .load_all_usage_stats()
+            .unwrap_or_default()
+            .into_iter()
+            .find(|s| s.agent_id == agent_id)
+            .unwrap_or_else(|| AgentUsageStats::empty(agent_id));
+        stats.touch();
+        let _ = self.store.upsert_usage_stats(&stats);
+    }
+
     async fn run_cli(
         &self,
         req: TurnRequest,
@@ -394,7 +406,13 @@ impl TurnRunner {
 
         let _ = forwarder.await;
 
-        let outcome = result?;
+        let outcome = match result {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                self.touch_usage_stats(agent_id);
+                return Err(err);
+            }
+        };
 
         if let Some(ref sid) = outcome.session_id {
             self.slots.save_session(&self.store, agent_id, turn_id, sid);

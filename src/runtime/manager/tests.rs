@@ -226,6 +226,7 @@ async fn a_stale_session_is_kept_only_when_the_turn_replaces_a_running_one() {
     assert!(session_resets(&events).is_empty());
     assert_eq!(failures(&events).last(), Some(&(replacement, CRASHED)));
 
+    b.make_session_stale();
     let after_a_pause = b.start(resume);
     assert_eq!(b.next_cli().await.session_id, None);
     assert_eq!(session_resets(&b.seen_events()), [after_a_pause]);
@@ -250,4 +251,83 @@ async fn a_timed_out_turn_ends_only_after_its_cli_has_exited() {
         failures(&b.seen_events()),
         [(turn, "Agent turn timed out after 1s")]
     );
+}
+
+#[tokio::test]
+async fn a_failed_turn_counts_as_activity_without_changing_counts() {
+    let mut b = bench();
+    let agent_id = b.request.agent.id;
+    let resume = |req: &mut TurnRequest| req.agent.session_id = Some("sess-1".to_string());
+
+    let first = b.start(resume);
+    let cli = b.next_cli().await;
+    assert_eq!(cli.turn_id, first);
+
+    let old_time = Utc::now() - chrono::Duration::seconds(600);
+    let mut seeded = AgentUsageStats::empty(agent_id);
+    seeded.input_tokens = 1_200;
+    seeded.output_tokens = 300;
+    seeded.total_turns = 2;
+    seeded.last_context_tokens = 50_000;
+    seeded.last_active = Some(old_time);
+    b.runner.store.upsert_usage_stats(&seeded).unwrap();
+
+    cli.exit.send(()).unwrap();
+    let_other_tasks_run().await;
+    assert_eq!(failures(&b.seen_events()), [(first, CRASHED)]);
+
+    let after = b
+        .runner
+        .store
+        .load_all_usage_stats()
+        .unwrap()
+        .into_iter()
+        .find(|s| s.agent_id == agent_id)
+        .unwrap();
+    assert!(
+        after.last_active.is_some_and(|t| t > old_time),
+        "failed turn must update last_active"
+    );
+    assert_eq!(after.input_tokens, 1_200);
+    assert_eq!(after.output_tokens, 300);
+    assert_eq!(after.total_turns, 2);
+    assert_eq!(after.last_context_tokens, 50_000);
+
+    let follow_up = b.start(resume);
+    let next = b.next_cli().await;
+    assert_eq!(next.turn_id, follow_up);
+    assert_eq!(next.session_id.as_deref(), Some("sess-1"));
+    assert!(session_resets(&b.seen_events()).is_empty());
+    next.exit.send(()).unwrap();
+}
+
+#[tokio::test]
+async fn a_turn_refused_before_cli_starts_does_not_touch_stats() {
+    let mut b = bench();
+    let agent_id = b.request.agent.id;
+    let old_time = Utc::now() - chrono::Duration::seconds(600);
+    let mut seeded = AgentUsageStats::empty(agent_id);
+    seeded.total_turns = 1;
+    seeded.last_context_tokens = 50_000;
+    seeded.last_active = Some(old_time);
+    b.runner.store.upsert_usage_stats(&seeded).unwrap();
+    b.runner.terminal_agents.lock().unwrap().insert(agent_id);
+
+    let refused = b.start(|_| {});
+    let_other_tasks_run().await;
+    let events = b.seen_events();
+    let failed = failures(&events);
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0].0, refused);
+
+    let after = b
+        .runner
+        .store
+        .load_all_usage_stats()
+        .unwrap()
+        .into_iter()
+        .find(|s| s.agent_id == agent_id)
+        .unwrap();
+    assert_eq!(after.last_active, Some(old_time));
+    assert_eq!(after.total_turns, 1);
 }

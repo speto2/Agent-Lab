@@ -328,6 +328,7 @@ impl AgentLabApp {
                 RuntimeEvent::TurnFailed {
                     agent_id, error, ..
                 } => {
+                    self.touch_usage(agent_id);
                     self.in_flight_browser_tools.remove(&agent_id);
                     self.reply_offsets.remove(&agent_id);
                     let origin = self.dispatch_guard.take_origin(agent_id);
@@ -628,6 +629,13 @@ impl AgentLabApp {
             .entry(agent_id)
             .or_insert_with(|| AgentUsageStats::empty(agent_id))
             .record_turn(usage, duration_secs);
+    }
+
+    pub(super) fn touch_usage(&mut self, agent_id: Uuid) {
+        self.usage_stats
+            .entry(agent_id)
+            .or_insert_with(|| AgentUsageStats::empty(agent_id))
+            .touch();
     }
 
     pub(super) fn record_compaction(&mut self, agent_id: Uuid, after: Option<u64>) {
