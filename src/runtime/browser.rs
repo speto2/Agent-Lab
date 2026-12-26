@@ -7,7 +7,7 @@ use std::time::Duration;
 
 pub use crate::model::BROWSER_MCP_NAME;
 use crate::model::{AgentConfig, BrowserAccess};
-use crate::runtime::protocol::CLI_ENV_OVERRIDES;
+use crate::runtime::protocol::apply_cli_env_overrides;
 use crate::runtime::terminal::shell_quote;
 
 pub const CHROME_DEVTOOLS_MCP_VERSION: &str = "1.17.0";
@@ -170,9 +170,7 @@ pub fn run_agy_register_with(
 ) -> Result<String, String> {
     let args = agy_register_args(host, port)?;
     let mut cmd = Command::new(program);
-    for &(key, val) in CLI_ENV_OVERRIDES {
-        cmd.env(key, val);
-    }
+    apply_cli_env_overrides(&mut cmd);
     cmd.args(&args);
     if let Some(home) = home_override {
         cmd.env("HOME", home);

@@ -322,7 +322,7 @@ pub(crate) async fn run_cli_turn(
 
     let started = Instant::now();
     strip_host_hook_env(&mut cmd);
-    apply_cli_env_overrides(&mut cmd);
+    apply_cli_env_overrides(cmd.as_std_mut());
     cmd.current_dir(&req.lab.root_path);
     cmd.stdin(Stdio::null());
     // A turn dropped by the manager timeout must not leave the CLI running.

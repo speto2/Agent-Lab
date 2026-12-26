@@ -614,13 +614,24 @@ cat <<'EOF'
 EOF
 "#;
 
+const FAKE_GIT: &str = r#"#!/bin/sh
+if [ "$1" = "-C" ] && [ -d "$2" ]; then
+  printf '%s' "${GIT_OPTIONAL_LOCKS:-UNSET}" > "$2/.fake_git_locks"
+fi
+echo '## main'
+"#;
+
 /// Writes the fake CLIs once and puts their folder first on `PATH` for this
 /// test binary. Returns that folder.
 fn fake_bin_dir() -> &'static Path {
     static DIR: OnceLock<PathBuf> = OnceLock::new();
     DIR.get_or_init(|| {
         let dir = scratch_dir("fake-bin");
-        for (name, body) in [("claude", FAKE_CLAUDE), ("agy", FAKE_AGY)] {
+        for (name, body) in [
+            ("claude", FAKE_CLAUDE),
+            ("agy", FAKE_AGY),
+            ("git", FAKE_GIT),
+        ] {
             let path = dir.join(name);
             std::fs::write(&path, body).unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -630,6 +641,7 @@ fn fake_bin_dir() -> &'static Path {
         paths.extend(std::env::split_paths(&old));
         std::env::set_var("PATH", std::env::join_paths(paths).unwrap());
         std::env::remove_var("CLAUDE_CODE_AUTO_COMPACT_WINDOW");
+        std::env::remove_var("GIT_OPTIONAL_LOCKS");
         dir
     })
 }
@@ -2483,4 +2495,32 @@ async fn discovery_and_agy_register_set_git_optional_locks_zero() {
     let stdout = run_agy_register_with(script.to_str().unwrap(), "127.0.0.1", 9222, None)
         .expect("register ok");
     assert_eq!(stdout, "0");
+}
+
+#[test]
+fn git_status_poll_sets_git_optional_locks_zero() {
+    use agent_lab::db::Store;
+    use agent_lab::runtime::spawn_runtime;
+
+    fake_bin_dir();
+    let root = scratch_dir("git-poll-locks");
+    let lab = Lab::new("Poll Lab", root.clone(), [0.0, 0.0]);
+    let store = Store::open_in_memory().unwrap();
+    store.upsert_lab(&lab).unwrap();
+
+    let mut handle = spawn_runtime(store, false);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut polled = false;
+    while std::time::Instant::now() < deadline {
+        if let Some(RuntimeEvent::LabGitStatusesUpdated(statuses)) = handle.try_recv_event() {
+            if statuses.get(&lab.id).map(|s| s.branch.as_str()) == Some("main") {
+                polled = true;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(polled, "expected LabGitStatusesUpdated for poll lab");
+    let logged = std::fs::read_to_string(root.join(".fake_git_locks")).unwrap();
+    assert_eq!(logged, "0");
 }
