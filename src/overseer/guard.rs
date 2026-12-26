@@ -7,6 +7,7 @@ use uuid::Uuid;
 /// Default deepest allowed dispatch chain. A user turn is depth 0; each
 /// dispatch is its sender's depth + 1; an auto-watch Lab Overseer turn is depth 1.
 pub const DEFAULT_MAX_CHAIN_DEPTH: u8 = 10;
+pub const MAX_CHAIN_DEPTH_LIMIT: u8 = 50;
 /// Most `SendTask`s one overseer may issue per rolling minute.
 pub const MAX_TASKS_PER_MINUTE: usize = 10;
 const RATE_WINDOW: Duration = Duration::from_secs(60);
@@ -53,7 +54,7 @@ impl DispatchGuard {
     }
 
     pub fn set_max_depth(&mut self, max_depth: u8) {
-        self.max_depth = max_depth.clamp(1, 20);
+        self.max_depth = max_depth.clamp(1, MAX_CHAIN_DEPTH_LIMIT);
     }
 
     pub fn set_origin(&mut self, agent: Uuid, origin: TaskOrigin) {

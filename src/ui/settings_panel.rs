@@ -3,6 +3,7 @@ use eframe::egui::{self, CornerRadius, RichText, Stroke};
 use std::path::PathBuf;
 use uuid::Uuid;
 
+use crate::overseer::guard::MAX_CHAIN_DEPTH_LIMIT;
 use crate::remote::auth::{PairedDevice, PairingStatus};
 use crate::remote::RemoteStatus;
 use crate::runtime::browser::{
@@ -295,9 +296,7 @@ fn show_theme_tab(
 
             ui.label("Grid Intensity");
             if ui
-                .add(
-                    egui::Slider::new(&mut config.grid_intensity, 0.0..=0.85).fixed_decimals(2),
-                )
+                .add(egui::Slider::new(&mut config.grid_intensity, 0.0..=0.85).fixed_decimals(2))
                 .changed()
             {
                 config.preset_name = "Custom".to_string();
@@ -307,10 +306,7 @@ fn show_theme_tab(
 
             ui.label("Text Brightness");
             if ui
-                .add(
-                    egui::Slider::new(&mut config.text_brightness, 0.50..=0.95)
-                        .fixed_decimals(2),
-                )
+                .add(egui::Slider::new(&mut config.text_brightness, 0.50..=0.95).fixed_decimals(2))
                 .changed()
             {
                 config.preset_name = "Custom".to_string();
@@ -375,7 +371,10 @@ fn show_theme_tab(
             ui.end_row();
 
             ui.label("Claude Provider");
-            if ui.color_edit_button_srgb(&mut config.color_claude).changed() {
+            if ui
+                .color_edit_button_srgb(&mut config.color_claude)
+                .changed()
+            {
                 config.preset_name = "Custom".to_string();
                 *changed = true;
             }
@@ -715,9 +714,11 @@ fn show_workspace_tab(
         *app_changed = true;
     }
     ui.label(
-        RichText::new("Lowers idle repaint rate (10 fps) during quiet overnight Night Shift sessions.")
-            .size(hint_size)
-            .color(pal.text_muted),
+        RichText::new(
+            "Lowers idle repaint rate (10 fps) during quiet overnight Night Shift sessions.",
+        )
+        .size(hint_size)
+        .color(pal.text_muted),
     );
 
     ui.add_space(10.0);
@@ -735,7 +736,10 @@ fn show_workspace_tab(
 
     ui.horizontal(|ui| {
         if ui
-            .checkbox(&mut settings.session_idle_reset_enabled, "Idle session reset")
+            .checkbox(
+                &mut settings.session_idle_reset_enabled,
+                "Idle session reset",
+            )
             .changed()
         {
             *app_changed = true;
@@ -822,9 +826,9 @@ fn show_workspace_tab(
         .spacing([14.0, 8.0])
         .show(ui, |ui| {
             ui.label("Max handoff chain depth");
-            let mut depth = settings.max_chain_depth.clamp(1, 20);
+            let mut depth = settings.max_chain_depth.clamp(1, MAX_CHAIN_DEPTH_LIMIT);
             if ui
-                .add(egui::Slider::new(&mut depth, 1..=20))
+                .add(egui::Slider::new(&mut depth, 1..=MAX_CHAIN_DEPTH_LIMIT))
                 .changed()
             {
                 settings.max_chain_depth = depth;

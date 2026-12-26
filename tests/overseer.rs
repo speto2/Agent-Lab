@@ -727,10 +727,12 @@ fn chain_depth_and_rate_limit_stop_dispatch_loops() {
     assert_eq!(fx.guard.max_depth(), 1);
     fx.guard.set_max_depth(1);
     assert_eq!(fx.guard.max_depth(), 1);
-    fx.guard.set_max_depth(20);
-    assert_eq!(fx.guard.max_depth(), 20);
+    fx.guard.set_max_depth(50);
+    assert_eq!(fx.guard.max_depth(), 50);
+    fx.guard.set_max_depth(51);
+    assert_eq!(fx.guard.max_depth(), 50);
     fx.guard.set_max_depth(255);
-    assert_eq!(fx.guard.max_depth(), 20);
+    assert_eq!(fx.guard.max_depth(), 50);
     fx.guard.set_max_depth(DEFAULT_MAX_CHAIN_DEPTH);
 
     // Never back to the sender.
