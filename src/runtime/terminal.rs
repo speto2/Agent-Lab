@@ -20,7 +20,7 @@ use alacritty_terminal::term::{Config, Term};
 use alacritty_terminal::tty;
 use rustix_openpty::rustix::termios::Winsize;
 
-use crate::runtime::protocol::host_hook_env_keys;
+use crate::runtime::protocol::{host_hook_env_keys, CLI_ENV_OVERRIDES};
 
 /// Rows of scrollback kept above the visible screen.
 const SCROLLBACK_LINES: usize = 5_000;
@@ -129,6 +129,9 @@ impl TerminalSession {
         let mut env = HashMap::new();
         env.insert("TERM".to_string(), "xterm-256color".to_string());
         env.insert("COLORTERM".to_string(), "truecolor".to_string());
+        for &(key, val) in CLI_ENV_OVERRIDES {
+            env.insert(key.to_string(), val.to_string());
+        }
 
         let options = tty::Options {
             shell: Some(tty::Shell::new(shell_program, shell_args)),

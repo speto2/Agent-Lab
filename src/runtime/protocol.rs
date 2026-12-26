@@ -634,6 +634,14 @@ pub fn truncate_str(s: &str, max_chars: usize) -> String {
     }
 }
 
+pub const CLI_ENV_OVERRIDES: &[(&str, &str)] = &[("GIT_OPTIONAL_LOCKS", "0")];
+
+pub fn apply_cli_env_overrides(cmd: &mut tokio::process::Command) {
+    for &(key, val) in CLI_ENV_OVERRIDES {
+        cmd.env(key, val);
+    }
+}
+
 /// Removes inherited host-IDE agent-hook environment variables (e.g. when Agent Lab
 /// is launched from an Orca terminal) so child CLI turns do not fire the host IDE's
 /// status hooks or desktop notifications.
@@ -672,6 +680,7 @@ pub async fn run_discovery_command(
     limit: std::time::Duration,
 ) -> Option<std::process::Output> {
     let mut cmd = tokio::process::Command::new(program);
+    apply_cli_env_overrides(&mut cmd);
     cmd.args(args).kill_on_drop(true);
     tokio::time::timeout(limit, cmd.output()).await.ok()?.ok()
 }

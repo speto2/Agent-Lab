@@ -540,6 +540,7 @@ EOF5
     exit 0 ;;
 esac
 printf '%s\0' "$@" > "$(dirname "$0")/claude.args"
+printf '%s' "${GIT_OPTIONAL_LOCKS:-UNSET}" > "$(dirname "$0")/claude.git_locks"
 cat <<'EOF'
 {"type":"system","subtype":"init","session_id":"sess-fake-1"}
 {"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"Checking "}}}
@@ -565,6 +566,7 @@ if [ "$last" = "/compact" ]; then
     case "$arg" in conv-slow-*) echo x > "$(dirname "$0")/agy.$arg.started"; exec sleep 30 ;; esac
   done
   printf '%s\0' "$@" > "$(dirname "$0")/agy.compact.args"
+  printf '%s' "${GIT_OPTIONAL_LOCKS:-UNSET}" > "$(dirname "$0")/agy.compact.git_locks"
   echo '{"event":"init","conversation_id":"conv-big-1","init":{"cwd":".","tools":[],"expanded_commands":[{"name":"compact","type":"system"}]}}'
   echo '{"event":"step_update","step_update":{"conversation_id":"conv-big-1","step_index":10,"state":"DONE","step_type":"agent_response","text_delta":"COMPACT_LEAK","usage":{"input_tokens":5000,"cache_read_tokens":200000}}}'
   echo '{"event":"result","result":{"conversation_id":"conv-big-1","status":"SUCCESS","response":"COMPACT_LEAK","duration_seconds":0.2,"usage":{"input_tokens":5000,"output_tokens":50,"total_tokens":5050}}}'
@@ -601,6 +603,7 @@ case "$last" in
 esac
 printf '%s\0' "$@" > "$(dirname "$0")/agy.args"
 printf '%s' "${ORCA_AGENT_HOOK_ENDPOINT:-}" > "$(dirname "$0")/agy.orca_env"
+printf '%s' "${GIT_OPTIONAL_LOCKS:-UNSET}" > "$(dirname "$0")/agy.git_locks"
 printf '{"event":"init","conversation_id":"conv-fake-9","init":{"cwd":"%s","tools":[]}}\n' "$PWD"
 printf '{"event":"step_update","step_update":{"conversation_id":"conv-fake-9","step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"read_file","tool_info":{"name":"read_file","parameters":{"Path":"%s/src/main.rs"}}}}\n' "$PWD"
 cat <<'EOF'
@@ -2393,4 +2396,91 @@ fn a_cancel_sent_right_after_a_prompt_still_stops_it() {
         wait_for_end(&mut handle, Duration::from_secs(5)),
         Some(Err("Turn cancelled by user".to_string()))
     );
+}
+
+#[tokio::test]
+async fn claude_and_agy_turns_set_git_optional_locks_zero() {
+    let bin = fake_bin_dir();
+
+    let claude_req = request(Provider::Claude, scratch_dir("claude-git-locks"));
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let (_cancel_tx, cancel_rx) = oneshot::channel();
+    run_claude_turn(claude_req, tx, cancel_rx)
+        .await
+        .expect("claude turn ok");
+    let claude_val = std::fs::read_to_string(bin.join("claude.git_locks")).unwrap();
+    assert_eq!(claude_val, "0");
+
+    let agy_req = request(Provider::Agy, scratch_dir("agy-git-locks"));
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let (_cancel_tx, cancel_rx) = oneshot::channel();
+    run_agy_turn(agy_req, tx, cancel_rx)
+        .await
+        .expect("agy turn ok");
+    let agy_val = std::fs::read_to_string(bin.join("agy.git_locks")).unwrap();
+    assert_eq!(agy_val, "0");
+}
+
+#[test]
+fn agy_auto_compact_sets_git_optional_locks_zero() {
+    use agent_lab::db::Store;
+    use agent_lab::runtime::{spawn_runtime, RuntimeCommand, SessionPolicy};
+
+    let bin = fake_bin_dir();
+    let lock_file = bin.join("agy.compact.git_locks");
+    let _ = std::fs::remove_file(&lock_file);
+
+    let store = Store::open_in_memory().unwrap();
+    let mut req = request(Provider::Agy, scratch_dir("compact-git-locks"));
+    req.prompt = "BIGTURN".into();
+    store.upsert_lab(&req.lab).unwrap();
+    store.upsert_agent(&req.agent).unwrap();
+
+    let mut handle = spawn_runtime(store, false);
+    handle.send(RuntimeCommand::SetSessionPolicy(SessionPolicy {
+        idle_reset_secs: 0,
+        min_context_tokens: 0,
+        auto_compact_tokens: 100_000,
+    }));
+    handle.send(RuntimeCommand::SendPrompt { req: Box::new(req) });
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut compacted = false;
+    while std::time::Instant::now() < deadline {
+        if let Some(RuntimeEvent::SessionCompacted { .. }) = handle.try_recv_event() {
+            compacted = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(compacted, "expected SessionCompacted event");
+    let compact_val = std::fs::read_to_string(&lock_file).unwrap();
+    assert_eq!(compact_val, "0");
+}
+
+#[tokio::test]
+async fn discovery_and_agy_register_set_git_optional_locks_zero() {
+    use agent_lab::runtime::browser::run_agy_register_with;
+    use agent_lab::runtime::protocol::run_discovery_command;
+
+    let out = run_discovery_command(
+        "sh",
+        &["-c", "printf '%s' \"${GIT_OPTIONAL_LOCKS:-UNSET}\""],
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("discovery command ok");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "0");
+
+    let dir = scratch_dir("agy-register-env");
+    let script = dir.join("fake-agy");
+    std::fs::write(
+        &script,
+        "#!/bin/sh\nprintf '%s' \"${GIT_OPTIONAL_LOCKS:-UNSET}\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let stdout = run_agy_register_with(script.to_str().unwrap(), "127.0.0.1", 9222, None)
+        .expect("register ok");
+    assert_eq!(stdout, "0");
 }

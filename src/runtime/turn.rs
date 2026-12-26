@@ -9,9 +9,10 @@ use tokio::sync::{mpsc, oneshot};
 use crate::model::{AgentStatus, BrowserAccess, Provider, StationKind, TurnUsage};
 use crate::runtime::browser::preflight_browser;
 use crate::runtime::protocol::{
-    classify_tool_station, extract_subagent_spawns, looks_like_permission_block,
-    parse_stream_json_line, read_line_lossy, strip_host_hook_env, summarize_tool_call,
-    ParsedStreamItem, RuntimeEvent, SubAgentSpawn, TurnOutcome, TurnRequest, TURN_CANCELLED,
+    apply_cli_env_overrides, classify_tool_station, extract_subagent_spawns,
+    looks_like_permission_block, parse_stream_json_line, read_line_lossy, strip_host_hook_env,
+    summarize_tool_call, ParsedStreamItem, RuntimeEvent, SubAgentSpawn, TurnOutcome, TurnRequest,
+    TURN_CANCELLED,
 };
 
 struct TurnStream<'a> {
@@ -321,6 +322,7 @@ pub(crate) async fn run_cli_turn(
 
     let started = Instant::now();
     strip_host_hook_env(&mut cmd);
+    apply_cli_env_overrides(&mut cmd);
     cmd.current_dir(&req.lab.root_path);
     cmd.stdin(Stdio::null());
     // A turn dropped by the manager timeout must not leave the CLI running.

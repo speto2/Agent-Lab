@@ -257,3 +257,13 @@ fn terminal_tab_draws_live_session() {
         "grid resized to widget: {size:?}"
     );
 }
+
+#[test]
+fn pty_sets_git_optional_locks_zero() {
+    let session = spawn_sh("printf 'git_locks=%s' \"${GIT_OPTIONAL_LOCKS:-UNSET}\"");
+    assert!(
+        wait_for(&session, "git_locks=0"),
+        "expected GIT_OPTIONAL_LOCKS=0 in PTY, got: {:?}",
+        screen_text(&session).trim()
+    );
+}
