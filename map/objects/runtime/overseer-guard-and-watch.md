@@ -19,7 +19,7 @@ Overseers can send tasks to agents whose results wake overseers, so without a de
 
 ## Shape
 
-- **Loop guard** (`src/overseer/guard.rs`): `DispatchGuard` holds `TaskOrigin { sender, depth }` per agent, a rolling 60 s send window per overseer, and configurable `max_depth` (default `DEFAULT_MAX_CHAIN_DEPTH` = 10, hand-written `Default`, clamped `1..=20` via `set_max_depth`).
+- **Loop guard** (`src/overseer/guard.rs`): `DispatchGuard` holds `TaskOrigin { sender, depth }` per agent, a rolling 60 s send window per overseer, and configurable `max_depth` (default `DEFAULT_MAX_CHAIN_DEPTH` = 10, hand-written `Default`, clamped `1..=50` via `set_max_depth`).
   - A user turn is depth 0. Each dispatch is the sender's depth + 1.
   - A dispatch is rejected when the depth would exceed `guard.max_depth()` (default 10), or after `MAX_TASKS_PER_MINUTE` (10) tasks per overseer.
   - A task is never sent back to its sender, or to a busy, approval-waiting or terminal-open target.
