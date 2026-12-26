@@ -1,12 +1,15 @@
+mod rule_mentions;
+
 use std::collections::BTreeSet;
-use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
 use crate::db::Store;
-use crate::model::{backtick_names, CapabilityCatalog, CapabilityState};
+use crate::model::{CapabilityCatalog, CapabilityState};
 use crate::runtime::slash::{dir_paths, parse_frontmatter, read_definition, scan_claude_commands};
+
+pub use rule_mentions::read_rule_mentions;
 
 const UNMANAGED_PLUGIN_SOURCES: [&str; 2] = ["@builtin", "@inline"];
 
@@ -71,18 +74,6 @@ pub fn scan_capabilities(user_claude_dir: &Path, lab_roots: &[PathBuf]) -> Capab
     }
 }
 
-pub fn read_rule_mentions(user_claude_dir: &Path) -> Option<BTreeSet<String>> {
-    let path = user_claude_dir.join("CLAUDE.md");
-    match std::fs::read_to_string(&path) {
-        Ok(text) => Some(backtick_names(&text)),
-        Err(e) if e.kind() == ErrorKind::NotFound => Some(BTreeSet::new()),
-        Err(e) => {
-            tracing::warn!("Cannot read {}: {e}", path.display());
-            None
-        }
-    }
-}
-
 pub fn load_capability_state(store: &Store) -> CapabilityState {
     let mut load_problems = Vec::new();
     let profiles = store.load_capability_profiles().unwrap_or_else(|e| {
@@ -127,14 +118,14 @@ mod tests {
     use crate::model::CapabilityProfile;
     use std::path::PathBuf;
 
-    fn set(names: &[&str]) -> BTreeSet<String> {
+    pub(super) fn set(names: &[&str]) -> BTreeSet<String> {
         names.iter().map(|s| s.to_string()).collect()
     }
 
-    struct TempTree(PathBuf);
+    pub(super) struct TempTree(pub(super) PathBuf);
 
     impl TempTree {
-        fn new(files: &[(&str, &str)]) -> Self {
+        pub(super) fn new(files: &[(&str, &str)]) -> Self {
             let root =
                 std::env::temp_dir().join(format!("agent-lab-caps-{}", uuid::Uuid::new_v4()));
             for (path, text) in files {
@@ -205,19 +196,6 @@ mod tests {
     fn scan_of_missing_folders_finds_nothing() {
         let nowhere = std::env::temp_dir().join("agent-lab-caps-missing");
         assert!(scan_capabilities(&nowhere, &[nowhere.join("lab")]).is_empty());
-        assert_eq!(read_rule_mentions(&nowhere), Some(BTreeSet::new()));
-    }
-
-    #[test]
-    fn rule_mentions_come_from_the_global_claude_md() {
-        let tree = TempTree::new(&[("CLAUDE.md", "Invoke the `caveman` skill, then `/pr`.")]);
-        assert_eq!(read_rule_mentions(&tree.0), Some(set(&["caveman", "pr"])));
-    }
-
-    #[test]
-    fn an_unreadable_claude_md_is_not_the_same_as_no_mentions() {
-        let tree = TempTree::new(&[("CLAUDE.md/keep", "")]);
-        assert_eq!(read_rule_mentions(&tree.0), None);
     }
 
     #[test]
@@ -264,16 +242,22 @@ mod tests {
         }
     }
 
-    fn logs_of_a_scan(user_claude_dir: &Path) -> String {
+    pub(super) fn logs_of(action: impl FnOnce()) -> String {
         let buffer = LogBuffer::default();
         let writer = buffer.clone();
         let subscriber = tracing_subscriber::fmt()
             .with_ansi(false)
             .with_writer(move || writer.clone())
             .finish();
-        tracing::subscriber::with_default(subscriber, || scan_capabilities(user_claude_dir, &[]));
+        tracing::subscriber::with_default(subscriber, action);
         let bytes = buffer.0.lock().unwrap().clone();
         String::from_utf8(bytes).unwrap()
+    }
+
+    fn logs_of_a_scan(user_claude_dir: &Path) -> String {
+        logs_of(|| {
+            scan_capabilities(user_claude_dir, &[]);
+        })
     }
 
     #[test]

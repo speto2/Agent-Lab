@@ -238,29 +238,52 @@ pub fn is_claude_ai_connector(server: &str) -> bool {
 fn is_profile_mcp_server(name: &str) -> bool {
     name != BROWSER_MCP_NAME && name != "plugin" && !name.starts_with("plugin:")
 }
-
-pub fn backtick_names(text: &str) -> BTreeSet<String> {
-    let mut names = BTreeSet::new();
-    let mut in_fence = false;
-    for line in text.lines() {
-        if line.trim_start().starts_with("```") {
-            in_fence = !in_fence;
-            continue;
-        }
-        if in_fence {
-            continue;
-        }
-        let line = line.replace("``", "`");
-        let parts: Vec<&str> = line.split('`').collect();
-        let closed = parts.len().saturating_sub(1);
-        for span in parts[..closed].iter().skip(1).step_by(2) {
-            let name = span.trim().trim_start_matches('/');
-            if !name.is_empty() {
-                names.insert(name.to_string());
-            }
-        }
+pub fn rule_names(text: &str) -> BTreeSet<String> {
+    let mut names = backtick_names(text);
+    for line in unfenced_lines(text) {
+        let (_, prose) = split_code_spans(line);
+        let parts: Vec<&str> = prose.split("**").collect();
+        let inner = parts.iter().skip(1).take(parts.len().saturating_sub(2));
+        names.extend(
+            inner
+                .map(|part| part.trim_matches(['*', '`']))
+                .filter(|part| !part.is_empty() && part.trim() == *part)
+                .map(str::to_string),
+        );
     }
     names
+}
+
+pub fn backtick_names(text: &str) -> BTreeSet<String> {
+    unfenced_lines(text)
+        .flat_map(|line| split_code_spans(line).0)
+        .map(|span| span.trim().trim_start_matches('/').to_string())
+        .filter(|name| !name.is_empty())
+        .collect()
+}
+
+fn unfenced_lines(text: &str) -> impl Iterator<Item = &str> {
+    let mut in_fence = false;
+    text.lines().filter(move |line| {
+        let is_fence = line.trim_start().starts_with("```");
+        in_fence ^= is_fence;
+        !in_fence && !is_fence
+    })
+}
+fn split_code_spans(line: &str) -> (Vec<String>, String) {
+    let line = line.replace("``", "`");
+    let parts: Vec<&str> = line.split('`').collect();
+    let last = parts.len() - 1;
+    let mut code = Vec::new();
+    let mut prose = Vec::new();
+    for (i, part) in parts.into_iter().enumerate() {
+        if i % 2 == 1 && i < last {
+            code.push(part.to_string());
+        } else {
+            prose.push(part);
+        }
+    }
+    (code, prose.join("`"))
 }
 
 #[cfg(test)]
@@ -448,6 +471,26 @@ mod tests {
             backtick_names(text),
             set(&["caveman", "double", "git push", "pr"])
         );
+    }
+
+    #[test]
+    fn rule_names_reads_bold_and_backtick_names_outside_fenced_blocks() {
+        let text = "Use **code-reviewer** or `caveman`; | **tdd-guide** | **`pr`** |\n\
+                    ```md\n**hidden**\n```\n\
+                    For `**/*.rs` use ***rust-reviewer***, 2 ** 3 and an open ` **last** tick";
+        assert_eq!(
+            rule_names(text),
+            set(&[
+                "**/*.rs",
+                "caveman",
+                "code-reviewer",
+                "last",
+                "pr",
+                "rust-reviewer",
+                "tdd-guide",
+            ])
+        );
+        assert!(!backtick_names(text).contains("code-reviewer"));
     }
 
     #[test]
