@@ -2971,3 +2971,93 @@ fn prepare_agy_turn_profile_writes_folder_and_emits_turn_warning_on_failure() {
         other => panic!("unexpected event: {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn run_agy_turn_with_program_passes_profile_dir_and_warns_on_prepare_failure() {
+    use agent_lab::model::CapabilityLimits;
+    use agent_lab::runtime::agy::run_agy_turn_with_program;
+    use std::collections::BTreeSet;
+
+    let work = scratch_dir("agy-turn-wiring");
+    let args_file = work.join("captured.args");
+    let fake_agy = work.join("fake-agy");
+    let script = format!(
+        "#!/bin/sh\nprintf '%s\\0' \"$@\" > \"{}\"\ncat <<'EOF'\n{{\"event\":\"result\",\"result\":{{\"conversation_id\":\"conv-wiring-1\",\"status\":\"SUCCESS\",\"response\":\"Done.\",\"duration_seconds\":0.5,\"usage\":{{\"input_tokens\":10,\"output_tokens\":5,\"total_tokens\":15}}}}}}\nEOF\n",
+        args_file.display()
+    );
+    std::fs::write(&fake_agy, script).unwrap();
+    std::fs::set_permissions(&fake_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let profile_root = work.join("agy-profiles");
+    let lab_root = scratch_dir("agy-turn-wiring-lab");
+    let mut req = request(Provider::Agy, lab_root.clone());
+    req.capability_limits = Some(CapabilityLimits {
+        plugins: ["ponytail"]
+            .into_iter()
+            .map(String::from)
+            .collect::<BTreeSet<_>>(),
+        ..CapabilityLimits::default()
+    });
+    let agent_id = req.agent.id;
+    let expected_dir = profile_root.join(agent_id.to_string());
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (_cancel_tx, cancel_rx) = oneshot::channel();
+    let outcome = run_agy_turn_with_program(req, &fake_agy, &profile_root, tx, cancel_rx, None)
+        .await
+        .expect("turn ok");
+    assert_eq!(outcome.final_text, "Done.");
+    assert!(expected_dir.join(".agents/plugins.json").is_file());
+    let captured = read_args(&args_file);
+    assert!(
+        has_pair(&captured, "--add-dir", &expected_dir.to_string_lossy()),
+        "{captured:?}"
+    );
+    assert!(
+        !drain(&mut rx)
+            .iter()
+            .any(|e| matches!(e, RuntimeEvent::TurnWarning { .. })),
+        "unexpected TurnWarning on happy path"
+    );
+
+    let bad_root = work.join("not-a-dir");
+    std::fs::write(&bad_root, "file").unwrap();
+    let mut warn_req = request(Provider::Agy, lab_root.clone());
+    warn_req.agent.id = agent_id;
+    warn_req.capability_limits = Some(CapabilityLimits {
+        plugins: ["ponytail"]
+            .into_iter()
+            .map(String::from)
+            .collect::<BTreeSet<_>>(),
+        ..CapabilityLimits::default()
+    });
+    let (tx2, mut rx2) = mpsc::unbounded_channel();
+    let (_cancel_tx2, cancel_rx2) = oneshot::channel();
+    let outcome2 = run_agy_turn_with_program(warn_req, &fake_agy, &bad_root, tx2, cancel_rx2, None)
+        .await
+        .expect("turn still runs on prepare failure");
+    assert_eq!(outcome2.final_text, "Done.");
+    let captured2 = read_args(&args_file);
+    assert!(!captured2.iter().any(|a| a == "--add-dir"), "{captured2:?}");
+    let events2 = drain(&mut rx2);
+    assert!(
+        events2.iter().any(|e| matches!(
+            e,
+            RuntimeEvent::TurnWarning {
+                agent_id: id,
+                message
+            } if *id == agent_id && message.contains("Could not write agy profile folder")
+        )),
+        "{events2:?}"
+    );
+
+    let mut full_req = request(Provider::Agy, lab_root);
+    full_req.agent.id = agent_id;
+    full_req.capability_limits = None;
+    let (tx3, _rx3) = mpsc::unbounded_channel();
+    let (_cancel_tx3, cancel_rx3) = oneshot::channel();
+    run_agy_turn_with_program(full_req, &fake_agy, &profile_root, tx3, cancel_rx3, None)
+        .await
+        .expect("full turn ok");
+    assert!(!expected_dir.exists());
+}

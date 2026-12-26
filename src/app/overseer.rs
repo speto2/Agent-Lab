@@ -209,16 +209,7 @@ impl AgentLabApp {
                         st.config_draft = None;
                         st.config_baseline = None;
                     }
-                    let needs_cleanup = self.agents.iter().find(|a| a.id == id).is_some_and(|a| {
-                        a.provider != crate::model::Provider::Agy
-                            || a.capability_profile_id.is_none()
-                    });
-                    if needs_cleanup && !self.turn_is_running(id) && !self.terminal_live(id) {
-                        crate::runtime::capabilities::remove_agy_profile_dir(
-                            &self.agy_profile_root,
-                            id,
-                        );
-                    }
+                    self.maybe_cleanup_agy_profile_dir(id);
                 }
                 Effect::AgentRemoved(id) => self.forget_agent(id),
                 Effect::MemoryChanged(id) => self.reload_agent_memories(id),

@@ -154,10 +154,23 @@ pub fn parse_agy_plugin_list_json(raw: &str) -> BTreeMap<String, AgyPluginInfo> 
     plugins
 }
 
-pub fn default_agy_profile_root() -> PathBuf {
-    ProjectDirs::from("dev", "agent-lab", "AgentLab")
-        .map(|d| d.data_local_dir().join("agy-profiles"))
+pub fn default_agy_profile_root_from(data_dir: Option<&Path>) -> PathBuf {
+    data_dir
+        .map(|d| d.join("agy-profiles"))
         .unwrap_or_else(|| PathBuf::from(".agent_lab_agy_profiles"))
+}
+
+pub fn default_agy_profile_root() -> PathBuf {
+    let dirs = ProjectDirs::from("dev", "agent-lab", "AgentLab");
+    default_agy_profile_root_from(dirs.as_ref().map(|d| d.data_local_dir()))
+}
+
+pub fn agy_profile_root_for(overseer_root: &Path) -> PathBuf {
+    match overseer_root.file_name().and_then(|n| n.to_str()) {
+        Some("overseer") => overseer_root.with_file_name("agy-profiles"),
+        Some(".agent_lab_overseer") => overseer_root.with_file_name(".agent_lab_agy_profiles"),
+        _ => overseer_root.join("agy-profiles"),
+    }
 }
 
 pub fn agy_profile_dir_path(root: &Path, agent_id: Uuid) -> PathBuf {
@@ -203,16 +216,27 @@ pub fn prepare_agy_profile_dir(
     agent_id: Uuid,
     limits: &CapabilityLimits,
 ) -> Result<Option<PathBuf>, String> {
-    reject_if_symlink(root)?;
-    let dir = agy_profile_dir_path(root, agent_id);
-    reject_if_symlink(&dir)?;
     if limits.plugins.is_empty() && limits.skills.is_empty() {
         remove_agy_profile_dir(root, agent_id);
         return Ok(None);
     }
-    if dir.symlink_metadata().is_ok() {
-        std::fs::remove_dir_all(&dir)
-            .map_err(|e| format!("Failed to reset {}: {e}", dir.display()))?;
+    reject_if_symlink(root)?;
+    let dir = agy_profile_dir_path(root, agent_id);
+    match std::fs::symlink_metadata(&dir) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            std::fs::remove_file(&dir)
+                .map_err(|e| format!("Failed to unlink {}: {e}", dir.display()))?;
+        }
+        Ok(meta) if meta.is_dir() => {
+            std::fs::remove_dir_all(&dir)
+                .map_err(|e| format!("Failed to reset {}: {e}", dir.display()))?;
+        }
+        Ok(_) => {
+            std::fs::remove_file(&dir)
+                .map_err(|e| format!("Failed to remove {}: {e}", dir.display()))?;
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("Failed to inspect {}: {e}", dir.display())),
     }
     let agents_dir = dir.join(".agents");
     if let Err(e) = std::fs::create_dir_all(&agents_dir) {
@@ -647,7 +671,44 @@ mod tests {
         assert!(entry_target.join("keep.txt").exists());
         assert!(linked_entry.symlink_metadata().is_ok());
 
-        assert!(prepare_agy_profile_dir(&real_root, agent_id, &limits).is_err());
+        let mcp_only = CapabilityLimits {
+            mcp_servers: set(&["context7"]),
+            ..CapabilityLimits::default()
+        };
+        assert_eq!(
+            prepare_agy_profile_dir(&symlink_root, agent_id, &mcp_only).unwrap(),
+            None
+        );
+        assert!(real_target.join("keep.txt").exists());
+        assert_eq!(
+            prepare_agy_profile_dir(&real_root, agent_id, &mcp_only).unwrap(),
+            None
+        );
         assert!(entry_target.join("keep.txt").exists());
+
+        let rebuilt = prepare_agy_profile_dir(&real_root, agent_id, &limits)
+            .unwrap()
+            .expect("rebuilt profile dir");
+        assert_eq!(rebuilt, linked_entry);
+        assert!(!rebuilt.symlink_metadata().unwrap().file_type().is_symlink());
+        assert!(rebuilt.join(".agents/plugins.json").is_file());
+        assert!(entry_target.join("keep.txt").exists());
+    }
+
+    #[test]
+    fn agy_profile_root_matches_default_with_and_without_home_dir() {
+        let data = Path::new("/tmp/agent-lab-fake-data");
+        assert_eq!(
+            agy_profile_root_for(&data.join("overseer")),
+            default_agy_profile_root_from(Some(data))
+        );
+        assert_eq!(
+            agy_profile_root_for(Path::new(".agent_lab_overseer")),
+            default_agy_profile_root_from(None)
+        );
+        assert_eq!(
+            agy_profile_root_for(Path::new("/tmp/custom-test-root")),
+            PathBuf::from("/tmp/custom-test-root/agy-profiles")
+        );
     }
 }

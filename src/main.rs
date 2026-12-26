@@ -23,7 +23,7 @@ fn main() -> eframe::Result<()> {
     let overseer_root = data_dir
         .map(|d| d.join("overseer"))
         .unwrap_or_else(|| PathBuf::from(".agent_lab_overseer"));
-    let agy_profile_root = agent_lab::runtime::capabilities::default_agy_profile_root();
+    let agy_profile_root = agent_lab::runtime::capabilities::agy_profile_root_for(&overseer_root);
 
     let store = Store::open(&db_path).expect("Failed to open Agent Lab SQLite database");
 

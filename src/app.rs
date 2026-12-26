@@ -529,13 +529,7 @@ impl AgentLabApp {
             profile_dialog: None,
             custom_presets,
             capabilities,
-            agy_profile_root: if overseer_root.file_name().and_then(|n| n.to_str())
-                == Some("overseer")
-            {
-                overseer_root.with_file_name("agy-profiles")
-            } else {
-                overseer_root.join("agy-profiles")
-            },
+            agy_profile_root: crate::runtime::capabilities::agy_profile_root_for(&overseer_root),
             workflow_panel_state: WorkflowPanelState::default(),
             auto_watch_default,
             pending_feedback: HashMap::new(),
@@ -590,6 +584,7 @@ impl AgentLabApp {
     /// in-memory state. The caller is responsible for the SQLite delete.
     fn forget_agent(&mut self, agent_id: Uuid) {
         let was_running = self.turn_is_running(agent_id);
+        let had_live_terminal = self.terminal_live(agent_id);
         self.runtime.send(RuntimeCommand::CancelAgent {
             agent_id,
             through: TurnId::fresh(),
@@ -599,7 +594,7 @@ impl AgentLabApp {
         self.open_agent_windows.retain(|id| *id != agent_id);
         self.agent_window_states.remove(&agent_id);
         self.close_terminal(agent_id);
-        if !was_running {
+        if !was_running && !had_live_terminal {
             crate::runtime::capabilities::remove_agy_profile_dir(&self.agy_profile_root, agent_id);
         }
         self.messages.remove(&agent_id);
@@ -1203,7 +1198,6 @@ impl eframe::App for AgentLabApp {
                     let updated = *updated;
                     let updated_id = updated.id;
                     let mut commands_stale = false;
-                    let mut cleanup_agy_profile = false;
                     if let Some(existing) = self.agents.iter_mut().find(|a| a.id == updated.id) {
                         let state = self.agent_window_states.entry(updated.id).or_default();
                         let merged = merge_saved_agent(
@@ -1218,19 +1212,9 @@ impl eframe::App for AgentLabApp {
                         state.config_baseline = Some(merged.clone());
                         commands_stale = existing.lab_id != merged.lab_id
                             || existing.provider != merged.provider;
-                        cleanup_agy_profile = merged.provider != crate::model::Provider::Agy
-                            || merged.capability_profile_id.is_none();
                         *existing = merged;
                     }
-                    if cleanup_agy_profile
-                        && !self.turn_is_running(updated_id)
-                        && !self.terminal_live(updated_id)
-                    {
-                        crate::runtime::capabilities::remove_agy_profile_dir(
-                            &self.agy_profile_root,
-                            updated_id,
-                        );
-                    }
+                    self.maybe_cleanup_agy_profile_dir(updated_id);
                     // Commands depend on the Lab folder and the CLI: rediscover.
                     if commands_stale {
                         self.slash_catalogs.remove(&updated_id);

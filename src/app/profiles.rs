@@ -122,14 +122,25 @@ impl AgentLabApp {
             clear_profile(config, id);
         }
         for agent_id in cleared_agents {
-            if !self.turn_is_running(agent_id) && !self.terminal_live(agent_id) {
-                crate::runtime::capabilities::remove_agy_profile_dir(
-                    &self.agy_profile_root,
-                    agent_id,
-                );
-            }
+            self.maybe_cleanup_agy_profile_dir(agent_id);
         }
         Ok(())
+    }
+
+    pub(super) fn maybe_cleanup_agy_profile_dir(&self, agent_id: Uuid) {
+        if self.turn_is_running(agent_id) || self.terminal_live(agent_id) {
+            return;
+        }
+        let needs_cleanup = self
+            .agents
+            .iter()
+            .find(|a| a.id == agent_id)
+            .is_none_or(|a| {
+                a.provider != crate::model::Provider::Agy || a.capability_profile_id.is_none()
+            });
+        if needs_cleanup {
+            crate::runtime::capabilities::remove_agy_profile_dir(&self.agy_profile_root, agent_id);
+        }
     }
 
     pub(super) fn start_fresh_session(&mut self, agent_id: Uuid) {
@@ -194,10 +205,19 @@ pub(super) fn visible_slash_commands<'a>(
                 if limits.skills.contains(&cmd.name) {
                     return false;
                 }
-                !capabilities
+                if capabilities.agy_catalog.skills.contains(&cmd.name) {
+                    return true;
+                }
+                let mut providers = capabilities
                     .agy_catalog
-                    .plugin_of_skill(&cmd.name)
-                    .is_some_and(|plugin| limits.plugins.contains(plugin))
+                    .plugins
+                    .iter()
+                    .filter(|(_, info)| info.skills.contains(&cmd.name))
+                    .peekable();
+                if providers.peek().is_none() {
+                    return true;
+                }
+                providers.any(|(plugin, _)| !limits.plugins.contains(plugin))
             })
             .cloned()
             .collect(),
@@ -697,5 +717,226 @@ mod tests {
             .iter()
             .any(|m| m.content.contains("Could not write agy profile folder")));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deleting_agent_with_live_terminal_skips_profile_dir_removal_until_sweep() {
+        let dir = std::env::temp_dir().join(format!("agent-lab-live-term-del-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let lab = Lab::new("Lab", dir.clone(), [0.0, 0.0]);
+        store.upsert_lab(&lab).unwrap();
+        let agent = AgentConfig::new(lab.id, "Worker", "Eng", Provider::Agy);
+        store.upsert_agent(&agent).unwrap();
+
+        let (runtime, _events, _commands) = RuntimeHandle::for_test_with_commands();
+        let mut app = AgentLabApp::new(store, runtime, false, dir.join("overseer"));
+        let profile_dir = app.agy_profile_root.join(agent.id.to_string());
+        std::fs::create_dir_all(profile_dir.join(".agents")).unwrap();
+
+        let terminal = TerminalSession::spawn(
+            "sleep",
+            &["30".into()],
+            std::path::Path::new("/"),
+            GridSize { cols: 80, rows: 24 },
+            egui::Context::default(),
+        )
+        .unwrap();
+        app.terminals.insert(agent.id, terminal);
+
+        app.forget_agent(agent.id);
+        assert!(profile_dir.exists());
+
+        crate::runtime::capabilities::sweep_agy_profile_dirs(
+            &app.agy_profile_root,
+            &std::collections::HashSet::new(),
+        );
+        assert!(!profile_dir.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agy_slash_popup_keeps_standalone_skill_when_excluded_plugin_shares_name() {
+        use crate::model::{AgyPluginInfo, AgySelections};
+        use crate::runtime::slash::{SlashCatalog, SlashCommandInfo};
+        use std::collections::BTreeMap;
+
+        let store = Store::open_in_memory().unwrap();
+        let mut plugins = BTreeMap::new();
+        plugins.insert(
+            "ponytail".to_string(),
+            AgyPluginInfo {
+                skills: set(&["review", "ponytail-only"]),
+                ..AgyPluginInfo::default()
+            },
+        );
+        store
+            .save_agy_capability_catalog(&AgyCapabilityCatalog {
+                skills: set(&["review"]),
+                plugins,
+                mcp_servers: BTreeSet::new(),
+            })
+            .unwrap();
+        let keep_standalone = CapabilityProfile {
+            agy: AgySelections {
+                skills: Selection::All,
+                excluded_plugins: set(&["ponytail"]),
+                mcp_servers: Selection::All,
+            },
+            ..CapabilityProfile::new("KeepStandalone")
+        };
+        let drop_standalone = CapabilityProfile {
+            agy: AgySelections {
+                skills: Selection::Only(BTreeSet::new()),
+                excluded_plugins: set(&["ponytail"]),
+                mcp_servers: Selection::All,
+            },
+            ..CapabilityProfile::new("DropStandalone")
+        };
+        store.upsert_capability_profile(&keep_standalone).unwrap();
+        store.upsert_capability_profile(&drop_standalone).unwrap();
+        let lab = Lab::new("Lab", PathBuf::from("/tmp/caps-lab"), [0.0, 0.0]);
+        store.upsert_lab(&lab).unwrap();
+        let mut agent = AgentConfig::new(lab.id, "Worker", "Eng", Provider::Agy);
+        agent.capability_profile_id = Some(keep_standalone.id.clone());
+        store.upsert_agent(&agent).unwrap();
+
+        let (app, _events, _commands) = app_with(store);
+        let catalog = SlashCatalog {
+            commands: vec![
+                SlashCommandInfo::new("review", true),
+                SlashCommandInfo::new("ponytail-only", true),
+                SlashCommandInfo::new("compact", false),
+            ],
+            from_cli: false,
+        };
+        let visible: Vec<String> =
+            visible_slash_commands(Some(&catalog), &app.capabilities, &agent)
+                .iter()
+                .map(|c| c.name.clone())
+                .collect();
+        assert_eq!(visible, vec!["review", "compact"]);
+
+        agent.capability_profile_id = Some(drop_standalone.id);
+        let visible_after: Vec<String> =
+            visible_slash_commands(Some(&catalog), &app.capabilities, &agent)
+                .iter()
+                .map(|c| c.name.clone())
+                .collect();
+        assert_eq!(visible_after, vec!["compact"]);
+    }
+
+    #[test]
+    fn switching_to_full_mid_turn_or_terminal_cleans_up_when_not_in_use() {
+        let dir = std::env::temp_dir().join(format!("agent-lab-full-cleanup-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let profile = CapabilityProfile::new("Lean");
+        store.upsert_capability_profile(&profile).unwrap();
+        let lab = Lab::new("Lab", dir.clone(), [0.0, 0.0]);
+        store.upsert_lab(&lab).unwrap();
+        let mut agent = AgentConfig::new(lab.id, "Worker", "Eng", Provider::Agy);
+        agent.capability_profile_id = Some(profile.id.clone());
+        store.upsert_agent(&agent).unwrap();
+
+        let (runtime, events, _commands) = RuntimeHandle::for_test_with_commands();
+        let mut app = AgentLabApp::new(store, runtime, false, dir.join("overseer"));
+        let profile_dir = app.agy_profile_root.join(agent.id.to_string());
+
+        std::fs::create_dir_all(profile_dir.join(".agents")).unwrap();
+        app.send_prompt_to_agent(agent.id, "go".to_string());
+        app.agents[0].capability_profile_id = None;
+        app.maybe_cleanup_agy_profile_dir(agent.id);
+        assert!(profile_dir.exists());
+        events
+            .send(RuntimeEvent::TurnCompleted {
+                agent_id: agent.id,
+                turn_id: app.turn(agent.id).id,
+                final_text: "ok".to_string(),
+                usage: crate::model::TurnUsage::default(),
+                duration_secs: 0.1,
+                is_workflow: false,
+            })
+            .unwrap();
+        app.drain_runtime_events();
+        assert!(!profile_dir.exists());
+
+        app.agents[0].capability_profile_id = Some(profile.id.clone());
+        std::fs::create_dir_all(profile_dir.join(".agents")).unwrap();
+        app.send_prompt_to_agent(agent.id, "go2".to_string());
+        app.agents[0].capability_profile_id = None;
+        events
+            .send(RuntimeEvent::TurnFailed {
+                agent_id: agent.id,
+                turn_id: app.turn(agent.id).id,
+                error: "Turn cancelled by user".to_string(),
+                cli_started: true,
+            })
+            .unwrap();
+        app.drain_runtime_events();
+        assert!(!profile_dir.exists());
+
+        std::fs::create_dir_all(profile_dir.join(".agents")).unwrap();
+        let live_term = TerminalSession::spawn(
+            "sleep",
+            &["30".into()],
+            std::path::Path::new("/"),
+            GridSize { cols: 80, rows: 24 },
+            egui::Context::default(),
+        )
+        .unwrap();
+        app.terminals.insert(agent.id, live_term);
+        app.maybe_cleanup_agy_profile_dir(agent.id);
+        assert!(profile_dir.exists());
+        app.close_terminal(agent.id);
+        assert!(profile_dir.exists());
+
+        let exited_term = TerminalSession::spawn(
+            "true",
+            &[],
+            std::path::Path::new("/"),
+            GridSize { cols: 80, rows: 24 },
+            egui::Context::default(),
+        )
+        .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !exited_term.has_exited() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(exited_term.has_exited());
+        app.terminals.insert(agent.id, exited_term);
+        app.poll_terminal_exits();
+        assert!(!profile_dir.exists());
+
+        std::fs::create_dir_all(profile_dir.join(".agents")).unwrap();
+        let exited_term2 = TerminalSession::spawn(
+            "true",
+            &[],
+            std::path::Path::new("/"),
+            GridSize { cols: 80, rows: 24 },
+            egui::Context::default(),
+        )
+        .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !exited_term2.has_exited() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(exited_term2.has_exited());
+        app.terminals.insert(agent.id, exited_term2);
+        app.close_terminal(agent.id);
+        assert!(!profile_dir.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn app_without_home_dir_uses_same_agy_profile_root_as_default() {
+        let store = Store::open_in_memory().unwrap();
+        let (runtime, _events, _commands) = RuntimeHandle::for_test_with_commands();
+        let app = AgentLabApp::new(store, runtime, false, PathBuf::from(".agent_lab_overseer"));
+        assert_eq!(
+            app.agy_profile_root,
+            crate::runtime::capabilities::default_agy_profile_root_from(None)
+        );
     }
 }

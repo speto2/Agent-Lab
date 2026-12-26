@@ -207,12 +207,15 @@ impl AgentLabApp {
                  but are not shown in this chat."
                     .to_string(),
             );
+            self.maybe_cleanup_agy_profile_dir(agent_id);
         }
     }
 
     /// Kills (if needed) and drops the agent's terminal session.
     pub(super) fn close_terminal(&mut self, agent_id: Uuid) {
+        let mut was_live = false;
         if let Some(term) = self.terminals.remove(&agent_id) {
+            was_live = !term.has_exited();
             term.kill();
             if !self.terminal_exit_seen.contains(&agent_id) {
                 self.runtime.send(RuntimeCommand::SetTerminalActive {
@@ -222,5 +225,8 @@ impl AgentLabApp {
             }
         }
         self.terminal_exit_seen.remove(&agent_id);
+        if !was_live {
+            self.maybe_cleanup_agy_profile_dir(agent_id);
+        }
     }
 }

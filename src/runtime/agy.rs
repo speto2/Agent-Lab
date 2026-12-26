@@ -14,6 +14,7 @@ use crate::model::{
 use crate::runtime::browser::BROWSER_ATTACH_PROMPT_HINT;
 use crate::runtime::capabilities::{
     default_agy_profile_root, parse_agy_plugin_list_json, prepare_agy_profile_dir,
+    remove_agy_profile_dir,
 };
 use crate::runtime::protocol::{
     parse_agy_mcp_list, parse_agy_models_output, parse_agy_usage_json, run_discovery_command,
@@ -213,6 +214,7 @@ pub fn prepare_agy_turn_profile(
         return;
     }
     let Some(ref limits) = req.capability_limits else {
+        remove_agy_profile_dir(root, req.agent.id);
         return;
     };
     match prepare_agy_profile_dir(root, req.agent.id, limits) {
@@ -244,14 +246,33 @@ pub(crate) async fn run_agy_turn_with(
 }
 
 pub async fn run_agy_turn_with_root(
+    req: TurnRequest,
+    profile_root: &Path,
+    event_tx: mpsc::UnboundedSender<RuntimeEvent>,
+    cancel_rx: oneshot::Receiver<()>,
+    cli_started: Option<Arc<AtomicBool>>,
+) -> Result<TurnOutcome, String> {
+    run_agy_turn_with_program(
+        req,
+        Path::new("agy"),
+        profile_root,
+        event_tx,
+        cancel_rx,
+        cli_started,
+    )
+    .await
+}
+
+pub async fn run_agy_turn_with_program(
     mut req: TurnRequest,
+    program: &Path,
     profile_root: &Path,
     event_tx: mpsc::UnboundedSender<RuntimeEvent>,
     cancel_rx: oneshot::Receiver<()>,
     cli_started: Option<Arc<AtomicBool>>,
 ) -> Result<TurnOutcome, String> {
     prepare_agy_turn_profile(&mut req, profile_root, &event_tx);
-    let mut cmd = Command::new("agy");
+    let mut cmd = Command::new(program);
     cmd.args(build_agy_args(&req));
     run_cli_turn(
         Provider::Agy,

@@ -845,6 +845,32 @@ fn parse_agy_mcp_list_ignores_no_mcp_servers_configured() {
 }
 
 #[test]
+fn parse_agy_mcp_list_maps_unlisted_status_to_unknown_and_rejects_prose_or_error_lines() {
+    let raw = "\
+Error: failed to contact daemon
+Warning: retrying in background
+Failed to list MCP servers: timeout
+NAME             TYPE   STATUS    COMMAND/URL
+blender          stdio  pending   /home/ty/.local/bin/uvx blender-mcp
+context7         http   degraded  https://mcp.context7.com/mcp
+Error:           http   enabled   https://should-not-parse
+Warning: some free text warning inside output
+
+Error: trailing error message here
+";
+    let mcps = parse_agy_mcp_list(raw);
+    assert_eq!(mcps.len(), 2, "{mcps:?}");
+    assert_eq!(mcps[0].name, "blender");
+    assert_eq!(mcps[0].status, McpStatus::Unknown);
+    assert_eq!(mcps[1].name, "context7");
+    assert_eq!(mcps[1].status, McpStatus::Unknown);
+
+    assert!(parse_agy_mcp_list("Error: something went wrong\n").is_empty());
+    assert!(parse_agy_mcp_list("Warning: server config unreadable\n").is_empty());
+    assert!(parse_agy_mcp_list("Some random prose line with words\n").is_empty());
+}
+
+#[test]
 fn mixed_mcp_and_bash_denial_still_triggers_permission_block() {
     use agent_lab::runtime::protocol::looks_like_permission_block;
 

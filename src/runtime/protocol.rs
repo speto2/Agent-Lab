@@ -1535,43 +1535,89 @@ pub fn parse_agy_models_output(raw: &str) -> Vec<ModelOption> {
     models
 }
 
+fn split_table_columns(line: &str) -> Vec<&str> {
+    let mut cols = Vec::new();
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let start = i;
+        while i < bytes.len() {
+            if bytes[i] == b'\t' {
+                break;
+            }
+            if bytes[i] == b' ' && i + 1 < bytes.len() && bytes[i + 1] == b' ' {
+                break;
+            }
+            i += 1;
+        }
+        cols.push(line[start..i].trim());
+    }
+    cols
+}
+
 pub fn parse_agy_mcp_list(raw: &str) -> Vec<DiscoveredMcp> {
     let mut mcps = Vec::new();
+    let mut in_table = false;
+    let mut saw_row = false;
     for line in raw.lines() {
         let trimmed = line.trim();
-        if trimmed.is_empty()
-            || trimmed.starts_with("NAME")
-            || trimmed.starts_with("---")
-            || trimmed.to_ascii_lowercase().starts_with("no mcp")
+        if trimmed.is_empty() {
+            if saw_row {
+                in_table = false;
+            }
+            continue;
+        }
+        let words: Vec<&str> = trimmed.split_whitespace().collect();
+        if words.len() >= 3
+            && words[0].eq_ignore_ascii_case("NAME")
+            && words[1].eq_ignore_ascii_case("TYPE")
+            && words[2].eq_ignore_ascii_case("STATUS")
+        {
+            in_table = true;
+            saw_row = false;
+            continue;
+        }
+        if !in_table || trimmed.starts_with("---") {
+            continue;
+        }
+        let cols = split_table_columns(trimmed);
+        if cols.len() < 3 {
+            continue;
+        }
+        let name = cols[0];
+        let transport = cols[1];
+        let status_raw = cols[2];
+        if name.ends_with(':')
+            || !crate::model::is_valid_agy_mcp_server_name(name)
+            || transport.chars().any(char::is_whitespace)
+            || status_raw.chars().any(char::is_whitespace)
         {
             continue;
         }
-        let parts: Vec<&str> = trimmed.split_whitespace().collect();
-        if parts.len() >= 3 {
-            let status = match parts[2].to_lowercase().as_str() {
-                "enabled" | "connected" => McpStatus::Connected,
-                "disabled" => McpStatus::Disabled,
-                "disconnected" | "error" | "needs-auth" => McpStatus::Unknown,
-                _ => continue,
-            };
-            let name = parts[0].to_string();
-            if !crate::model::is_valid_agy_mcp_server_name(&name) {
-                continue;
-            }
-            let transport = parts[1].to_string();
-            let endpoint = if parts.len() > 3 {
-                parts[3..].join(" ")
-            } else {
-                String::new()
-            };
-            mcps.push(DiscoveredMcp {
-                name,
-                provider: Provider::Agy,
-                transport,
-                status,
-                endpoint,
-            });
-        }
+        let status = match status_raw.to_lowercase().as_str() {
+            "enabled" | "connected" => McpStatus::Connected,
+            "disabled" => McpStatus::Disabled,
+            _ => McpStatus::Unknown,
+        };
+        let endpoint = if cols.len() > 3 {
+            cols[3..].join(" ")
+        } else {
+            String::new()
+        };
+        saw_row = true;
+        mcps.push(DiscoveredMcp {
+            name: name.to_string(),
+            provider: Provider::Agy,
+            transport: transport.to_string(),
+            status,
+            endpoint,
+        });
     }
     mcps
 }
