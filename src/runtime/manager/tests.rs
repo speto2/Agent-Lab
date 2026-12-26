@@ -82,6 +82,7 @@ fn bench() -> Bench {
         auto_compact_window: None,
         browser_mcp: None,
         capability_limits: None,
+        agy_profile_dir: None,
         task_session: None,
     };
     Bench {
@@ -248,6 +249,7 @@ fn bench_with_launcher(
         auto_compact_window: None,
         browser_mcp: None,
         capability_limits: None,
+        agy_profile_dir: None,
         task_session: None,
     };
     Bench {
@@ -677,6 +679,7 @@ async fn completed_turn_skips_usage_save_on_load_failure_and_still_completes() {
         auto_compact_window: None,
         browser_mcp: None,
         capability_limits: None,
+        agy_profile_dir: None,
         task_session: None,
     };
 

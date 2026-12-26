@@ -7,10 +7,10 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt};
 use uuid::Uuid;
 
 use crate::model::{
-    AgentConfig, AgentStatus, AgyQuotaSnapshot, CapabilityCatalog, CapabilityLimits,
-    ClaudeDailyActivity, ClaudeRateLimitWindow, ClaudeUsageSnapshot, DiscoveredMcp, Lab,
-    LabGitStatus, McpStatus, ModelOption, PermissionMode, Provider, QuotaBucket, QuotaGroup,
-    StationKind, TaskSession, TurnUsage, WorkflowRun,
+    AgentConfig, AgentStatus, AgyCapabilityCatalog, AgyQuotaSnapshot, CapabilityCatalog,
+    CapabilityLimits, ClaudeDailyActivity, ClaudeRateLimitWindow, ClaudeUsageSnapshot,
+    DiscoveredMcp, Lab, LabGitStatus, McpStatus, ModelOption, PermissionMode, Provider,
+    QuotaBucket, QuotaGroup, StationKind, TaskSession, TurnUsage, WorkflowRun,
 };
 use crate::runtime::browser::{is_browser_mcp_server, BrowserMcp};
 use crate::runtime::cdp::{BrowserConnectionStatus, BrowserTarget};
@@ -77,6 +77,7 @@ pub struct TurnRequest {
     pub auto_compact_window: Option<u64>,
     pub browser_mcp: Option<BrowserMcp>,
     pub capability_limits: Option<CapabilityLimits>,
+    pub agy_profile_dir: Option<PathBuf>,
     pub task_session: Option<TaskSession>,
 }
 
@@ -235,7 +236,12 @@ pub enum RuntimeEvent {
     },
     CapabilitiesDiscovered {
         found: CapabilityCatalog,
+        agy_found: AgyCapabilityCatalog,
         rule_mentions: Option<BTreeSet<String>>,
+    },
+    TurnWarning {
+        agent_id: Uuid,
+        message: String,
     },
     AgyBrowserRegistered(Result<String, String>),
     BrowserTargets(Vec<BrowserTarget>),
@@ -1292,6 +1298,9 @@ fn extract_tool_result_text(v: Option<&Value>) -> String {
 
 pub fn looks_like_permission_block(text: &str) -> bool {
     let l = text.to_lowercase();
+    if l.contains("permission denied for mcp(") {
+        return false;
+    }
     l.contains("permission")
         && (l.contains("denied")
             || l.contains("not allowed")

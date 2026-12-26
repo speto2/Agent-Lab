@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -40,6 +40,113 @@ impl Selection {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgySelections {
+    pub skills: Selection,
+    pub plugins: Selection,
+    pub mcp_servers: Selection,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgyPluginInfo {
+    pub skills: BTreeSet<String>,
+    pub rules: BTreeSet<String>,
+    pub hooks: BTreeSet<String>,
+    pub mcp_servers: BTreeSet<String>,
+}
+
+impl AgyPluginInfo {
+    pub fn has_hooks_or_rules(&self) -> bool {
+        !self.hooks.is_empty() || !self.rules.is_empty()
+    }
+
+    pub fn merged(&self, incoming: &Self) -> Self {
+        Self {
+            skills: &self.skills | &incoming.skills,
+            rules: &self.rules | &incoming.rules,
+            hooks: &self.hooks | &incoming.hooks,
+            mcp_servers: &self.mcp_servers | &incoming.mcp_servers,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgyCapabilityCatalog {
+    pub skills: BTreeSet<String>,
+    pub plugins: BTreeMap<String, AgyPluginInfo>,
+    pub mcp_servers: BTreeSet<String>,
+}
+
+impl AgyCapabilityCatalog {
+    pub fn is_empty(&self) -> bool {
+        self.skills.is_empty() && self.plugins.is_empty() && self.mcp_servers.is_empty()
+    }
+
+    pub fn merged(&self, incoming: &Self) -> Self {
+        let mut plugins = self.plugins.clone();
+        for (name, info) in &incoming.plugins {
+            plugins
+                .entry(name.clone())
+                .and_modify(|existing| *existing = existing.merged(info))
+                .or_insert_with(|| info.clone());
+        }
+        Self {
+            skills: &self.skills | &incoming.skills,
+            plugins,
+            mcp_servers: self
+                .mcp_servers
+                .union(&incoming.mcp_servers)
+                .filter(|name| name.as_str() != BROWSER_MCP_NAME)
+                .cloned()
+                .collect(),
+        }
+    }
+
+    pub fn qualified_plugin_mcp(plugin: &str, server: &str) -> String {
+        format!("{plugin}_{server}")
+    }
+
+    pub fn plugin_of_skill(&self, skill: &str) -> Option<&str> {
+        self.plugins
+            .iter()
+            .find(|(_, info)| info.skills.contains(skill))
+            .map(|(name, _)| name.as_str())
+    }
+
+    pub fn standalone_skills(&self) -> BTreeSet<String> {
+        self.skills
+            .iter()
+            .filter(|name| self.plugin_of_skill(name).is_none())
+            .cloned()
+            .collect()
+    }
+
+    pub fn all_mcp_servers(&self) -> BTreeMap<String, Option<String>> {
+        let mut out = BTreeMap::new();
+        for server in &self.mcp_servers {
+            if server != BROWSER_MCP_NAME {
+                out.insert(server.clone(), None);
+            }
+        }
+        for (plugin, info) in &self.plugins {
+            for server in &info.mcp_servers {
+                let qualified = Self::qualified_plugin_mcp(plugin, server);
+                if qualified != BROWSER_MCP_NAME {
+                    out.insert(qualified, Some(plugin.clone()));
+                }
+            }
+        }
+        out
+    }
+
+    pub fn all_mcp_server_names(&self) -> BTreeSet<String> {
+        self.all_mcp_servers().into_keys().collect()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CapabilityProfile {
     pub id: String,
@@ -48,6 +155,7 @@ pub struct CapabilityProfile {
     pub plugins: Selection,
     pub subagents: Selection,
     pub mcp_servers: Selection,
+    pub agy: AgySelections,
     pub created_at: DateTime<Utc>,
     pub unreadable: bool,
 }
@@ -61,6 +169,7 @@ impl CapabilityProfile {
             plugins: Selection::All,
             subagents: Selection::All,
             mcp_servers: Selection::All,
+            agy: AgySelections::default(),
             created_at: Utc::now(),
             unreadable: false,
         }
@@ -108,6 +217,35 @@ impl CapabilityProfile {
 
     pub fn left_out_mentions(&self, catalog: &CapabilityCatalog, text: &str) -> BTreeSet<String> {
         let limits = self.limits(catalog);
+        let plugin_left_out = |name: &String| {
+            catalog
+                .plugin_of_skill(name)
+                .is_some_and(|plugin| limits.plugins.contains(plugin))
+        };
+        backtick_names(text)
+            .into_iter()
+            .filter(|name| limits.contains(name) || plugin_left_out(name))
+            .collect()
+    }
+
+    pub fn agy_limits(&self, catalog: &AgyCapabilityCatalog) -> CapabilityLimits {
+        let standalone = catalog.standalone_skills();
+        let all_mcps = catalog.all_mcp_server_names();
+        CapabilityLimits {
+            skills: self.agy.skills.left_out(&standalone),
+            plugins: self.agy.plugins.left_out(catalog.plugins.keys()),
+            subagents: BTreeSet::new(),
+            mcp_servers: self.agy.mcp_servers.left_out(&all_mcps),
+            all_claude_ai_connectors: false,
+        }
+    }
+
+    pub fn agy_left_out_mentions(
+        &self,
+        catalog: &AgyCapabilityCatalog,
+        text: &str,
+    ) -> BTreeSet<String> {
+        let limits = self.agy_limits(catalog);
         let plugin_left_out = |name: &String| {
             catalog
                 .plugin_of_skill(name)
@@ -209,6 +347,7 @@ impl CapabilityLimits {
 pub struct CapabilityState {
     pub profiles: Vec<CapabilityProfile>,
     pub catalog: CapabilityCatalog,
+    pub agy_catalog: AgyCapabilityCatalog,
     pub load_problems: Vec<String>,
     pub save_problem: Option<String>,
 }
@@ -219,15 +358,15 @@ impl CapabilityState {
     }
 
     pub fn limits_for(&self, agent: &AgentConfig) -> Option<CapabilityLimits> {
-        if agent.provider != Provider::Claude {
-            return None;
-        }
         let id = agent.capability_profile_id.as_deref()?;
         let Some(profile) = self.profile(id) else {
             tracing::warn!(agent = %agent.name, profile = id, "Unknown capability profile; using Full");
             return None;
         };
-        Some(profile.limits(&self.catalog))
+        match agent.provider {
+            Provider::Claude => Some(profile.limits(&self.catalog)),
+            Provider::Agy => Some(profile.agy_limits(&self.agy_catalog)),
+        }
     }
 }
 
@@ -534,14 +673,44 @@ mod tests {
     }
 
     #[test]
-    fn limits_for_agent_needs_a_claude_agent_with_a_known_profile() {
+    fn limits_for_agent_uses_the_provider_catalog_and_selections() {
         let lean = CapabilityProfile {
             skills: Selection::Only(BTreeSet::new()),
+            agy: AgySelections {
+                skills: Selection::Only(set(&["keep-skill"])),
+                plugins: Selection::Only(set(&["agy-fast"])),
+                mcp_servers: Selection::Only(set(&["agy-fast_fast"])),
+            },
             ..profile()
+        };
+        let mut agy_plugins = BTreeMap::new();
+        agy_plugins.insert(
+            "agy-fast".to_string(),
+            AgyPluginInfo {
+                skills: set(&["fast-skill"]),
+                rules: set(&["AGENTS.md"]),
+                hooks: set(&["agy-fast-snapshot"]),
+                mcp_servers: set(&["fast"]),
+            },
+        );
+        agy_plugins.insert(
+            "context-mode".to_string(),
+            AgyPluginInfo {
+                skills: set(&["ctx-stats"]),
+                rules: BTreeSet::new(),
+                hooks: set(&["hooks"]),
+                mcp_servers: set(&["context-mode"]),
+            },
+        );
+        let agy_catalog = AgyCapabilityCatalog {
+            skills: set(&["keep-skill", "drop-skill", "ctx-stats"]),
+            plugins: agy_plugins,
+            mcp_servers: set(&["context7", BROWSER_MCP_NAME]),
         };
         let state = CapabilityState {
             profiles: vec![lean.clone()],
             catalog: catalog(),
+            agy_catalog,
             ..CapabilityState::default()
         };
         let mut agent = AgentConfig::new(Uuid::new_v4(), "A", "R", Provider::Claude);
@@ -551,11 +720,91 @@ mod tests {
         assert_eq!(state.limits_for(&agent), Some(lean.limits(&state.catalog)));
 
         agent.provider = Provider::Agy;
-        assert_eq!(state.limits_for(&agent), None);
+        let agy_limits = state.limits_for(&agent).expect("agy limits");
+        assert_eq!(agy_limits.skills, set(&["drop-skill"]));
+        assert_eq!(agy_limits.plugins, set(&["context-mode"]));
+        assert!(agy_limits.subagents.is_empty());
+        assert_eq!(
+            agy_limits.mcp_servers,
+            set(&["context7", "context-mode_context-mode"])
+        );
+        assert!(!agy_limits.all_claude_ai_connectors);
 
         agent.provider = Provider::Claude;
         agent.capability_profile_id = Some("profile:gone".to_string());
         assert_eq!(state.limits_for(&agent), None);
+    }
+
+    #[test]
+    fn claude_only_profile_leaves_agy_at_all_with_no_limits() {
+        let claude_lean = CapabilityProfile {
+            skills: Selection::Only(BTreeSet::new()),
+            plugins: Selection::Only(BTreeSet::new()),
+            subagents: Selection::Only(BTreeSet::new()),
+            mcp_servers: Selection::Only(BTreeSet::new()),
+            ..profile()
+        };
+        let mut plugins = BTreeMap::new();
+        plugins.insert(
+            "ponytail".to_string(),
+            AgyPluginInfo {
+                skills: set(&["ponytail"]),
+                ..AgyPluginInfo::default()
+            },
+        );
+        let agy_catalog = AgyCapabilityCatalog {
+            skills: set(&["icm-architect"]),
+            plugins,
+            mcp_servers: set(&["context7"]),
+        };
+        assert!(claude_lean.agy_limits(&agy_catalog).is_empty());
+    }
+
+    #[test]
+    fn agy_catalog_merge_only_grows_and_excludes_labbrowser() {
+        let mut p1 = BTreeMap::new();
+        p1.insert(
+            "agy-fast".to_string(),
+            AgyPluginInfo {
+                rules: set(&["AGENTS.md"]),
+                ..AgyPluginInfo::default()
+            },
+        );
+        let first = AgyCapabilityCatalog {
+            skills: set(&["a"]),
+            plugins: p1,
+            mcp_servers: set(&["context7", BROWSER_MCP_NAME]),
+        };
+        let mut p2 = BTreeMap::new();
+        p2.insert(
+            "agy-fast".to_string(),
+            AgyPluginInfo {
+                hooks: set(&["agy-fast-snapshot"]),
+                mcp_servers: set(&["fast"]),
+                ..AgyPluginInfo::default()
+            },
+        );
+        let second = AgyCapabilityCatalog {
+            skills: set(&["b"]),
+            plugins: p2,
+            mcp_servers: set(&["blender", BROWSER_MCP_NAME]),
+        };
+        let merged = first.merged(&second);
+        assert_eq!(merged.skills, set(&["a", "b"]));
+        assert_eq!(merged.mcp_servers, set(&["blender", "context7"]));
+        let fast = &merged.plugins["agy-fast"];
+        assert_eq!(fast.rules, set(&["AGENTS.md"]));
+        assert_eq!(fast.hooks, set(&["agy-fast-snapshot"]));
+        assert_eq!(fast.mcp_servers, set(&["fast"]));
+        assert!(fast.has_hooks_or_rules());
+        assert_eq!(
+            merged.all_mcp_servers(),
+            BTreeMap::from([
+                ("agy-fast_fast".to_string(), Some("agy-fast".to_string())),
+                ("blender".to_string(), None),
+                ("context7".to_string(), None),
+            ])
+        );
     }
 
     #[test]

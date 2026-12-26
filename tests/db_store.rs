@@ -1614,3 +1614,77 @@ fn the_capability_catalog_round_trips_and_a_broken_one_is_an_error() {
     store.set_setting(CAPABILITY_CATALOG_KEY, "{oops").unwrap();
     assert!(store.load_capability_catalog().is_err());
 }
+
+#[test]
+fn existing_profiles_without_agy_field_default_to_all_and_agy_catalog_round_trips() {
+    use agent_lab::db::AGY_CAPABILITY_CATALOG_KEY;
+    use agent_lab::model::{
+        AgyCapabilityCatalog, AgyPluginInfo, AgySelections, CapabilityProfile, Selection,
+    };
+    use std::collections::BTreeMap;
+
+    let dir = std::env::temp_dir().join(format!("agent-lab-agy-cap-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("test.db");
+    let store = Store::open(&db_path).unwrap();
+
+    let legacy = CapabilityProfile {
+        skills: Selection::Only(names(&["caveman"])),
+        ..CapabilityProfile::new("Legacy")
+    };
+    store.upsert_capability_profile(&legacy).unwrap();
+    rusqlite::Connection::open(&db_path)
+        .unwrap()
+        .execute(
+            "UPDATE capability_profiles SET selections_json = ?1 WHERE id = ?2",
+            rusqlite::params![
+                r#"{"skills":{"only":["caveman"]},"plugins":"all","subagents":"all","mcp_servers":"all"}"#,
+                legacy.id
+            ],
+        )
+        .unwrap();
+
+    let loaded = store.load_capability_profiles().unwrap();
+    assert_eq!(loaded.len(), 1);
+    assert!(!loaded[0].unreadable);
+    assert_eq!(loaded[0].skills, Selection::Only(names(&["caveman"])));
+    assert_eq!(loaded[0].agy, AgySelections::default());
+
+    let mut updated = loaded[0].clone();
+    updated.agy = AgySelections {
+        skills: Selection::Only(names(&["icm-architect"])),
+        plugins: Selection::Only(names(&["agy-fast"])),
+        mcp_servers: Selection::Only(names(&["agy-fast_fast"])),
+    };
+    store.upsert_capability_profile(&updated).unwrap();
+    assert_eq!(store.load_capability_profiles().unwrap()[0], updated);
+
+    assert_eq!(
+        store.load_agy_capability_catalog().unwrap(),
+        AgyCapabilityCatalog::default()
+    );
+    let mut plugins = BTreeMap::new();
+    plugins.insert(
+        "agy-fast".to_string(),
+        AgyPluginInfo {
+            rules: names(&["AGENTS.md"]),
+            hooks: names(&["agy-fast-snapshot"]),
+            mcp_servers: names(&["fast"]),
+            ..AgyPluginInfo::default()
+        },
+    );
+    let agy_cat = AgyCapabilityCatalog {
+        skills: names(&["icm-architect"]),
+        plugins,
+        mcp_servers: names(&["context7"]),
+    };
+    store.save_agy_capability_catalog(&agy_cat).unwrap();
+    assert_eq!(store.load_agy_capability_catalog().unwrap(), agy_cat);
+
+    store
+        .set_setting(AGY_CAPABILITY_CATALOG_KEY, "{oops")
+        .unwrap();
+    assert!(store.load_agy_capability_catalog().is_err());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

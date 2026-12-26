@@ -60,6 +60,40 @@ impl AgentLabApp {
                 return;
             }
         };
+        let capability_limits = self.capabilities.limits_for(&agent);
+        let agy_profile_dir = if agent.provider == crate::model::Provider::Agy {
+            if let Some(ref limits) = capability_limits {
+                match crate::runtime::capabilities::prepare_agy_profile_dir(
+                    &self.agy_profile_root,
+                    agent_id,
+                    limits,
+                ) {
+                    Ok(dir) => dir,
+                    Err(err) => {
+                        tracing::warn!(
+                            %agent_id,
+                            "Failed to prepare agy profile folder for terminal; starting full: {err}"
+                        );
+                        self.push_system_message(
+                            agent_id,
+                            format!(
+                                "Could not write agy profile folder ({err}); starting with all \
+                                 plugins and skills loaded. MCP denies still apply."
+                            ),
+                        );
+                        None
+                    }
+                }
+            } else {
+                crate::runtime::capabilities::remove_agy_profile_dir(
+                    &self.agy_profile_root,
+                    agent_id,
+                );
+                None
+            }
+        } else {
+            None
+        };
         let req = TurnRequest {
             turn_id: TurnId::fresh(),
             agent: turn_agent,
@@ -76,7 +110,8 @@ impl AgentLabApp {
             force_system_prompt: false,
             auto_compact_window: None,
             browser_mcp,
-            capability_limits: self.capabilities.limits_for(&agent),
+            capability_limits,
+            agy_profile_dir,
             task_session: None,
         };
 

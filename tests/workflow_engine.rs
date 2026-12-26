@@ -559,8 +559,18 @@ async fn workflow_steps_carry_the_limits_of_each_agents_profile() {
             ..CapabilityCatalog::default()
         })
         .unwrap();
+    store
+        .save_agy_capability_catalog(&agent_lab::model::AgyCapabilityCatalog {
+            skills: set(&["keep-agy", "drop-agy"]),
+            ..agent_lab::model::AgyCapabilityCatalog::default()
+        })
+        .unwrap();
     let lean = CapabilityProfile {
         skills: Selection::Only(set(&["caveman"])),
+        agy: agent_lab::model::AgySelections {
+            skills: Selection::Only(set(&["keep-agy"])),
+            ..agent_lab::model::AgySelections::default()
+        },
         ..CapabilityProfile::new("Lean")
     };
     store.upsert_capability_profile(&lean).unwrap();
@@ -605,13 +615,17 @@ async fn workflow_steps_carry_the_limits_of_each_agents_profile() {
         skills: set(&["vue-review"]),
         ..CapabilityLimits::default()
     };
+    let agy_limits = CapabilityLimits {
+        skills: set(&["drop-agy"]),
+        ..CapabilityLimits::default()
+    };
     assert_eq!(
         *seen.lock().unwrap(),
         [
             ("lean".to_string(), Some(limits)),
             ("full".to_string(), None),
             ("gone".to_string(), None),
-            ("agy".to_string(), None),
+            ("agy".to_string(), Some(agy_limits)),
         ]
     );
 }

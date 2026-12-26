@@ -378,7 +378,7 @@ pub(super) fn dir_paths(dir: &Path) -> Vec<PathBuf> {
     }
 }
 
-fn scan_skills(dir: &Path) -> Vec<SlashCommandInfo> {
+pub(super) fn scan_skills(dir: &Path) -> Vec<SlashCommandInfo> {
     let mut dirs: Vec<(String, PathBuf)> = dir_paths(dir)
         .into_iter()
         .filter_map(|path| Some((path.file_name()?.to_string_lossy().to_string(), path)))

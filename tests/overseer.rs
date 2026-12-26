@@ -1527,22 +1527,38 @@ fn a_profile_name_used_twice_needs_the_id() {
 }
 
 #[test]
-fn a_profile_is_refused_for_an_agy_agent() {
+fn environment_overseer_can_assign_a_profile_to_an_agy_agent() {
     let mut fx = with_profiles(&["Lean"]);
     let eo = fx.eo();
-    for json in [
-        r#"{"action":"CreateAgent","lab":"Backend","name":"Scout","provider":"agy","profile":"Lean"}"#,
-        r#"{"action":"EditAgent","agent":"Designer","profile":"Lean"}"#,
-        r#"{"action":"EditAgent","agent":"Builder","provider":"agy","profile":"Lean"}"#,
-    ] {
-        let (o, _) = fx.run(eo, json);
-        assert!(reason(&o).contains("claude"), "{json} -> {o:?}");
-    }
+    let lean = fx.profiles[0].id.clone();
+
     let (o, _) = fx.run(
         eo,
-        r#"{"action":"EditAgent","agent":"Designer","provider":"claude","profile":"Lean"}"#,
+        r#"{"action":"CreateAgent","lab":"Backend","name":"Scout","provider":"agy","profile":"Lean"}"#,
     );
     assert!(matches!(o, ActionOutcome::Applied(_)), "{o:?}");
+    assert_eq!(profile_of(&fx, "Scout"), Some(lean.clone()));
+
+    let (o, _) = fx.run(
+        eo,
+        r#"{"action":"EditAgent","agent":"Designer","profile":"Lean"}"#,
+    );
+    assert!(matches!(o, ActionOutcome::Applied(_)), "{o:?}");
+    assert_eq!(profile_of(&fx, "Designer"), Some(lean.clone()));
+
+    let (o, _) = fx.run(
+        eo,
+        r#"{"action":"EditAgent","agent":"Builder","provider":"agy","profile":"Lean"}"#,
+    );
+    assert!(matches!(o, ActionOutcome::Applied(_)), "{o:?}");
+    assert_eq!(profile_of(&fx, "Builder"), Some(lean));
+
+    let (o, _) = fx.run(
+        eo,
+        r#"{"action":"EditAgent","agent":"Designer","profile":""}"#,
+    );
+    assert!(matches!(o, ActionOutcome::Applied(_)), "{o:?}");
+    assert_eq!(profile_of(&fx, "Designer"), None);
 }
 
 #[test]
@@ -1591,7 +1607,10 @@ fn snapshots_show_profiles_and_only_the_environment_overseer_sees_the_list() {
     };
     assert!(line(&env, "Builder").contains(" profile=\"Lean\""), "{env}");
     assert!(line(&lab, "Builder").contains(" profile=\"Lean\""), "{lab}");
-    assert!(!line(&env, "Designer").contains("profile="), "{env}");
+    assert!(
+        line(&env, "Designer").contains(" profile=\"Lean\""),
+        "{env}"
+    );
     assert!(env.contains("Profiles: \"Lean\", \"Docs\"\n"), "{env}");
     assert!(!lab.contains("Docs"), "{lab}");
 }

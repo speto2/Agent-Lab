@@ -7,8 +7,7 @@ use uuid::Uuid;
 
 use crate::model::{
     find_preset_by_id, AgentConfig, AgentStatus, AgentUsageStats, BehaviorPreset,
-    CapabilityProfile, ChatMessage, Lab, LabLink, MemoryEntry, MessageRole, PresetKind, Provider,
-    Workflow,
+    CapabilityProfile, ChatMessage, Lab, LabLink, MemoryEntry, MessageRole, PresetKind, Workflow,
 };
 use crate::overseer::memory::render_for_snapshot;
 
@@ -129,8 +128,7 @@ fn write_agent(out: &mut String, input: &SnapshotInput<'_>, a: &AgentConfig, las
         }
     }
     if let Some(pid) = a.capability_profile_id.as_deref() {
-        let profile = input.profiles.iter().find(|p| p.id == pid);
-        if let Some(profile) = profile.filter(|_| a.provider == Provider::Claude) {
+        if let Some(profile) = input.profiles.iter().find(|p| p.id == pid) {
             let _ = write!(out, " profile=\"{}\"", one_line(&profile.name, 40));
         }
     }

@@ -4234,13 +4234,13 @@ fn saving_a_profile_needs_a_unique_name() {
 }
 
 #[test]
-fn the_profile_picker_is_disabled_for_agy() {
+fn the_profile_picker_works_for_both_claude_and_agy() {
     use agent_lab::model::CapabilityProfile;
     use agent_lab::ui::profile_dialog::show_profile_picker;
 
     let _theme = theme_guard();
     let profiles = [CapabilityProfile::new("Lean")];
-    for (provider, enabled) in [(Provider::Claude, true), (Provider::Agy, false)] {
+    for provider in [Provider::Claude, Provider::Agy] {
         let ctx = egui::Context::default();
         let mut selected = Some(profiles[0].id.clone());
         let mut manage_clicks = 0;
@@ -4252,12 +4252,138 @@ fn the_profile_picker_is_disabled_for_agy() {
             });
         };
         let text = joined(&placed_texts(&ctx, Vec::new(), &mut show));
-        assert_eq!(text.contains("Claude only for now"), !enabled, "{text}");
-        assert_eq!(text.contains("Lean"), enabled, "{text}");
+        assert!(!text.contains("Claude only for now"), "{text}");
+        assert!(text.contains("Lean"), "{text}");
+        assert_eq!(
+            text.contains("Checked with agy 1.6.4"),
+            provider == Provider::Agy,
+            "{text}"
+        );
         click_text(&ctx, "Manage", &mut show);
-        assert_eq!(manage_clicks, usize::from(enabled));
+        assert_eq!(manage_clicks, 1);
         assert_eq!(selected, Some(profiles[0].id.clone()));
     }
+}
+
+#[test]
+fn profile_editor_agy_tab_shows_honest_notes_plugin_warnings_and_mcp_attribution() {
+    use agent_lab::model::{
+        AgyCapabilityCatalog, AgyPluginInfo, AgySelections, CapabilityProfile, CapabilityState,
+        Selection,
+    };
+    use agent_lab::ui::profile_dialog::{show_profile_dialog, ProfileDialogState};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let _theme = theme_guard();
+    let mut plugins = BTreeMap::new();
+    plugins.insert(
+        "agy-fast".to_string(),
+        AgyPluginInfo {
+            rules: ["AGENTS.md".to_string()].into(),
+            hooks: ["agy-fast-snapshot".to_string()].into(),
+            mcp_servers: ["fast".to_string()].into(),
+            ..AgyPluginInfo::default()
+        },
+    );
+    let agy_catalog = AgyCapabilityCatalog {
+        skills: ["icm-architect".to_string()].into(),
+        plugins,
+        mcp_servers: ["context7".to_string()].into(),
+    };
+    let profile = CapabilityProfile {
+        agy: AgySelections {
+            skills: Selection::Only(BTreeSet::new()),
+            plugins: Selection::Only(BTreeSet::new()),
+            mcp_servers: Selection::Only(BTreeSet::new()),
+        },
+        ..CapabilityProfile::new("Lean")
+    };
+    let state = CapabilityState {
+        profiles: vec![profile],
+        agy_catalog,
+        ..CapabilityState::default()
+    };
+    let ctx = egui::Context::default();
+    let mut dialog = ProfileDialogState::default();
+    dialog.active_provider = Provider::Agy;
+    let mut show = |ctx: &egui::Context| {
+        show_profile_dialog(ctx, &mut dialog, &state, &[]);
+    };
+    let _ = placed_texts(&ctx, Vec::new(), &mut show);
+    let text = joined(&placed_texts(&ctx, Vec::new(), &mut show));
+    for expected in [
+        "Checked with agy 1.6.4",
+        "Not limited for agy agents.",
+        "A skill that is left out does not run, not even when you type its /name.",
+        "Blocks calls. Does not save tokens. To save tokens, leave out the whole plugin.",
+        "agy-fast_fast (plugin: agy-fast)",
+        "agy-fast (hooks, rules)",
+        "Unticking plugins with hooks or rules stops them too: agy-fast",
+    ] {
+        assert!(text.contains(expected), "missing {expected:?} in:\n{text}");
+    }
+}
+
+#[test]
+fn config_tab_does_not_ask_for_fresh_session_on_agy() {
+    use agent_lab::model::{
+        AgyCapabilityCatalog, AgySelections, CapabilityProfile, CapabilityState, Selection,
+    };
+    use std::collections::BTreeSet;
+
+    let _theme = theme_guard();
+    let agy_catalog = AgyCapabilityCatalog {
+        skills: ["icm-architect".to_string()].into(),
+        ..AgyCapabilityCatalog::default()
+    };
+    let lean = CapabilityProfile {
+        agy: AgySelections {
+            skills: Selection::Only(BTreeSet::new()),
+            ..AgySelections::default()
+        },
+        ..CapabilityProfile::new("Lean")
+    };
+    let lab = Lab::new("Lab", PathBuf::from("/tmp"), [0.0, 0.0]);
+    let mut agent = AgentConfig::new(lab.id, "Nova", "Engineer", Provider::Agy);
+    agent.system_prompt = "Use `icm-architect`.".to_string();
+    agent.capability_profile_id = Some(lean.id.clone());
+    agent.session_id = Some("conv-1".to_string());
+    let stats = AgentUsageStats::empty(agent.id);
+    let capabilities = std::sync::Arc::new(CapabilityState {
+        profiles: vec![lean],
+        agy_catalog,
+        ..CapabilityState::default()
+    });
+    let mut win_state = AgentWindowState {
+        active_tab: AgentTab::Config,
+        capabilities,
+        ..AgentWindowState::default()
+    };
+    let ctx = egui::Context::default();
+    let mut show = |ctx: &egui::Context| {
+        let _ = show_agent_window(
+            ctx,
+            &agent,
+            std::slice::from_ref(&lab),
+            &AgentStatus::Idle,
+            &[],
+            &[],
+            &stats,
+            None,
+            &[],
+            None,
+            &mut win_state,
+            None,
+            &[],
+            &[],
+            &[],
+            &[],
+        );
+    };
+    let _ = placed_texts(&ctx, Vec::new(), &mut show);
+    let text = joined(&placed_texts(&ctx, Vec::new(), &mut show));
+    assert!(!text.contains("Start fresh session"), "{text}");
+    assert!(text.contains("icm-architect"), "{text}");
 }
 
 #[test]
@@ -4444,7 +4570,7 @@ fn an_unreadable_profile_is_saved_only_after_replacing_its_data_on_purpose() {
     let mut show = |ctx: &egui::Context| {
         let action = show_profile_dialog(ctx, &mut dialog, &state, &[]);
         if let Some(ProfileDialogAction::SaveProfile(profile)) = action {
-            saved.push(profile);
+            saved.push(*profile);
         }
     };
     placed_texts(&ctx, Vec::new(), &mut show);

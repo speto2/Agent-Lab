@@ -127,6 +127,7 @@ impl<'a> TurnStream<'a> {
             ParsedStreamItem::Capabilities(found) => {
                 self.emit(RuntimeEvent::CapabilitiesDiscovered {
                     found,
+                    agy_found: Default::default(),
                     rule_mentions: None,
                 });
             }

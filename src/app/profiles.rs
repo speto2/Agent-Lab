@@ -6,7 +6,7 @@ use uuid::Uuid;
 
 use super::AgentLabApp;
 use crate::db::DbError;
-use crate::model::{AgentConfig, CapabilityCatalog, CapabilityProfile};
+use crate::model::{AgentConfig, AgyCapabilityCatalog, CapabilityCatalog, CapabilityProfile};
 use crate::runtime::RuntimeCommand;
 use crate::ui::profile_dialog::{show_profile_dialog, ProfileDialogAction, ProfileDialogState};
 
@@ -20,6 +20,7 @@ impl AgentLabApp {
     pub(super) fn merge_capabilities(
         &mut self,
         found: &CapabilityCatalog,
+        agy_found: &AgyCapabilityCatalog,
         rule_mentions: Option<&BTreeSet<String>>,
     ) {
         let merged = self.capabilities.catalog.merged(found);
@@ -27,16 +28,33 @@ impl AgentLabApp {
             Some(mentions) => merged.with_rule_references(mentions),
             None => merged,
         };
-        if catalog == self.capabilities.catalog && self.capabilities.save_problem.is_none() {
+        let agy_catalog = self.capabilities.agy_catalog.merged(agy_found);
+        let claude_changed = catalog != self.capabilities.catalog;
+        let agy_changed = agy_catalog != self.capabilities.agy_catalog;
+        if !claude_changed && !agy_changed && self.capabilities.save_problem.is_none() {
             return;
         }
-        let saved = self.store.save_capability_catalog(&catalog);
+        let mut save_err = None;
+        if claude_changed || self.capabilities.save_problem.is_some() {
+            if let Err(e) = self.store.save_capability_catalog(&catalog) {
+                tracing::error!("Failed to save capability catalog: {e}");
+                save_err = Some(format!(
+                    "The list of known items could not be saved. Agent Lab will try again: {e}"
+                ));
+            }
+        }
+        if agy_changed || (save_err.is_none() && self.capabilities.save_problem.is_some()) {
+            if let Err(e) = self.store.save_agy_capability_catalog(&agy_catalog) {
+                tracing::error!("Failed to save agy capability catalog: {e}");
+                save_err = Some(format!(
+                    "The list of known agy items could not be saved. Agent Lab will try again: {e}"
+                ));
+            }
+        }
         let state = Arc::make_mut(&mut self.capabilities);
         state.catalog = catalog;
-        state.save_problem = saved.err().map(|e| {
-            tracing::error!("Failed to save capability catalog: {e}");
-            format!("The list of known items could not be saved. Agent Lab will try again: {e}")
-        });
+        state.agy_catalog = agy_catalog;
+        state.save_problem = save_err;
     }
 
     pub(super) fn open_profile_manager(&mut self) {
@@ -50,6 +68,7 @@ impl AgentLabApp {
         };
         match show_profile_dialog(ctx, &mut dialog, &self.capabilities, &self.agents) {
             Some(ProfileDialogAction::SaveProfile(profile)) => {
+                let profile = *profile;
                 let id = profile.id.clone();
                 if let Err(e) = self.save_profile(profile) {
                     tracing::error!("Failed to save capability profile: {e}");
@@ -85,6 +104,12 @@ impl AgentLabApp {
         Arc::make_mut(&mut self.capabilities)
             .profiles
             .retain(|p| p.id != id);
+        let cleared_agents: Vec<Uuid> = self
+            .agents
+            .iter()
+            .filter(|a| a.capability_profile_id.as_deref() == Some(id))
+            .map(|a| a.id)
+            .collect();
         let drafts = self
             .agent_window_states
             .values_mut()
@@ -95,7 +120,51 @@ impl AgentLabApp {
         for config in configs {
             clear_profile(config, id);
         }
+        for agent_id in cleared_agents {
+            if !self.turn_is_running(agent_id) && !self.terminal_live(agent_id) {
+                crate::runtime::capabilities::remove_agy_profile_dir(
+                    &self.agy_profile_root,
+                    agent_id,
+                );
+            }
+        }
         Ok(())
+    }
+
+    pub(super) fn visible_slash_commands(
+        &self,
+        agent: &AgentConfig,
+    ) -> Vec<crate::runtime::slash::SlashCommandInfo> {
+        let Some(catalog) = self.slash_catalogs.get(&agent.id) else {
+            return Vec::new();
+        };
+        if agent.provider != crate::model::Provider::Agy {
+            return catalog.commands.clone();
+        }
+        let Some(limits) = self.capabilities.limits_for(agent) else {
+            return catalog.commands.clone();
+        };
+        if limits.skills.is_empty() && limits.plugins.is_empty() {
+            return catalog.commands.clone();
+        }
+        catalog
+            .commands
+            .iter()
+            .filter(|cmd| {
+                if !cmd.is_skill {
+                    return true;
+                }
+                if limits.skills.contains(&cmd.name) {
+                    return false;
+                }
+                !self
+                    .capabilities
+                    .agy_catalog
+                    .plugin_of_skill(&cmd.name)
+                    .is_some_and(|plugin| limits.plugins.contains(plugin))
+            })
+            .cloned()
+            .collect()
     }
 
     pub(super) fn start_fresh_session(&mut self, agent_id: Uuid) {
@@ -171,6 +240,7 @@ mod tests {
             events
                 .send(RuntimeEvent::CapabilitiesDiscovered {
                     found,
+                    agy_found: AgyCapabilityCatalog::default(),
                     rule_mentions: None,
                 })
                 .unwrap();
@@ -185,11 +255,19 @@ mod tests {
     fn the_catalog_is_saved_only_when_it_changed() {
         let store = Store::open_in_memory().unwrap();
         let (mut app, _events, _commands) = app_with(store.clone());
-        app.merge_capabilities(&skills(&["caveman"]), None);
+        app.merge_capabilities(
+            &skills(&["caveman"]),
+            &AgyCapabilityCatalog::default(),
+            None,
+        );
         store
             .set_setting(CAPABILITY_CATALOG_KEY, "untouched")
             .unwrap();
-        app.merge_capabilities(&skills(&["caveman"]), None);
+        app.merge_capabilities(
+            &skills(&["caveman"]),
+            &AgyCapabilityCatalog::default(),
+            None,
+        );
         assert_eq!(
             store.get_setting(CAPABILITY_CATALOG_KEY).unwrap().unwrap(),
             "untouched"
@@ -202,12 +280,14 @@ mod tests {
         events
             .send(RuntimeEvent::CapabilitiesDiscovered {
                 found: skills(&["caveman", "pr"]),
+                agy_found: AgyCapabilityCatalog::default(),
                 rule_mentions: Some(set(&["caveman", "git push"])),
             })
             .unwrap();
         events
             .send(RuntimeEvent::CapabilitiesDiscovered {
                 found: skills(&["other"]),
+                agy_found: AgyCapabilityCatalog::default(),
                 rule_mentions: None,
             })
             .unwrap();
@@ -216,12 +296,12 @@ mod tests {
     }
 
     #[test]
-    fn claude_mcp_discovery_feeds_the_catalog() {
+    fn mcp_discovery_feeds_each_providers_catalog() {
         let (mut app, events, _commands) = app_with(Store::open_in_memory().unwrap());
-        let mcp = |name: &str, provider| DiscoveredMcp {
+        let mcp = |name: &str, provider, transport: &str| DiscoveredMcp {
             name: name.to_string(),
             provider,
-            transport: "stdio".to_string(),
+            transport: transport.to_string(),
             status: McpStatus::Connected,
             endpoint: String::new(),
         };
@@ -230,8 +310,9 @@ mod tests {
                 agy_quota: None,
                 agy_models: Vec::new(),
                 mcps: vec![
-                    mcp("claude.ai Gmail", Provider::Claude),
-                    mcp("agy-only", Provider::Agy),
+                    mcp("claude.ai Gmail", Provider::Claude, "stdio"),
+                    mcp("agy-only", Provider::Agy, "stdio"),
+                    mcp("agy-fast_fast", Provider::Agy, "plugin"),
                 ],
                 claude_stats: None,
             })
@@ -241,6 +322,7 @@ mod tests {
             app.capabilities.catalog.mcp_servers,
             set(&["claude.ai Gmail"])
         );
+        assert_eq!(app.capabilities.agy_catalog.mcp_servers, set(&["agy-only"]));
     }
 
     fn limits_of_a_chat_turn(provider: Provider) -> Option<CapabilityLimits> {
@@ -248,8 +330,18 @@ mod tests {
         store
             .save_capability_catalog(&skills(&["caveman", "vue-review"]))
             .unwrap();
+        store
+            .save_agy_capability_catalog(&AgyCapabilityCatalog {
+                skills: set(&["keep-agy", "drop-agy"]),
+                ..AgyCapabilityCatalog::default()
+            })
+            .unwrap();
         let lean = CapabilityProfile {
             skills: Selection::Only(set(&["caveman"])),
+            agy: crate::model::AgySelections {
+                skills: Selection::Only(set(&["keep-agy"])),
+                ..crate::model::AgySelections::default()
+            },
             ..CapabilityProfile::new("Lean")
         };
         store.upsert_capability_profile(&lean).unwrap();
@@ -273,7 +365,8 @@ mod tests {
     fn a_chat_turn_carries_the_limits_of_the_agents_profile() {
         let limits = limits_of_a_chat_turn(Provider::Claude).expect("limits");
         assert_eq!(limits.skills, set(&["vue-review"]));
-        assert_eq!(limits_of_a_chat_turn(Provider::Agy), None);
+        let agy_limits = limits_of_a_chat_turn(Provider::Agy).expect("agy limits");
+        assert_eq!(agy_limits.skills, set(&["drop-agy"]));
     }
 
     #[test]
@@ -401,13 +494,21 @@ mod tests {
             ))
             .unwrap();
 
-        app.merge_capabilities(&skills(&["caveman"]), None);
+        app.merge_capabilities(
+            &skills(&["caveman"]),
+            &AgyCapabilityCatalog::default(),
+            None,
+        );
         assert_eq!(app.capabilities.catalog.skills, set(&["caveman"]));
         let problem = app.capabilities.save_problem.clone().expect("a problem");
         assert!(problem.contains("disk full"), "{problem}");
 
         other.execute_batch("DROP TRIGGER full;").unwrap();
-        app.merge_capabilities(&skills(&["caveman"]), None);
+        app.merge_capabilities(
+            &skills(&["caveman"]),
+            &AgyCapabilityCatalog::default(),
+            None,
+        );
         assert_eq!(app.capabilities.save_problem, None);
         let saved = store.load_capability_catalog().unwrap();
         assert_eq!(saved.skills, set(&["caveman"]));
@@ -439,5 +540,63 @@ mod tests {
             }
         }
         assert_eq!(scans, vec![vec![lab.root_path]]);
+    }
+
+    #[test]
+    fn agy_slash_popup_hides_excluded_skills_and_plugin_skills() {
+        use crate::model::{AgyPluginInfo, AgySelections};
+        use crate::runtime::slash::{SlashCatalog, SlashCommandInfo};
+        use std::collections::BTreeMap;
+
+        let store = Store::open_in_memory().unwrap();
+        let mut plugins = BTreeMap::new();
+        plugins.insert(
+            "ponytail".to_string(),
+            AgyPluginInfo {
+                skills: set(&["ponytail-review"]),
+                ..AgyPluginInfo::default()
+            },
+        );
+        store
+            .save_agy_capability_catalog(&AgyCapabilityCatalog {
+                skills: set(&["keep-skill", "drop-skill"]),
+                plugins,
+                mcp_servers: BTreeSet::new(),
+            })
+            .unwrap();
+        let lean = CapabilityProfile {
+            agy: AgySelections {
+                skills: Selection::Only(set(&["keep-skill"])),
+                plugins: Selection::Only(BTreeSet::new()),
+                mcp_servers: Selection::All,
+            },
+            ..CapabilityProfile::new("Lean")
+        };
+        store.upsert_capability_profile(&lean).unwrap();
+        let lab = Lab::new("Lab", PathBuf::from("/tmp/caps-lab"), [0.0, 0.0]);
+        store.upsert_lab(&lab).unwrap();
+        let mut agent = AgentConfig::new(lab.id, "Worker", "Eng", Provider::Agy);
+        agent.capability_profile_id = Some(lean.id);
+        store.upsert_agent(&agent).unwrap();
+
+        let (mut app, _events, _commands) = app_with(store);
+        app.slash_catalogs.insert(
+            agent.id,
+            SlashCatalog {
+                commands: vec![
+                    SlashCommandInfo::new("keep-skill", true),
+                    SlashCommandInfo::new("drop-skill", true),
+                    SlashCommandInfo::new("ponytail-review", true),
+                    SlashCommandInfo::new("compact", false),
+                ],
+                from_cli: false,
+            },
+        );
+        let visible: Vec<String> = app
+            .visible_slash_commands(&agent)
+            .into_iter()
+            .map(|c| c.name)
+            .collect();
+        assert_eq!(visible, vec!["keep-skill", "compact"]);
     }
 }

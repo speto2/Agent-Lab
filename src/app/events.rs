@@ -3,8 +3,8 @@ use uuid::Uuid;
 
 use super::{runtime_event_agent, runtime_event_turn, upsert_tool_call, AgentLabApp};
 use crate::model::{
-    ActivityEntry, AgentStatus, AgentUsageStats, CapabilityCatalog, ChatMessage, MessageRole,
-    Provider, StationKind, ToolCallRecord, ToolCallStatus, TurnUsage,
+    ActivityEntry, AgentStatus, AgentUsageStats, AgyCapabilityCatalog, CapabilityCatalog,
+    ChatMessage, MessageRole, Provider, StationKind, ToolCallRecord, ToolCallStatus, TurnUsage,
 };
 use crate::overseer::watch::WatchKind;
 use crate::runtime::cdp;
@@ -375,7 +375,15 @@ impl AgentLabApp {
                                 .collect(),
                             ..CapabilityCatalog::default()
                         };
-                        self.merge_capabilities(&found, None);
+                        let agy_found = AgyCapabilityCatalog {
+                            mcp_servers: mcps
+                                .iter()
+                                .filter(|m| m.provider == Provider::Agy && m.transport != "plugin")
+                                .map(|m| m.name.clone())
+                                .collect(),
+                            ..AgyCapabilityCatalog::default()
+                        };
+                        self.merge_capabilities(&found, &agy_found, None);
                         self.mcps = mcps;
                     }
                     if let Some(mut cs) = claude_stats {
@@ -474,8 +482,13 @@ impl AgentLabApp {
                 }
                 RuntimeEvent::CapabilitiesDiscovered {
                     found,
+                    agy_found,
                     rule_mentions,
-                } => self.merge_capabilities(&found, rule_mentions.as_ref()),
+                } => self.merge_capabilities(&found, &agy_found, rule_mentions.as_ref()),
+                RuntimeEvent::TurnWarning { agent_id, message } => {
+                    self.push_system_message(agent_id, message.clone());
+                    self.push_activity(agent_id, "WARN", message, None);
+                }
                 RuntimeEvent::AgyBrowserRegistered(res) => {
                     self.settings_panel_state.browser_register_in_flight = false;
                     let ok = res.is_ok();

@@ -14,15 +14,19 @@ fn main() -> eframe::Result<()> {
         )
         .init();
 
-    let data_dir = ProjectDirs::from("dev", "agent-lab", "AgentLab")
-        .map(|d| d.data_local_dir().to_path_buf());
+    let data_dir =
+        ProjectDirs::from("dev", "agent-lab", "AgentLab").map(|d| d.data_local_dir().to_path_buf());
     let db_path = data_dir
         .as_ref()
         .map(|d| d.join("agent_lab.db"))
         .unwrap_or_else(|| PathBuf::from(".agent_lab.db"));
     let overseer_root = data_dir
+        .as_ref()
         .map(|d| d.join("overseer"))
         .unwrap_or_else(|| PathBuf::from(".agent_lab_overseer"));
+    let agy_profile_root = data_dir
+        .map(|d| d.join("agy-profiles"))
+        .unwrap_or_else(|| PathBuf::from(".agent_lab_agy_profiles"));
 
     let store = Store::open(&db_path).expect("Failed to open Agent Lab SQLite database");
 
@@ -34,6 +38,16 @@ fn main() -> eframe::Result<()> {
     let _ = store.bootstrap_if_empty(default_root);
     if let Err(e) = store.ensure_overseers(&overseer_root) {
         tracing::error!("Failed to set up the Command Lab and overseers: {e}");
+    }
+    if let Ok(agents) = store.load_all_agents() {
+        let keep_ids = agents
+            .into_iter()
+            .filter(|a| {
+                a.provider == agent_lab::model::Provider::Agy && a.capability_profile_id.is_some()
+            })
+            .map(|a| a.id)
+            .collect();
+        agent_lab::runtime::capabilities::sweep_agy_profile_dirs(&agy_profile_root, &keep_ids);
     }
     if let Err(e) = agent_lab::overseer::knowledge::write_command_lab_files(&overseer_root) {
         tracing::error!("Failed to write the overseer knowledge pack: {e}");

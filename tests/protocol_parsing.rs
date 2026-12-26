@@ -795,3 +795,24 @@ fn classifies_browser_mcp_tools_to_tool_browser_station() {
     );
     assert_eq!(StationKind::ToolBrowser.short_label(), "Browser");
 }
+
+#[test]
+fn denied_mcp_call_does_not_trigger_permission_block() {
+    use agent_lab::runtime::protocol::looks_like_permission_block;
+
+    assert!(!looks_like_permission_block(
+        "Permission denied for mcp(context7/query-docs)"
+    ));
+    assert!(!looks_like_permission_block(
+        "Error: permission denied for mcp(agy-fast_fast/fast_batch_search)"
+    ));
+    assert!(!looks_like_permission_block(
+        "Permission denied for mcp(labbrowser/new_page)"
+    ));
+    assert!(looks_like_permission_block(
+        "Permission denied for Bash: rm -rf /tmp/foo"
+    ));
+    assert!(looks_like_permission_block(
+        "Tool requires approval in plan mode (permission blocked)"
+    ));
+}

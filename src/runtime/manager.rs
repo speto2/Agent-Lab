@@ -955,23 +955,32 @@ fn spawn_capability_scan(
             tracing::warn!("Capability scan skipped: no home directory");
             return;
         };
-        let scan = tokio::task::spawn_blocking(move || {
-            let user_dir = home.join(".claude");
-            (
-                crate::runtime::capabilities::scan_capabilities(&user_dir, &lab_roots),
-                crate::runtime::capabilities::read_rule_mentions(&user_dir, &lab_roots),
-            )
-        })
-        .await;
-        let (found, rule_mentions) = match scan {
+        let (scan, agy_plugins) = tokio::join!(
+            tokio::task::spawn_blocking(move || {
+                let user_dir = home.join(".claude");
+                (
+                    crate::runtime::capabilities::scan_capabilities(&user_dir, &lab_roots),
+                    crate::runtime::capabilities::read_rule_mentions(&user_dir, &lab_roots),
+                    crate::runtime::capabilities::scan_agy_standalone_skills(&home, &lab_roots),
+                )
+            }),
+            crate::runtime::agy::fetch_agy_plugins(),
+        );
+        let (found, rule_mentions, agy_skills) = match scan {
             Ok(result) => result,
             Err(e) => {
                 tracing::error!("Capability scan failed: {e}");
                 return;
             }
         };
+        let agy_found = crate::model::AgyCapabilityCatalog {
+            skills: agy_skills,
+            plugins: agy_plugins,
+            mcp_servers: std::collections::BTreeSet::new(),
+        };
         let _ = event_tx.send(RuntimeEvent::CapabilitiesDiscovered {
             found,
+            agy_found,
             rule_mentions,
         });
         if let Ok(guard) = repaint_ctx.lock() {

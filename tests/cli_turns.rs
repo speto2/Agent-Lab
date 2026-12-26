@@ -39,6 +39,7 @@ fn request(provider: Provider, root: PathBuf) -> TurnRequest {
         auto_compact_window: None,
         browser_mcp: None,
         capability_limits: None,
+        agy_profile_dir: None,
         task_session: None,
     }
 }
@@ -453,11 +454,14 @@ fn limits_keep_the_browser_config_and_prompt_order() {
 }
 
 #[test]
-fn agy_arguments_ignore_capability_limits() {
+fn agy_arguments_apply_mcp_limits_and_ignore_claude_only_fields() {
     let mut req = request(Provider::Agy, PathBuf::from("/tmp"));
+    let mut claude_only = CapabilityLimits::default();
+    claude_only.subagents.insert("vue-reviewer".to_string());
+    claude_only.all_claude_ai_connectors = true;
     let headless = build_agy_args(&req);
     let interactive = build_agy_interactive_args(&req);
-    req.capability_limits = Some(some_limits());
+    req.capability_limits = Some(claude_only);
     assert_eq!(build_agy_args(&req), headless);
     assert_eq!(build_agy_interactive_args(&req), interactive);
 }
@@ -727,7 +731,11 @@ async fn a_claude_turn_reports_the_capabilities_of_its_init_line() {
     run_claude_turn(req, tx, cancel_rx).await.expect("turn ok");
     assert!(drain(&mut rx).iter().any(|e| matches!(
         e,
-        RuntimeEvent::CapabilitiesDiscovered { found, rule_mentions: None }
+        RuntimeEvent::CapabilitiesDiscovered {
+            found,
+            rule_mentions: None,
+            ..
+        }
             if found.skills.contains("caveman") && found.subagents.contains("Explore")
     )));
 }
@@ -2795,4 +2803,114 @@ fn git_status_poll_sets_git_optional_locks_zero() {
     assert!(polled, "expected LabGitStatusesUpdated for poll lab");
     let logged = std::fs::read_to_string(root.join(".fake_git_locks")).unwrap();
     assert_eq!(logged, "0");
+}
+
+#[test]
+fn agy_without_profile_produces_exact_same_args_as_before() {
+    use agent_lab::model::BrowserAccess;
+    let root = scratch_dir("agy-full-args");
+    let mut req = request(Provider::Agy, root.clone());
+    req.agent.browser_access = BrowserAccess::Off;
+    let baseline = strings(&build_agy_args(&req));
+    assert_eq!(
+        baseline,
+        vec![
+            "--output-format",
+            "stream-json",
+            "--mode",
+            "accept-edits",
+            "--settings",
+            r#"{"permissions":{"deny":["mcp(labbrowser/*)"]}}"#,
+            "-p",
+            "do the thing",
+        ]
+    );
+
+    req.capability_limits = Some(agent_lab::model::CapabilityLimits::default());
+    assert_eq!(strings(&build_agy_args(&req)), baseline);
+
+    req.agent.browser_access = BrowserAccess::Attach;
+    req.capability_limits = None;
+    let attach_args = strings(&build_agy_args(&req));
+    assert!(!attach_args.iter().any(|a| a == "--settings"));
+}
+
+#[test]
+fn agy_merges_profile_mcp_denies_with_labbrowser_and_adds_profile_dir() {
+    use agent_lab::model::{BrowserAccess, CapabilityLimits};
+    use agent_lab::runtime::agy::{agy_permission_denies, agy_settings_json};
+    use std::collections::BTreeSet;
+
+    let root = scratch_dir("agy-profile-args");
+    let profile_dir = scratch_dir("agy-profile-dir");
+    let mut req = request(Provider::Agy, root);
+    req.agent.browser_access = BrowserAccess::Off;
+    req.agy_profile_dir = Some(profile_dir.clone());
+    req.capability_limits = Some(CapabilityLimits {
+        mcp_servers: ["agy-fast_fast", "context7", "labbrowser"]
+            .into_iter()
+            .map(String::from)
+            .collect::<BTreeSet<_>>(),
+        ..CapabilityLimits::default()
+    });
+
+    for args in [
+        strings(&build_agy_args(&req)),
+        strings(&build_agy_interactive_args(&req)),
+    ] {
+        let settings_flags: Vec<&str> = args
+            .windows(2)
+            .filter(|w| w[0] == "--settings")
+            .map(|w| w[1].as_str())
+            .collect();
+        assert_eq!(settings_flags.len(), 1, "{args:?}");
+        let parsed: serde_json::Value = serde_json::from_str(settings_flags[0]).unwrap();
+        assert_eq!(
+            parsed,
+            serde_json::json!({
+                "permissions": {
+                    "deny": [
+                        "mcp(labbrowser/*)",
+                        "mcp(agy-fast_fast/*)",
+                        "mcp(context7/*)"
+                    ]
+                }
+            })
+        );
+        assert!(
+            args.windows(2)
+                .any(|w| w[0] == "--add-dir" && w[1] == profile_dir.to_string_lossy()),
+            "{args:?}"
+        );
+    }
+
+    req.agent.browser_access = BrowserAccess::Attach;
+    let args = strings(&build_agy_args(&req));
+    let settings_val = args
+        .windows(2)
+        .find(|w| w[0] == "--settings")
+        .map(|w| w[1].as_str())
+        .unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(settings_val).unwrap();
+    assert_eq!(
+        parsed,
+        serde_json::json!({
+            "permissions": {
+                "deny": ["mcp(agy-fast_fast/*)", "mcp(context7/*)"]
+            }
+        })
+    );
+
+    let mut denies = agy_permission_denies(BrowserAccess::Off, req.capability_limits.as_ref());
+    denies.push("edit_file".to_string());
+    let composed: serde_json::Value =
+        serde_json::from_str(&agy_settings_json(&denies).unwrap()).unwrap();
+    assert_eq!(
+        composed["permissions"]["deny"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap(),
+        "edit_file"
+    );
 }
