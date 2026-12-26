@@ -668,9 +668,31 @@ mod tests {
 
         let (runtime, _events, _commands) = RuntimeHandle::for_test_with_commands();
         let mut app = AgentLabApp::new(store, runtime, false, dir.join("overseer"));
+
+        let prepared = app.prepare_terminal(agent.id).expect("prepared terminal");
+        let expected_dir = app.agy_profile_root.join(agent.id.to_string());
+        assert_eq!(prepared.program, "agy");
+        assert!(expected_dir.join(".agents/plugins.json").is_file());
+        assert!(
+            prepared
+                .args
+                .windows(2)
+                .any(|w| w[0] == "--add-dir" && w[1] == expected_dir.as_os_str()),
+            "{:?}",
+            prepared.args
+        );
+        assert!(!app
+            .messages
+            .get(&agent.id)
+            .into_iter()
+            .flatten()
+            .any(|m| m.content.contains("Could not write agy profile folder")));
+
+        std::fs::remove_dir_all(&app.agy_profile_root).unwrap();
         std::fs::write(&app.agy_profile_root, "not a directory").unwrap();
-        app.start_terminal(agent.id, &egui::Context::default());
-        app.close_terminal(agent.id);
+        let fallback = app.prepare_terminal(agent.id).expect("prepared terminal");
+        assert_eq!(fallback.program, "agy");
+        assert!(!fallback.args.iter().any(|a| a == "--add-dir"));
         assert!(app.messages[&agent.id]
             .iter()
             .any(|m| m.content.contains("Could not write agy profile folder")));

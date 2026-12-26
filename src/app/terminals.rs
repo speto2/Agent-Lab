@@ -1,5 +1,7 @@
 use eframe::egui;
 use std::collections::HashMap;
+use std::ffi::OsString;
+use std::path::PathBuf;
 use uuid::Uuid;
 
 use super::{log_db, AgentLabApp};
@@ -9,6 +11,13 @@ use crate::runtime::claude::build_claude_interactive_args;
 use crate::runtime::scheduler::resolve_linked_dirs;
 use crate::runtime::terminal::{GridSize, TerminalSession};
 use crate::runtime::{RuntimeCommand, TurnId, TurnRequest};
+
+pub(super) struct PreparedTerminal {
+    pub(super) program: &'static str,
+    pub(super) args: Vec<OsString>,
+    pub(super) cwd: PathBuf,
+    pub(super) fresh_sid: Option<String>,
+}
 
 impl AgentLabApp {
     pub(super) fn terminal_live(&self, agent_id: Uuid) -> bool {
@@ -21,17 +30,12 @@ impl AgentLabApp {
         self.terminals.contains_key(&agent_id) && !self.terminal_exit_seen.contains(&agent_id)
     }
 
-    /// Starts the agent's interactive CLI in a PTY, resuming its stored session.
-    pub(super) fn start_terminal(&mut self, agent_id: Uuid, ctx: &egui::Context) {
+    pub(super) fn prepare_terminal(&mut self, agent_id: Uuid) -> Option<PreparedTerminal> {
         if self.terminals.contains_key(&agent_id) {
-            return;
+            return None;
         }
-        let Some(agent) = self.agents.iter().find(|a| a.id == agent_id).cloned() else {
-            return;
-        };
-        let Some(lab) = self.labs.iter().find(|l| l.id == agent.lab_id).cloned() else {
-            return;
-        };
+        let agent = self.agents.iter().find(|a| a.id == agent_id)?.clone();
+        let lab = self.labs.iter().find(|l| l.id == agent.lab_id)?.clone();
         let labs_map: HashMap<Uuid, Lab> = self.labs.iter().map(|l| (l.id, l.clone())).collect();
         let linked_dirs = resolve_linked_dirs(lab.id, &labs_map, &self.links);
         let cwd = lab.root_path.clone();
@@ -57,7 +61,7 @@ impl AgentLabApp {
             Err(err) => {
                 self.push_system_message(agent_id, err.clone());
                 self.push_activity(agent_id, "TERMINAL", err, None);
-                return;
+                return None;
             }
         };
         let capability_limits = self.capabilities.limits_for(&agent);
@@ -125,10 +129,24 @@ impl AgentLabApp {
             crate::model::Provider::Agy => ("agy", build_agy_interactive_args(&req), None),
         };
 
-        match TerminalSession::spawn(
+        Some(PreparedTerminal {
             program,
-            &args,
-            &cwd,
+            args,
+            cwd,
+            fresh_sid,
+        })
+    }
+
+    /// Starts the agent's interactive CLI in a PTY, resuming its stored session.
+    pub(super) fn start_terminal(&mut self, agent_id: Uuid, ctx: &egui::Context) {
+        let Some(prepared) = self.prepare_terminal(agent_id) else {
+            return;
+        };
+
+        match TerminalSession::spawn(
+            prepared.program,
+            &prepared.args,
+            &prepared.cwd,
             GridSize {
                 cols: 100,
                 rows: 30,
@@ -136,7 +154,7 @@ impl AgentLabApp {
             ctx.clone(),
         ) {
             Ok(term) => {
-                if let Some(sid) = fresh_sid {
+                if let Some(sid) = prepared.fresh_sid {
                     if let Some(a) = self.agents.iter_mut().find(|a| a.id == agent_id) {
                         a.session_id = Some(sid.clone());
                     }
@@ -148,7 +166,7 @@ impl AgentLabApp {
                 self.push_activity(
                     agent_id,
                     "TERMINAL",
-                    format!("Started interactive {program}"),
+                    format!("Started interactive {}", prepared.program),
                     None,
                 );
                 self.terminals.insert(agent_id, term);
