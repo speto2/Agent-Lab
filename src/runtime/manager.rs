@@ -267,11 +267,16 @@ impl TurnRunner {
         });
     }
 
-    fn touch_usage_stats(&self, agent_id: Uuid) {
+    fn update_usage_stats(
+        &self,
+        agent_id: Uuid,
+        context: &str,
+        update: impl FnOnce(&mut AgentUsageStats),
+    ) {
         let list = match self.store.load_all_usage_stats() {
             Ok(list) => list,
             Err(e) => {
-                tracing::warn!(%agent_id, "Failed to load usage stats before touch: {e}");
+                tracing::warn!(%agent_id, "Failed to load usage stats {context}: {e}");
                 return;
             }
         };
@@ -279,10 +284,14 @@ impl TurnRunner {
             .into_iter()
             .find(|s| s.agent_id == agent_id)
             .unwrap_or_else(|| AgentUsageStats::empty(agent_id));
-        stats.touch();
+        update(&mut stats);
         if let Err(e) = self.store.upsert_usage_stats(&stats) {
-            tracing::warn!(%agent_id, "Failed to save touched usage stats: {e}");
+            tracing::warn!(%agent_id, "Failed to save usage stats {context}: {e}");
         }
+    }
+
+    fn touch_usage_stats(&self, agent_id: Uuid) {
+        self.update_usage_stats(agent_id, "before touch", |stats| stats.touch());
     }
 
     fn apply_session_policy(
@@ -314,12 +323,16 @@ impl TurnRunner {
             Some(TaskSession::Continue) => {}
             None => {
                 if !req.raw_prompt && !replaces_running && has_session {
-                    let stats = self
-                        .store
-                        .load_all_usage_stats()
-                        .unwrap_or_default()
-                        .into_iter()
-                        .find(|s| s.agent_id == agent_id);
+                    let stats = match self.store.load_all_usage_stats() {
+                        Ok(list) => list.into_iter().find(|s| s.agent_id == agent_id),
+                        Err(e) => {
+                            tracing::warn!(
+                                %agent_id,
+                                "Failed to load usage stats for idle check: {e}"
+                            );
+                            None
+                        }
+                    };
                     let (last_active, last_ctx) = stats
                         .map(|s| (s.last_active, s.last_context_tokens))
                         .unwrap_or((None, 0));
@@ -484,15 +497,9 @@ impl TurnRunner {
         }
 
         // Update persistent usage stats
-        let mut stats = self
-            .store
-            .load_all_usage_stats()
-            .unwrap_or_default()
-            .into_iter()
-            .find(|s| s.agent_id == agent_id)
-            .unwrap_or_else(|| AgentUsageStats::empty(agent_id));
-        stats.record_turn(&outcome.usage, outcome.duration_secs);
-        let _ = self.store.upsert_usage_stats(&stats);
+        self.update_usage_stats(agent_id, "after completed turn", |stats| {
+            stats.record_turn(&outcome.usage, outcome.duration_secs);
+        });
 
         self.emit(RuntimeEvent::TurnCompleted {
             agent_id,
@@ -510,7 +517,7 @@ impl TurnRunner {
             && outcome.usage.context_tokens >= policy.auto_compact_tokens
             && !self.compact_in_cooldown(agent_id);
         if let Some(compact_req) = compact_base_req.filter(|_| needs_compact) {
-            self.compact_session(compact_req, &outcome, stats).await;
+            self.compact_session(compact_req, &outcome).await;
         }
 
         let status = match outcome.permission_blocked {
@@ -531,12 +538,7 @@ impl TurnRunner {
     /// Runtime-driven agy auto-compact: the status stays Thinking and the turn
     /// can still be cancelled while `/compact` runs on a throwaway event
     /// channel, so its output never reaches chat or overseers.
-    async fn compact_session(
-        &self,
-        mut req: TurnRequest,
-        outcome: &TurnOutcome,
-        mut stats: AgentUsageStats,
-    ) {
+    async fn compact_session(&self, mut req: TurnRequest, outcome: &TurnOutcome) {
         let (agent_id, turn_id) = (req.agent.id, req.turn_id);
         let Some(sid) = outcome.session_id.clone().filter(|s| !s.is_empty()) else {
             return;
@@ -569,8 +571,9 @@ impl TurnRunner {
         // `last_context_tokens` to 0 so a subsequent idle reset does not fire on
         // stale data, and keep `after: None` until the next turn reports the
         // real context size.
-        stats.last_context_tokens = 0;
-        let _ = self.store.upsert_usage_stats(&stats);
+        self.update_usage_stats(agent_id, "after auto-compact", |stats| {
+            stats.last_context_tokens = 0;
+        });
         self.emit(RuntimeEvent::SessionCompacted {
             agent_id,
             turn_id,

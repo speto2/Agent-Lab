@@ -613,3 +613,107 @@ fn touch_usage_stats_skips_save_when_load_fails() {
     assert_eq!(input_tokens, 9_999);
     assert_eq!(total_turns, 7);
 }
+
+#[tokio::test]
+async fn completed_turn_skips_usage_save_on_load_failure_and_still_completes() {
+    let dir = std::env::temp_dir().join(format!("agent-lab-complete-err-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("state.db");
+    let store = Store::open(&db_path).unwrap();
+    let lab = Lab::new("Lab", dir.clone(), [0.0, 0.0]);
+    let agent = AgentConfig::new(lab.id, "Builder", "Eng", Provider::Claude);
+    store.upsert_lab(&lab).unwrap();
+    store.upsert_agent(&agent).unwrap();
+
+    let mut seeded = AgentUsageStats::empty(agent.id);
+    seeded.input_tokens = 9_999;
+    seeded.output_tokens = 450;
+    seeded.total_turns = 7;
+    seeded.last_context_tokens = 12_345;
+    store.upsert_usage_stats(&seeded).unwrap();
+
+    let raw = rusqlite::Connection::open(&db_path).unwrap();
+    raw.execute(
+        "INSERT INTO usage_stats (agent_id, input_tokens, output_tokens, thinking_tokens,
+            cache_read_tokens, total_turns, total_tool_calls, total_duration_secs,
+            last_active, last_context_tokens)
+         VALUES ('corrupt-row', 'not-an-int', 0, 0, 0, 0, 0, 0.0, NULL, 0)",
+        [],
+    )
+    .unwrap();
+
+    let (started, mut clis) = mpsc::unbounded_channel();
+    let (event_tx, mut events) = mpsc::unbounded_channel();
+    let runner = Arc::new(TurnRunner {
+        launch_cli: cli_that_completes_with_session(started, "sess-ok"),
+        store,
+        event_tx,
+        repaint_ctx: Arc::new(Mutex::new(None)),
+        slots: Arc::new(TurnSlots::default()),
+        terminal_agents: Mutex::new(HashSet::new()),
+        session_policy: Mutex::new(SessionPolicy {
+            idle_reset_secs: 300,
+            min_context_tokens: 30_000,
+            auto_compact_tokens: 0,
+        }),
+        compact_cooldowns: Mutex::new(HashMap::new()),
+    });
+
+    let turn_id = TurnId::fresh();
+    let req = TurnRequest {
+        turn_id,
+        agent: agent.clone(),
+        lab,
+        linked_dirs: Vec::new(),
+        prompt: "go".to_string(),
+        user_prompt: "go".to_string(),
+        permission_override: None,
+        timeout_secs: None,
+        is_workflow: false,
+        behavior_reminder: None,
+        worker_reminder: None,
+        raw_prompt: false,
+        force_system_prompt: false,
+        auto_compact_window: None,
+        browser_mcp: None,
+        capability_limits: None,
+        task_session: None,
+    };
+
+    let runner_task = runner.clone();
+    let handle = tokio::spawn(async move { runner_task.run_turn(req).await });
+    let cli = timeout(Duration::from_secs(5), clis.recv())
+        .await
+        .expect("no CLI was started")
+        .unwrap();
+    cli.exit.send(()).unwrap();
+    let outcome = handle.await.unwrap();
+    assert!(outcome.is_ok(), "turn must still complete");
+
+    let seen: Vec<RuntimeEvent> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+    assert!(
+        seen.iter().any(|ev| matches!(
+            ev,
+            RuntimeEvent::TurnCompleted {
+                agent_id,
+                turn_id: tid,
+                ..
+            } if *agent_id == agent.id && *tid == turn_id
+        )),
+        "TurnCompleted must still be emitted"
+    );
+
+    let (input_tokens, output_tokens, total_turns, last_context_tokens): (i64, i64, i64, i64) = raw
+        .query_row(
+            "SELECT input_tokens, output_tokens, total_turns, last_context_tokens
+             FROM usage_stats WHERE agent_id = ?1",
+            [agent.id.to_string()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(input_tokens, 9_999);
+    assert_eq!(output_tokens, 450);
+    assert_eq!(total_turns, 7);
+    assert_eq!(last_context_tokens, 12_345);
+}
