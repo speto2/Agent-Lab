@@ -136,16 +136,17 @@ impl AgentLabApp {
                     to,
                     prompt,
                     depth,
+                    session,
                 } => {
                     let from_name = self.agent_name(from);
-                    self.start_turn(
+                    self.start_task_turn(
                         to,
                         format!("[Task from {from_name}]\n{prompt}"),
-                        None,
                         crate::overseer::guard::TaskOrigin {
                             sender: Some(from),
                             depth,
                         },
+                        session,
                     );
                 }
                 Effect::Packet {
@@ -242,6 +243,7 @@ impl AgentLabApp {
             labs: &self.labs,
             agents: &self.agents,
             statuses: &self.statuses,
+            usage_stats: &self.usage_stats,
             links: &self.links,
             workflows: &self.workflows,
             messages: &self.messages,

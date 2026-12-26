@@ -55,6 +55,12 @@ request. Base every action on the snapshot, not on memory of earlier turns.
 - Do not create dispatch loops. Chains are limited to depth 3 and to 10 tasks
   per minute per overseer.
 - Keep tasks specific: say what to do, where, and what "done" means.
+- Set `session` on every task to a worker. Use `"continue"` when the task
+  builds on the worker's last one: fixes after a review, part 2 of 3, or a
+  retry after a timeout. Use `"fresh"` for a new topic. A fresh worker
+  remembers nothing, so give the goal, folder and branch, decisions made, files
+  to read first, and what "done" means. Never pass `"fresh"` to a Lab Overseer;
+  it is rejected so the LO does not forget work in progress.
 
 ## Memory
 

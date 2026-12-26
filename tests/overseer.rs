@@ -1,8 +1,8 @@
 //! Overseer: knowledge pack, snapshots, action protocol, executor and auto-watch.
 
 use agent_lab::model::{
-    AgentConfig, AgentStatus, CapabilityProfile, ChatMessage, Lab, LabLink, LinkKind, MemoryEntry,
-    MemorySource, MessageRole, Provider, Workflow,
+    AgentConfig, AgentStatus, AgentUsageStats, CapabilityProfile, ChatMessage, Lab, LabLink,
+    LinkKind, MemoryEntry, MemorySource, MessageRole, Provider, Workflow,
 };
 use agent_lab::overseer::knowledge::{
     compose_overseer_prompt, effective_system_prompt, worker_reminder, write_command_lab_files,
@@ -19,6 +19,7 @@ struct World {
     labs: Vec<Lab>,
     agents: Vec<AgentConfig>,
     statuses: HashMap<Uuid, AgentStatus>,
+    usage_stats: HashMap<Uuid, AgentUsageStats>,
     links: Vec<LabLink>,
     workflows: Vec<Workflow>,
     messages: HashMap<Uuid, Vec<ChatMessage>>,
@@ -32,6 +33,7 @@ impl World {
             labs: &self.labs,
             agents: &self.agents,
             statuses: &self.statuses,
+            usage_stats: &self.usage_stats,
             links: &self.links,
             workflows: &self.workflows,
             messages: &self.messages,
@@ -76,6 +78,7 @@ fn world() -> World {
         labs: vec![cmd, a, b],
         agents: vec![eo, lo_a, builder, designer],
         statuses,
+        usage_stats: HashMap::new(),
         links: vec![link],
         workflows: vec![wf],
         messages,
@@ -1373,6 +1376,7 @@ fn overseer_actions_and_snapshots_support_role_and_personality_presets() {
         labs: &env.labs,
         agents: &env.agents,
         statuses: &env.statuses,
+        usage_stats: &HashMap::new(),
         links: &env.links,
         workflows: &env.workflows,
         messages: &HashMap::new(),
@@ -1617,4 +1621,320 @@ fn the_action_schema_documents_the_profile_field() {
     assert!(row("CreateAgent").contains("`profile`?"));
     assert!(row("EditAgent").contains("`profile`?"));
     assert!(row("EditAgent").contains("no `permission_mode` or `profile`"));
+}
+
+#[test]
+fn send_task_session_parses_fresh_continue_absent_and_rejects_bad_value() {
+    use agent_lab::model::TaskSession;
+    use agent_lab::overseer::actions::{parse_actions, OverseerAction};
+
+    let text = r#"```agentlab-actions
+[
+  {"action":"SendTask","target":"Builder","prompt":"new job","session":"fresh"},
+  {"action":"SendTask","target":"Builder","prompt":"follow up","session":"continue"},
+  {"action":"SendTask","target":"Builder","prompt":"default"},
+  {"action":"SendTask","target":"Builder","prompt":"bad","session":"reset"}
+]
+```"#;
+    let (actions, errors) = parse_actions(text);
+    assert_eq!(actions.len(), 3, "actions={actions:?} errors={errors:?}");
+    assert_eq!(errors.len(), 1, "expected 1 parse error: {errors:?}");
+    assert!(matches!(
+        &actions[0],
+        OverseerAction::SendTask {
+            session: Some(TaskSession::Fresh),
+            ..
+        }
+    ));
+    assert!(matches!(
+        &actions[1],
+        OverseerAction::SendTask {
+            session: Some(TaskSession::Continue),
+            ..
+        }
+    ));
+    assert!(matches!(
+        &actions[2],
+        OverseerAction::SendTask { session: None, .. }
+    ));
+}
+
+#[test]
+fn send_task_session_flows_to_effect_rejects_lo_fresh_and_formats_feedback() {
+    use agent_lab::model::TaskSession;
+
+    let mut fx = Fx::new();
+    let eo = fx.eo();
+    let lo = fx.lo("Backend");
+    let builder_id = fx.agents.iter().find(|a| a.name == "Builder").unwrap().id;
+
+    let (o, e) = fx.run(
+        lo,
+        r#"{"action":"SendTask","target":"Builder","prompt":"new topic","session":"fresh"}"#,
+    );
+    assert_eq!(
+        o,
+        ActionOutcome::Applied("task sent to \"Builder\" (fresh session)".to_string())
+    );
+    assert!(e.iter().any(|x| matches!(
+        x,
+        Effect::Dispatch {
+            to,
+            session: Some(TaskSession::Fresh),
+            ..
+        } if *to == builder_id
+    )));
+
+    let (o, e) = fx.run(
+        lo,
+        r#"{"action":"SendTask","target":"Builder","prompt":"keep going","session":"continue"}"#,
+    );
+    assert_eq!(
+        o,
+        ActionOutcome::Applied(
+            "task sent to \"Builder\" (it had no session, so it starts fresh)".to_string()
+        )
+    );
+    assert!(e.iter().any(|x| matches!(
+        x,
+        Effect::Dispatch {
+            to,
+            session: Some(TaskSession::Continue),
+            ..
+        } if *to == builder_id
+    )));
+
+    fx.agents
+        .iter_mut()
+        .find(|a| a.id == builder_id)
+        .unwrap()
+        .session_id = Some("sess-42".to_string());
+    let (o, _) = fx.run(
+        lo,
+        r#"{"action":"SendTask","target":"Builder","prompt":"part 2","session":"continue"}"#,
+    );
+    assert_eq!(
+        o,
+        ActionOutcome::Applied("task sent to \"Builder\" (continues its session)".to_string())
+    );
+
+    let (o, e) = fx.run(
+        lo,
+        r#"{"action":"SendTask","target":"Builder","prompt":"plain"}"#,
+    );
+    assert_eq!(
+        o,
+        ActionOutcome::Applied("task sent to \"Builder\"".to_string())
+    );
+    assert!(e.iter().any(|x| matches!(
+        x,
+        Effect::Dispatch {
+            to,
+            session: None,
+            ..
+        } if *to == builder_id
+    )));
+
+    fx.agents
+        .iter_mut()
+        .find(|a| a.id == lo)
+        .unwrap()
+        .session_id = Some("lo-sess".to_string());
+    let (o, e) = fx.run(
+        eo,
+        r#"{"action":"SendTask","target":"Backend","prompt":"start over","session":"fresh"}"#,
+    );
+    assert!(
+        matches!(&o, ActionOutcome::Rejected(msg) if msg.contains("worker") || msg.contains("Lab Overseer")),
+        "expected clear worker-only rejection, got: {o:?}"
+    );
+    assert!(e.is_empty());
+    assert_eq!(
+        fx.agents
+            .iter()
+            .find(|a| a.id == lo)
+            .unwrap()
+            .session_id
+            .as_deref(),
+        Some("lo-sess")
+    );
+
+    fx.statuses.insert(builder_id, AgentStatus::Thinking);
+    let (o, e) = fx.run(
+        lo,
+        r#"{"action":"SendTask","target":"Builder","prompt":"busy","session":"fresh"}"#,
+    );
+    assert!(rejected(&o), "{o:?}");
+    assert!(e.is_empty());
+    assert_eq!(
+        fx.agents
+            .iter()
+            .find(|a| a.id == builder_id)
+            .unwrap()
+            .session_id
+            .as_deref(),
+        Some("sess-42")
+    );
+}
+
+#[test]
+fn snapshots_show_worker_session_size_and_idle_time() {
+    let mut w = world();
+    let backend = w.labs[1].id;
+    let builder_id = w.agents[2].id;
+    w.agents[2].session_id = Some("sess-builder".to_string());
+    let mut stats = AgentUsageStats::empty(builder_id);
+    stats.last_context_tokens = 85_000;
+    stats.last_active = Some(chrono::Utc::now() - chrono::Duration::minutes(12));
+    w.usage_stats.insert(builder_id, stats);
+
+    let env = build_env_snapshot(&w.input());
+    let lab = build_lab_snapshot(backend, &w.input());
+    let line = |snapshot: &str, name: &str| {
+        let start = format!("  - {name} ");
+        snapshot
+            .lines()
+            .find(|l| l.starts_with(&start))
+            .expect("agent line")
+            .to_string()
+    };
+
+    assert!(
+        line(&env, "Builder").contains(" session=85K idle=12m"),
+        "{env}"
+    );
+    assert!(
+        line(&lab, "Builder").contains(" session=85K idle=12m"),
+        "{lab}"
+    );
+    assert!(line(&env, "Designer").contains(" session=none"), "{env}");
+    assert!(!line(&env, "Overseer").contains("session="), "{env}");
+    assert!(!line(&lab, "Overseer").contains("session="), "{lab}");
+}
+
+#[test]
+fn snapshot_cap_still_holds_with_worker_sessions() {
+    let mut w = world();
+    let backend = w.labs[1].id;
+    for i in 0..200 {
+        let mut worker = AgentConfig::new(backend, format!("Worker-{i}"), "Eng", Provider::Claude);
+        worker.session_id = Some(format!("sess-{i}"));
+        let mut stats = AgentUsageStats::empty(worker.id);
+        stats.last_context_tokens = 85_000;
+        stats.last_active = Some(chrono::Utc::now() - chrono::Duration::minutes(12));
+        w.usage_stats.insert(worker.id, stats);
+        w.agents.push(worker);
+    }
+    let env = build_env_snapshot(&w.input());
+    assert!(env.len() <= SNAPSHOT_MAX_BYTES);
+    assert!(env.ends_with(TRUNCATION_MARKER));
+}
+
+#[test]
+fn knowledge_packs_document_task_session_choice() {
+    use agent_lab::overseer::knowledge::ACTIONS_SCHEMA;
+
+    let row = ACTIONS_SCHEMA
+        .lines()
+        .find(|l| l.starts_with("| `SendTask` |"))
+        .unwrap();
+    assert!(row.contains("`session`?"), "{row}");
+    for pack in [LAB_OVERSEER_PACK, ENV_OVERSEER_PACK] {
+        assert!(pack.contains("session"), "pack must mention session");
+        assert!(pack.contains("\"fresh\""), "pack must mention \"fresh\"");
+        assert!(
+            pack.contains("\"continue\""),
+            "pack must mention \"continue\""
+        );
+    }
+}
+
+#[test]
+fn second_send_task_to_same_worker_in_one_reply_is_rejected() {
+    use agent_lab::model::TaskSession;
+    use agent_lab::overseer::executor::process_reply;
+
+    let mut fx = Fx::new();
+    let eo = fx.eo();
+    let lo = fx.lo("Backend");
+    let reply = r#"```agentlab-actions
+[
+  {"action":"SendTask","target":"Builder","prompt":"first","session":"fresh"},
+  {"action":"SendTask","target":"Builder","prompt":"second","session":"continue"}
+]
+```"#;
+    let report = {
+        let (mut w, g) = fx.world();
+        process_reply(&mut w, g, lo, reply, Instant::now())
+    };
+    assert_eq!(report.results.len(), 2);
+    assert!(matches!(report.results[0].1, ActionOutcome::Applied(_)));
+    assert!(
+        matches!(&report.results[1].1, ActionOutcome::Rejected(msg) if msg.contains("already")),
+        "expected duplicate-target rejection, got: {:?}",
+        report.results[1].1
+    );
+    let dispatches: Vec<_> = report
+        .effects
+        .iter()
+        .filter(|e| matches!(e, Effect::Dispatch { .. }))
+        .collect();
+    assert_eq!(dispatches.len(), 1);
+    assert!(matches!(
+        dispatches[0],
+        Effect::Dispatch {
+            session: Some(TaskSession::Fresh),
+            ..
+        }
+    ));
+
+    let two_workers = r#"```agentlab-actions
+[
+  {"action":"SendTask","target":"Builder","prompt":"a","session":"fresh"},
+  {"action":"SendTask","target":"Designer","prompt":"b","session":"fresh"}
+]
+```"#;
+    let report2 = {
+        let (mut w, g) = fx.world();
+        process_reply(&mut w, g, eo, two_workers, Instant::now())
+    };
+    assert!(matches!(report2.results[0].1, ActionOutcome::Applied(_)));
+    assert!(matches!(report2.results[1].1, ActionOutcome::Applied(_)));
+}
+
+#[test]
+fn rejected_first_send_task_does_not_block_valid_second_to_same_worker() {
+    use agent_lab::overseer::executor::process_reply;
+
+    let mut fx = Fx::new();
+    let eo = fx.eo();
+    let lo = fx.lo("Backend");
+
+    let eo_reply = r#"```agentlab-actions
+[
+  {"action":"SendTask","target":"Backend","prompt":"nope","session":"fresh"},
+  {"action":"SendTask","target":"Backend","prompt":"valid","session":"continue"}
+]
+```"#;
+    let eo_report = {
+        let (mut w, g) = fx.world();
+        process_reply(&mut w, g, eo, eo_reply, Instant::now())
+    };
+    assert_eq!(eo_report.results.len(), 2);
+    assert!(rejected(&eo_report.results[0].1));
+    assert!(matches!(eo_report.results[1].1, ActionOutcome::Applied(_)));
+
+    let lo_reply = r#"```agentlab-actions
+[
+  {"action":"SendTask","target":"Builder","prompt":"   ","session":"fresh"},
+  {"action":"SendTask","target":"Builder","prompt":"real task","session":"fresh"}
+]
+```"#;
+    let lo_report = {
+        let (mut w, g) = fx.world();
+        process_reply(&mut w, g, lo, lo_reply, Instant::now())
+    };
+    assert_eq!(lo_report.results.len(), 2);
+    assert!(rejected(&lo_report.results[0].1));
+    assert!(matches!(lo_report.results[1].1, ActionOutcome::Applied(_)));
 }

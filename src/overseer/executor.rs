@@ -14,7 +14,7 @@ use crate::db::Store;
 use crate::model::{
     find_preset, AgentConfig, AgentKind, AgentStatus, BehaviorPreset, CapabilityProfile,
     EffortLevel, Lab, LabLink, LinkKind, MemorySource, PermissionMode, PresetKind, Provider,
-    Workflow, WorkflowStep, WorkflowTrigger,
+    TaskSession, Workflow, WorkflowStep, WorkflowTrigger,
 };
 use crate::overseer::actions::{parse_actions, OverseerAction, TriggerSpec};
 use crate::overseer::guard::DispatchGuard;
@@ -62,6 +62,7 @@ pub enum Effect {
         to: Uuid,
         prompt: String,
         depth: u8,
+        session: Option<TaskSession>,
     },
     Packet {
         from_lab: Uuid,
@@ -143,6 +144,7 @@ pub fn process_reply(
         ..Default::default()
     };
     let mut remember_count = 0usize;
+    let mut dispatched_targets = HashSet::new();
     for action in actions {
         let (outcome, effects) = execute_action_with_budget(
             world,
@@ -152,6 +154,7 @@ pub fn process_reply(
             false,
             now,
             &mut remember_count,
+            &mut dispatched_targets,
         );
         report.effects.extend(effects);
         report.results.push((action, outcome));
@@ -175,6 +178,7 @@ pub fn execute_action(
     now: Instant,
 ) -> (ActionOutcome, Vec<Effect>) {
     let mut remember_count = 0usize;
+    let mut dispatched_targets = HashSet::new();
     execute_action_with_budget(
         world,
         guard,
@@ -183,9 +187,11 @@ pub fn execute_action(
         approved,
         now,
         &mut remember_count,
+        &mut dispatched_targets,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute_action_with_budget(
     world: &mut OverseerWorld<'_>,
     guard: &mut DispatchGuard,
@@ -194,6 +200,7 @@ fn execute_action_with_budget(
     approved: bool,
     now: Instant,
     remember_count: &mut usize,
+    dispatched_targets: &mut HashSet<Uuid>,
 ) -> (ActionOutcome, Vec<Effect>) {
     match run(
         world,
@@ -203,6 +210,7 @@ fn execute_action_with_budget(
         approved,
         now,
         remember_count,
+        dispatched_targets,
     ) {
         Ok(Step::Applied(msg, effects)) => (ActionOutcome::Applied(msg), effects),
         Ok(Step::Pending(msg)) => (ActionOutcome::Pending(msg), Vec::new()),
@@ -379,6 +387,7 @@ fn db<T>(r: Result<T, crate::db::DbError>) -> Result<T, String> {
 
 // --- Execution ---
 
+#[allow(clippy::too_many_arguments)]
 fn run(
     world: &mut OverseerWorld<'_>,
     guard: &mut DispatchGuard,
@@ -387,6 +396,7 @@ fn run(
     approved: bool,
     now: Instant,
     remember_count: &mut usize,
+    dispatched_targets: &mut HashSet<Uuid>,
 ) -> Result<Step, String> {
     let actor = world
         .agents
@@ -718,7 +728,11 @@ fn run(
             ))
         }
 
-        OverseerAction::SendTask { target, prompt } => {
+        OverseerAction::SendTask {
+            target,
+            prompt,
+            session,
+        } => {
             let prompt = non_empty(prompt, "prompt")?.to_string();
             let as_agent = find_by(world.agents, target, |a| a.id, |a| a.name.as_str());
             let as_lab = find_by(world.labs, target, |l| l.id, |l| l.name.as_str());
@@ -761,6 +775,18 @@ fn run(
             if target_agent.kind == AgentKind::EnvOverseer {
                 return Err("tasks cannot be sent to the Environment Overseer".to_string());
             }
+            if *session == Some(TaskSession::Fresh) && target_agent.kind != AgentKind::Worker {
+                return Err(
+                    "fresh sessions are for workers only; a Lab Overseer keeps its session so it does not forget work in progress"
+                        .to_string(),
+                );
+            }
+            if dispatched_targets.contains(&target_agent.id) {
+                return Err(format!(
+                    "\"{}\" already received a task in this reply; send at most one task per agent per reply",
+                    target_agent.name
+                ));
+            }
             if actor.kind == AgentKind::LabOverseer
                 && (target_agent.lab_id != actor.lab_id || target_agent.kind != AgentKind::Worker)
             {
@@ -801,14 +827,38 @@ fn run(
                 return Err("rate limit reached (tasks per minute); wait".to_string());
             }
             guard.record_send(actor.id, now);
+            dispatched_targets.insert(target_agent.id);
+            let has_session = target_agent
+                .session_id
+                .as_deref()
+                .is_some_and(|s| !s.is_empty());
+            let feedback = match session {
+                Some(TaskSession::Fresh) => {
+                    format!("task sent to \"{}\" (fresh session)", target_agent.name)
+                }
+                Some(TaskSession::Continue) if has_session => {
+                    format!(
+                        "task sent to \"{}\" (continues its session)",
+                        target_agent.name
+                    )
+                }
+                Some(TaskSession::Continue) => {
+                    format!(
+                        "task sent to \"{}\" (it had no session, so it starts fresh)",
+                        target_agent.name
+                    )
+                }
+                None => format!("task sent to \"{}\"", target_agent.name),
+            };
             Ok(Step::Applied(
-                format!("task sent to \"{}\"", target_agent.name),
+                feedback,
                 vec![
                     Effect::Dispatch {
                         from: actor.id,
                         to: target_agent.id,
                         prompt: prompt.clone(),
                         depth,
+                        session: *session,
                     },
                     Effect::Packet {
                         from_lab: actor.lab_id,

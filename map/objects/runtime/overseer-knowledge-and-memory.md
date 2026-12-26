@@ -3,7 +3,7 @@ type: object
 cluster: runtime
 universe: live
 status: verified
-verified_date: 2026-12-15
+verified_date: 2026-12-25
 verified_ref: working-tree
 description: Overseer and worker system prompts, embedded knowledge pack, agent memory policy and per-turn snapshots
 entity: src/overseer/knowledge.rs
@@ -30,8 +30,8 @@ Prompt composition, memory policy and snapshots are plain functions over app sta
   - `compose_overseer_prompt` prefixes `[Agent Lab feedback]` (if any) and `[Agent Lab snapshot]` to `[Request]`.
 - **Memory policy** (`src/overseer/memory.rs`): pure functions for `normalize_note` (collapse whitespace, strip leading `YYYY-MM-DD` date prefixes), `is_duplicate`, `check_remember`, `check_replace`, `render_for_snapshot`, and `format_worker_notes`. Limits: `MAX_NOTE_CHARS` = 300 (`MAX_USER_NOTE_CHARS` = 2000 for user edits), `SOFT_NOTES` = 15, `HARD_NOTES` = 25, `UNLOCKED_BUDGET_BYTES` = 2560, `LOCKED_WARN_BYTES` = 1536, `MEMORY_TTL_DAYS` = 45, `MAX_REMEMBER_PER_REPLY` = 2, `SNAPSHOT_MEMORY_MAX_BYTES` = 4096, `WORKER_NOTES_MAX_BYTES` = 2048. Caps count unlocked notes only; locked notes belong to the user and are immune to overseer edits/deletes and TTL expiry.
 - **Snapshots** (`src/overseer/snapshot.rs`):
-  - `build_env_snapshot` emits the structured Memory section first (so `cap_snapshot` never truncates it in large environments), then every Lab, agent (kind, provider, permission, status, last message), link, workflow, scheduler, theme, auto-watch default, custom preset names, and last the capability profile names (`Profiles: "...", ...`).
-  - `build_lab_snapshot` covers one Lab header, then the structured Memory section, then that Lab's agents and custom preset names. It never lists the capability profiles.
+  - `build_env_snapshot` emits the structured Memory section first (so `cap_snapshot` never truncates it in large environments), then every Lab, agent (kind, provider, permission, status, worker `session=<size> idle=<time>` or `session=none` from `usage_stats`, last message), link, workflow, scheduler, theme, auto-watch default, custom preset names, and last the capability profile names (`Profiles: "...", ...`).
+  - `build_lab_snapshot` covers one Lab header, then the structured Memory section, then that Lab's agents (with worker session size and idle time) and custom preset names. It never lists the capability profiles.
   - Agent lines in both show `profile="..."` for a Claude agent with a known profile.
   - Both show `Memory u/25 notes, x/2.5 KB, auto-removal after 45 days` (or `auto-removal off`), plus `MAINTENANCE REQUIRED` when at or above `SOFT_NOTES` or 80% of the byte budget. Both are capped at `SNAPSHOT_MAX_BYTES` (8 KB) on a char boundary and end with `TRUNCATION_MARKER` when cut.
 

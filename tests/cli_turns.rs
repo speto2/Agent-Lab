@@ -39,6 +39,7 @@ fn request(provider: Provider, root: PathBuf) -> TurnRequest {
         auto_compact_window: None,
         browser_mcp: None,
         capability_limits: None,
+        task_session: None,
     }
 }
 
@@ -599,6 +600,13 @@ case "$last" in
     echo '{"event":"step_update","step_update":{"conversation_id":"conv-sub-1","step_index":3,"state":"ACTIVE","step_type":"subagent","tool_name":"invoke_subagent","subagent_info":{"subagents":[{"type_name":"research","role":"Workspace Researcher"}]}}}'
     echo '{"event":"step_update","step_update":{"conversation_id":"conv-sub-1","step_index":3,"state":"DONE","step_type":"subagent","tool_name":"invoke_subagent","subagent_info":{"subagents":[{"type_name":"research","role":"Workspace Researcher","conversation_id":"conv-child-1"}]}}}'
     echo '{"event":"result","result":{"conversation_id":"conv-sub-1","status":"SUCCESS","response":"done","duration_seconds":0.2}}'
+    exit 0 ;;
+  *ENVCHECK:*)
+    tag="${last##*ENVCHECK:}"
+    tag="${tag%% *}"
+    printf '%s\0' "$@" > "$(dirname "$0")/agy.${tag}.args"
+    echo '{"event":"init","conversation_id":"conv-env","init":{"cwd":".","tools":[]}}'
+    echo '{"event":"result","result":{"conversation_id":"conv-env","status":"SUCCESS","response":"env ok","duration_seconds":0.2,"usage":{"input_tokens":100,"output_tokens":10,"total_tokens":110}}}'
     exit 0 ;;
 esac
 printf '%s\0' "$@" > "$(dirname "$0")/agy.args"
@@ -1380,6 +1388,270 @@ fn runtime_resets_stale_session_skips_raw_prompt_and_resets_workflows() {
         !wf_args.iter().any(|a| a == "--resume"),
         "stale workflow turn must not pass --resume: {wf_args:?}"
     );
+}
+
+#[test]
+fn fresh_task_session_drops_claude_resume() {
+    use agent_lab::db::Store;
+    use agent_lab::model::TaskSession;
+    use agent_lab::runtime::{spawn_runtime, RuntimeCommand, SessionResetReason};
+
+    let bin = fake_bin_dir();
+    let store = Store::open_in_memory().unwrap();
+    let mut req = request(Provider::Claude, scratch_dir("fresh-claude"));
+    req.agent.session_id = Some("old-claude-sess".into());
+    req.prompt = "ENVCHECK:freshclaude".into();
+    req.task_session = Some(TaskSession::Fresh);
+    store.upsert_lab(&req.lab).unwrap();
+    store.upsert_agent(&req.agent).unwrap();
+
+    let mut handle = spawn_runtime(store.clone(), false);
+    handle.send(RuntimeCommand::SendPrompt {
+        req: Box::new(req.clone()),
+    });
+    let mut reset_reason = None;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while std::time::Instant::now() < deadline {
+        if let Some(ev) = handle.try_recv_event() {
+            if let RuntimeEvent::SessionReset {
+                agent_id, reason, ..
+            } = ev
+            {
+                if agent_id == req.agent.id {
+                    reset_reason = Some(reason);
+                }
+            }
+            if matches!(ev, RuntimeEvent::StatusChanged { agent_id, status: AgentStatus::Idle, .. } if agent_id == req.agent.id)
+            {
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(reset_reason, Some(SessionResetReason::NewTask));
+    let args = read_args(&bin.join("claude.freshclaude.args"));
+    assert!(
+        !args.iter().any(|a| a == "--resume"),
+        "fresh claude task must not pass --resume: {args:?}"
+    );
+    let stored = store
+        .load_all_agents()
+        .unwrap()
+        .into_iter()
+        .find(|a| a.id == req.agent.id)
+        .unwrap();
+    assert_eq!(stored.session_id.as_deref(), Some("sess-env"));
+}
+
+#[test]
+fn fresh_task_session_drops_agy_conversation_and_keeps_persona() {
+    use agent_lab::db::Store;
+    use agent_lab::model::TaskSession;
+    use agent_lab::runtime::{spawn_runtime, RuntimeCommand, SessionResetReason};
+
+    let bin = fake_bin_dir();
+    let store = Store::open_in_memory().unwrap();
+    let mut req = request(Provider::Agy, scratch_dir("fresh-agy"));
+    req.agent.session_id = Some("old-agy-sess".into());
+    req.agent.system_prompt = "You are a focused worker.".into();
+    req.prompt = "ENVCHECK:freshagy".into();
+    req.task_session = Some(TaskSession::Fresh);
+    store.upsert_lab(&req.lab).unwrap();
+    store.upsert_agent(&req.agent).unwrap();
+
+    let mut handle = spawn_runtime(store.clone(), false);
+    handle.send(RuntimeCommand::SendPrompt {
+        req: Box::new(req.clone()),
+    });
+    let mut reset_reason = None;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while std::time::Instant::now() < deadline {
+        if let Some(ev) = handle.try_recv_event() {
+            if let RuntimeEvent::SessionReset {
+                agent_id, reason, ..
+            } = ev
+            {
+                if agent_id == req.agent.id {
+                    reset_reason = Some(reason);
+                }
+            }
+            if matches!(ev, RuntimeEvent::StatusChanged { agent_id, status: AgentStatus::Idle, .. } if agent_id == req.agent.id)
+            {
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(reset_reason, Some(SessionResetReason::NewTask));
+    let args = read_args(&bin.join("agy.freshagy.args"));
+    assert!(
+        !args.iter().any(|a| a == "--conversation"),
+        "fresh agy task must not pass --conversation: {args:?}"
+    );
+    let prompt_arg = args
+        .windows(2)
+        .find(|w| w[0] == "-p")
+        .map(|w| w[1].as_str())
+        .unwrap_or("");
+    assert!(
+        prompt_arg.contains("[System Persona & Instructions]"),
+        "fresh agy task must include persona header: {prompt_arg}"
+    );
+    let stored = store
+        .load_all_agents()
+        .unwrap()
+        .into_iter()
+        .find(|a| a.id == req.agent.id)
+        .unwrap();
+    assert_eq!(stored.session_id.as_deref(), Some("conv-env"));
+}
+
+#[test]
+fn browser_preflight_failure_does_not_touch_last_active() {
+    use agent_lab::db::Store;
+    use agent_lab::model::{AgentUsageStats, BrowserAccess};
+    use agent_lab::runtime::browser::BrowserMcp;
+    use agent_lab::runtime::{spawn_runtime, RuntimeCommand};
+    use chrono::{Duration as ChronoDuration, Utc};
+
+    let _bin = fake_bin_dir();
+    let store = Store::open_in_memory().unwrap();
+    let mut req = request(Provider::Claude, scratch_dir("preflight-no-touch"));
+    req.agent.browser_access = BrowserAccess::Attach;
+    req.browser_mcp = Some(BrowserMcp {
+        host: "127.0.0.1".into(),
+        port: 1,
+        profile_dir: PathBuf::from("/tmp"),
+    });
+    store.upsert_lab(&req.lab).unwrap();
+    store.upsert_agent(&req.agent).unwrap();
+
+    let old_time = Utc::now() - ChronoDuration::seconds(600);
+    let mut stats = AgentUsageStats::empty(req.agent.id);
+    stats.total_turns = 1;
+    stats.last_context_tokens = 50_000;
+    stats.last_active = Some(old_time);
+    store.upsert_usage_stats(&stats).unwrap();
+
+    let mut handle = spawn_runtime(store.clone(), false);
+    handle.send(RuntimeCommand::SendPrompt {
+        req: Box::new(req.clone()),
+    });
+
+    let mut failed_cli_started = None;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while std::time::Instant::now() < deadline {
+        if let Some(RuntimeEvent::TurnFailed {
+            agent_id,
+            cli_started,
+            ..
+        }) = handle.try_recv_event()
+        {
+            if agent_id == req.agent.id {
+                failed_cli_started = Some(cli_started);
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(failed_cli_started, Some(false));
+
+    let after = store
+        .load_all_usage_stats()
+        .unwrap()
+        .into_iter()
+        .find(|s| s.agent_id == req.agent.id)
+        .unwrap();
+    assert_eq!(after.last_active, Some(old_time));
+}
+
+#[test]
+fn real_runner_tracks_cli_started_on_crash_timeout_and_spawn_failure() {
+    use agent_lab::db::Store;
+    use agent_lab::model::AgentUsageStats;
+    use agent_lab::runtime::{spawn_runtime, RuntimeCommand};
+    use chrono::{Duration as ChronoDuration, Utc};
+
+    let _bin = fake_bin_dir();
+    let store = Store::open_in_memory().unwrap();
+    let base_req = request(Provider::Claude, scratch_dir("cli-started-real"));
+    store.upsert_lab(&base_req.lab).unwrap();
+    store.upsert_agent(&base_req.agent).unwrap();
+    let mut handle = spawn_runtime(store.clone(), false);
+
+    let run_and_wait_failed = |handle: &mut agent_lab::runtime::RuntimeHandle, req: TurnRequest| {
+        let agent_id = req.agent.id;
+        handle.send(RuntimeCommand::SendPrompt { req: Box::new(req) });
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            if let Some(RuntimeEvent::TurnFailed {
+                agent_id: id,
+                cli_started,
+                ..
+            }) = handle.try_recv_event()
+            {
+                if id == agent_id {
+                    return cli_started;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("timed out waiting for TurnFailed");
+    };
+
+    let seed_old = |store: &Store, agent_id| {
+        let old = Utc::now() - ChronoDuration::seconds(600);
+        let mut stats = AgentUsageStats::empty(agent_id);
+        stats.total_turns = 1;
+        stats.last_context_tokens = 50_000;
+        stats.last_active = Some(old);
+        store.upsert_usage_stats(&stats).unwrap();
+        old
+    };
+
+    let old_crash = seed_old(&store, base_req.agent.id);
+    let mut crash_req = base_req.clone();
+    crash_req.turn_id = TurnId::fresh();
+    crash_req.prompt = "FAIL".into();
+    assert!(run_and_wait_failed(&mut handle, crash_req));
+    let after_crash = store
+        .load_all_usage_stats()
+        .unwrap()
+        .into_iter()
+        .find(|s| s.agent_id == base_req.agent.id)
+        .unwrap();
+    assert!(after_crash.last_active.is_some_and(|t| t > old_crash));
+    assert_eq!(after_crash.total_turns, 1);
+
+    let old_timeout = seed_old(&store, base_req.agent.id);
+    let mut timeout_req = base_req.clone();
+    timeout_req.turn_id = TurnId::fresh();
+    timeout_req.prompt = "SLOW".into();
+    timeout_req.timeout_secs = Some(1);
+    assert!(run_and_wait_failed(&mut handle, timeout_req));
+    let after_timeout = store
+        .load_all_usage_stats()
+        .unwrap()
+        .into_iter()
+        .find(|s| s.agent_id == base_req.agent.id)
+        .unwrap();
+    assert!(after_timeout.last_active.is_some_and(|t| t > old_timeout));
+    assert_eq!(after_timeout.total_turns, 1);
+
+    let old_spawn = seed_old(&store, base_req.agent.id);
+    let mut spawn_req = base_req.clone();
+    spawn_req.turn_id = TurnId::fresh();
+    spawn_req.lab.root_path = scratch_dir("spawn-fail-dir").join("does-not-exist");
+    spawn_req.prompt = "hi".into();
+    assert!(!run_and_wait_failed(&mut handle, spawn_req));
+    let after_spawn = store
+        .load_all_usage_stats()
+        .unwrap()
+        .into_iter()
+        .find(|s| s.agent_id == base_req.agent.id)
+        .unwrap();
+    assert_eq!(after_spawn.last_active, Some(old_spawn));
+    assert_eq!(after_spawn.total_turns, 1);
 }
 
 fn agent_that_compacts_forever(

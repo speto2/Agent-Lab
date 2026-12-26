@@ -429,6 +429,7 @@ impl Bench {
             agent_id: self.agent_id,
             turn_id: self.turn_id(),
             error: error.to_string(),
+            cli_started: true,
         });
         self.set_status(AgentStatus::Error(error.to_string()));
     }
@@ -903,6 +904,7 @@ fn send_never_replaces_a_turn_that_was_just_requested() {
             agent_id: b.agent_id,
             turn_id: b.turn_id(),
             error: "cancelled".to_string(),
+            cli_started: true,
         })
         .unwrap();
     b.app.drain_runtime_events();
@@ -962,6 +964,7 @@ fn stall_list_is_newest_first_and_explains_each_stall() {
         OverseerAction::SendTask {
             target: "Tester".to_string(),
             prompt: "go".to_string(),
+            session: None,
         },
         ActionStatus::Rejected("dispatch chain too deep (max 10)".to_string()),
     );
@@ -2735,4 +2738,221 @@ fn a_phone_can_pair_and_send_over_http() {
     assert!(again.starts_with("HTTP/1.1 409"), "got: {again}");
     let stranger = drive(&mut b.app, post(&path, "nope", r#"{"text":"hello"}"#));
     assert!(stranger.starts_with("HTTP/1.1 401"), "got: {stranger}");
+}
+
+#[test]
+fn fresh_task_dispatch_keeps_chat_posts_note_and_does_not_report_user_stop() {
+    use crate::model::{ChatMessage, MessageRole, TaskSession};
+    use crate::runtime::SessionResetReason;
+
+    let mut b = bench();
+    let worker = b.add_agent("Tester");
+    b.app.agents[0].kind = AgentKind::LabOverseer;
+    b.app.agents[1].session_id = Some("old-worker-sess".to_string());
+    let earlier = ChatMessage::new(worker, MessageRole::Assistant, "Previous work done.");
+    b.app.messages.entry(worker).or_default().push(earlier);
+
+    b.app.handle_overseer_reply(
+        b.agent_id,
+        "```agentlab-actions\n{\"action\":\"SendTask\",\"target\":\"Tester\",\"prompt\":\"new task\",\"session\":\"fresh\"}\n```",
+    );
+
+    let sent = b.sent();
+    let req = sent
+        .iter()
+        .find_map(|cmd| match cmd {
+            RuntimeCommand::SendPrompt { req } if req.agent.id == worker => Some(req.as_ref()),
+            _ => None,
+        })
+        .expect("worker turn should be dispatched");
+    assert_eq!(req.task_session, Some(TaskSession::Fresh));
+
+    let turn_id = req.turn_id;
+    b.events
+        .send(RuntimeEvent::SessionReset {
+            agent_id: worker,
+            turn_id,
+            reason: SessionResetReason::NewTask,
+        })
+        .unwrap();
+    b.app.drain_runtime_events();
+
+    let msgs = &b.app.messages[&worker];
+    assert!(
+        msgs.iter().any(|m| m.content == "Previous work done."),
+        "earlier chat messages must be kept"
+    );
+    assert!(
+        msgs.iter()
+            .any(|m| m.content == "New task: started a fresh session"),
+        "expected fresh-session note in chat: {msgs:?}"
+    );
+    assert!(
+        !msgs
+            .iter()
+            .any(|m| m.content.to_lowercase().contains("stopped by the user")),
+        "fresh dispatch must not report stopped by the user"
+    );
+    assert_eq!(b.app.agents[1].session_id, None);
+    assert!(!b.app.turn(worker).was_stopped());
+}
+
+#[test]
+fn turn_failed_touches_usage_only_when_cli_started() {
+    use crate::model::AgentUsageStats;
+
+    let mut b = bench();
+    let agent_id = b.agent_id;
+    let old_time = Utc::now() - chrono::Duration::seconds(600);
+    let mut stats = AgentUsageStats::empty(agent_id);
+    stats.total_turns = 2;
+    stats.last_context_tokens = 85_000;
+    stats.last_active = Some(old_time);
+    b.app.usage_stats.insert(agent_id, stats);
+
+    let t1 = TurnId::fresh();
+    b.app.begin_turn(agent_id, t1);
+    b.events
+        .send(RuntimeEvent::TurnFailed {
+            agent_id,
+            turn_id: t1,
+            error: "terminal open".to_string(),
+            cli_started: false,
+        })
+        .unwrap();
+    b.app.drain_runtime_events();
+    assert_eq!(
+        b.app.usage_stats[&agent_id].last_active,
+        Some(old_time),
+        "failure before CLI start must not update in-memory last_active"
+    );
+
+    let t2 = TurnId::fresh();
+    b.app.begin_turn(agent_id, t2);
+    b.events
+        .send(RuntimeEvent::TurnFailed {
+            agent_id,
+            turn_id: t2,
+            error: "timed out".to_string(),
+            cli_started: true,
+        })
+        .unwrap();
+    b.app.drain_runtime_events();
+    assert!(
+        b.app.usage_stats[&agent_id]
+            .last_active
+            .is_some_and(|t| t > old_time),
+        "failure after CLI start must update in-memory last_active"
+    );
+    assert_eq!(b.app.usage_stats[&agent_id].total_turns, 2);
+}
+
+#[test]
+fn user_approval_and_auto_watch_turns_never_request_fresh_session() {
+    use crate::overseer::watch::{WatchEvent, WatchKind};
+
+    let mut b = bench();
+    let worker = b.add_agent("Tester");
+    b.app.agents[0].kind = AgentKind::LabOverseer;
+    b.app.auto_watch_default = true;
+
+    b.app
+        .send_prompt_to_agent(worker, "user prompt".to_string());
+    let sent = b.sent();
+    let user_req = sent
+        .iter()
+        .find_map(|c| match c {
+            RuntimeCommand::SendPrompt { req } if req.agent.id == worker => Some(req.as_ref()),
+            _ => None,
+        })
+        .expect("user prompt dispatched");
+    assert_eq!(user_req.task_session, None);
+
+    b.app.statuses.insert(
+        worker,
+        AgentStatus::NeedsApproval {
+            reason: "needs shell".to_string(),
+            pending_prompt: "run it".to_string(),
+        },
+    );
+    b.app.dispatch_guard.take_origin(worker);
+    b.app.approve_once(worker);
+    let sent = b.sent();
+    let approval_req = sent
+        .iter()
+        .find_map(|c| match c {
+            RuntimeCommand::SendPrompt { req } if req.agent.id == worker => Some(req.as_ref()),
+            _ => None,
+        })
+        .expect("approval turn dispatched");
+    assert_eq!(approval_req.task_session, None);
+
+    let lab_id = b.app.labs[0].id;
+    let now = Instant::now();
+    b.app.auto_watch.record(
+        lab_id,
+        WatchEvent {
+            agent_id: worker,
+            agent_name: "Tester".to_string(),
+            kind: WatchKind::WorkerReport("done".to_string()),
+            depth: 1,
+        },
+        now,
+    );
+    b.app.poll_auto_watch(now + Duration::from_secs(60));
+    let sent = b.sent();
+    let watch_req = sent
+        .iter()
+        .find_map(|c| match c {
+            RuntimeCommand::SendPrompt { req } if req.agent.id == b.agent_id => Some(req.as_ref()),
+            _ => None,
+        })
+        .expect("auto-watch turn dispatched");
+    assert_eq!(watch_req.task_session, None);
+}
+
+#[test]
+fn replaced_turn_failure_touches_usage_only_when_cli_started() {
+    use crate::model::AgentUsageStats;
+
+    let mut b = bench();
+    let agent_id = b.agent_id;
+    let t1 = TurnId::fresh();
+    let t2 = TurnId::fresh();
+    b.app.begin_turn(agent_id, t1);
+    b.app.begin_turn(agent_id, t2);
+
+    let old_time = Utc::now() - chrono::Duration::seconds(600);
+    let mut stats = AgentUsageStats::empty(agent_id);
+    stats.total_turns = 3;
+    stats.last_active = Some(old_time);
+    b.app.usage_stats.insert(agent_id, stats);
+
+    b.events
+        .send(RuntimeEvent::TurnFailed {
+            agent_id,
+            turn_id: t1,
+            error: "refused".to_string(),
+            cli_started: false,
+        })
+        .unwrap();
+    b.app.drain_runtime_events();
+    assert_eq!(b.app.usage_stats[&agent_id].last_active, Some(old_time));
+
+    b.events
+        .send(RuntimeEvent::TurnFailed {
+            agent_id,
+            turn_id: t1,
+            error: "cancelled".to_string(),
+            cli_started: true,
+        })
+        .unwrap();
+    b.app.drain_runtime_events();
+    assert!(
+        b.app.usage_stats[&agent_id]
+            .last_active
+            .is_some_and(|t| t > old_time),
+        "replaced turn failure after CLI start must update in-memory last_active"
+    );
+    assert_eq!(b.app.usage_stats[&agent_id].total_turns, 3);
 }

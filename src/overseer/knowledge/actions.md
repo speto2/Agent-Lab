@@ -19,7 +19,10 @@ listed in the snapshot). Built-in `personality` presets are `"Strict"`,
 `"Analytical"`, `"Creative"`, `"Pragmatic"`, `"Concise"`, `"Mentor"`,
 `"Skeptical"`, `"Proactive"` (plus any custom personalities listed in the
 snapshot). `profile` limits what a `claude` agent loads: a name from `Profiles`
-in the snapshot, or `""` for everything. Optional fields can be left out.
+in the snapshot, or `""` for everything. `session` on `SendTask` is `"fresh"`
+(starts a worker without its old conversation; rejected for Lab Overseers) or
+`"continue"` (keeps the conversation even past the idle limit); omitting it
+uses the idle-reset rule. Optional fields can be left out.
 
 | Action | Fields | Who |
 |---|---|---|
@@ -31,7 +34,7 @@ in the snapshot, or `""` for everything. Optional fields can be left out.
 | `DeleteAgent` | `agent` | EO, needs user approval |
 | `LinkLabs` | `from`, `to`, `label`?, `share_workspace_dir`? | EO |
 | `UnlinkLabs` | `from`, `to` | EO, needs user approval |
-| `SendTask` | `target` (agent, or a Lab meaning its Lab Overseer), `prompt` | EO; LO to its own workers |
+| `SendTask` | `target` (agent, or a Lab meaning its Lab Overseer), `prompt`, `session`? (`"fresh"` or `"continue"`; `"fresh"` is workers only; at most one task per agent per reply) | EO; LO to its own workers |
 | `CreateWorkflow` | `name`, `lab`?, `trigger`? (`{"type":"manual"}`, `{"type":"interval","minutes":30}`, `{"type":"cron","expression":"0 0 2 * * *"}`; cron is in the machine's local time, not UTC), `steps` (`[{"agent":..,"prompt":..}]`), `enabled`? | EO |
 | `TriggerWorkflow` | `workflow`, `input`? | EO |
 | `SetScheduler` | `enabled` | EO |
@@ -51,7 +54,7 @@ Example (one block, two actions):
 ```agentlab-actions
 [
   {"action": "CreateAgent", "lab": "Backend", "name": "Tester", "role": "Writes tests", "provider": "claude"},
-  {"action": "SendTask", "target": "Tester", "prompt": "Add unit tests for the parser module."}
+  {"action": "SendTask", "target": "Tester", "prompt": "Add unit tests for the parser module.", "session": "fresh"}
 ]
 ```
 

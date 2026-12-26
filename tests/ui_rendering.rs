@@ -591,6 +591,7 @@ fn runtime_events_are_attributed_to_their_agent() {
         agent_id: id,
         turn_id,
         error: "cancelled".to_string(),
+        cli_started: false,
     };
     assert_eq!(runtime_event_agent(&ev), Some(id));
     let sub = RuntimeEvent::SubAgentSpawned {

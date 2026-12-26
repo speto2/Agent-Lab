@@ -615,3 +615,38 @@ async fn workflow_steps_carry_the_limits_of_each_agents_profile() {
         ]
     );
 }
+
+#[tokio::test]
+async fn workflow_steps_never_request_fresh_session() {
+    use std::sync::Mutex;
+
+    let store = Store::open_in_memory().unwrap();
+    let lab = Lab::new("Lab", PathBuf::from("/tmp"), [0.0, 0.0]);
+    let agent = AgentConfig::new(lab.id, "Worker", "Eng", Provider::Claude);
+    store.upsert_lab(&lab).unwrap();
+    store.upsert_agent(&agent).unwrap();
+
+    let mut wf = Workflow::new("NoFresh");
+    wf.steps.push(WorkflowStep::new(1, agent.id, "step 1"));
+    wf.steps.push(WorkflowStep::new(2, agent.id, "step 2"));
+    store.upsert_workflow(&wf).unwrap();
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = seen.clone();
+    let executor = FnExecutor(move |req: &TurnRequest| {
+        log.lock().unwrap().push(req.task_session);
+        Ok("ok".to_string())
+    });
+    let (tx, _rx) = mpsc::unbounded_channel();
+    execute_workflow(
+        wf,
+        String::new(),
+        "Test".to_string(),
+        store,
+        Arc::new(executor),
+        tx,
+    )
+    .await;
+
+    assert_eq!(*seen.lock().unwrap(), [None, None]);
+}

@@ -43,16 +43,21 @@ impl AgentLabApp {
                     }
                 }
                 RuntimeEvent::SessionReset {
-                    agent_id,
-                    idle_secs,
-                    ..
+                    agent_id, reason, ..
                 } => {
                     if let Some(a) = self.agents.iter_mut().find(|a| a.id == agent_id) {
                         a.session_id = None;
                     }
                     self.set_agy_persona_pending(agent_id, false);
-                    let mins = (idle_secs / 60).max(1);
-                    let note = format!("Session auto-reset after {mins} min idle");
+                    let note = match reason {
+                        crate::runtime::SessionResetReason::Idle { secs } => {
+                            let mins = (secs / 60).max(1);
+                            format!("Session auto-reset after {mins} min idle")
+                        }
+                        crate::runtime::SessionResetReason::NewTask => {
+                            "New task: started a fresh session".to_string()
+                        }
+                    };
                     self.push_system_message(agent_id, note.clone());
                     self.push_activity(agent_id, "RESET", note, None);
                 }
@@ -326,8 +331,14 @@ impl AgentLabApp {
                     );
                 }
                 RuntimeEvent::TurnFailed {
-                    agent_id, error, ..
+                    agent_id,
+                    error,
+                    cli_started,
+                    ..
                 } => {
+                    if cli_started {
+                        self.touch_usage(agent_id);
+                    }
                     self.in_flight_browser_tools.remove(&agent_id);
                     self.reply_offsets.remove(&agent_id);
                     let origin = self.dispatch_guard.take_origin(agent_id);
@@ -628,6 +639,13 @@ impl AgentLabApp {
             .entry(agent_id)
             .or_insert_with(|| AgentUsageStats::empty(agent_id))
             .record_turn(usage, duration_secs);
+    }
+
+    pub(super) fn touch_usage(&mut self, agent_id: Uuid) {
+        self.usage_stats
+            .entry(agent_id)
+            .or_insert_with(|| AgentUsageStats::empty(agent_id))
+            .touch();
     }
 
     pub(super) fn record_compaction(&mut self, agent_id: Uuid, after: Option<u64>) {
