@@ -183,18 +183,20 @@ impl AgentLabApp {
     /// Reports terminals that exited since the last frame: unblocks headless
     /// turns and notes in the chat that terminal turns are not shown there.
     pub(super) fn poll_terminal_exits(&mut self) {
-        let newly_exited: Vec<Uuid> = self
+        let newly_exited: Vec<(Uuid, Option<u32>)> = self
             .terminals
             .iter()
             .filter(|(id, t)| t.has_exited() && !self.terminal_exit_seen.contains(id))
-            .map(|(id, _)| *id)
+            .map(|(id, t)| (*id, (!t.child_exited()).then(|| t.child_pid())))
             .collect();
-        for agent_id in newly_exited {
+        for (agent_id, wait_pid) in newly_exited {
             self.terminal_exit_seen.insert(agent_id);
             self.runtime.send(RuntimeCommand::SetTerminalActive {
                 agent_id,
                 active: false,
             });
+            self.runtime
+                .send(RuntimeCommand::CleanupAgyProfile { agent_id, wait_pid });
             self.push_activity(
                 agent_id,
                 "TERMINAL",
@@ -207,15 +209,16 @@ impl AgentLabApp {
                  but are not shown in this chat."
                     .to_string(),
             );
-            self.maybe_cleanup_agy_profile_dir(agent_id);
         }
     }
 
     /// Kills (if needed) and drops the agent's terminal session.
     pub(super) fn close_terminal(&mut self, agent_id: Uuid) {
-        let mut was_live = false;
+        let mut wait_pid = None;
         if let Some(term) = self.terminals.remove(&agent_id) {
-            was_live = !term.has_exited();
+            if !term.child_exited() {
+                wait_pid = Some(term.child_pid());
+            }
             term.kill();
             if !self.terminal_exit_seen.contains(&agent_id) {
                 self.runtime.send(RuntimeCommand::SetTerminalActive {
@@ -225,8 +228,7 @@ impl AgentLabApp {
             }
         }
         self.terminal_exit_seen.remove(&agent_id);
-        if !was_live {
-            self.maybe_cleanup_agy_profile_dir(agent_id);
-        }
+        self.runtime
+            .send(RuntimeCommand::CleanupAgyProfile { agent_id, wait_pid });
     }
 }

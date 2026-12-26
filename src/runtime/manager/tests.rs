@@ -64,6 +64,7 @@ fn bench() -> Bench {
             auto_compact_tokens: 0,
         }),
         compact_cooldowns: Mutex::new(HashMap::new()),
+        agy_profile_root: PathBuf::from("/tmp/manager-test-agy-profiles"),
     };
     let request = TurnRequest {
         turn_id: TurnId::default(),
@@ -231,6 +232,7 @@ fn bench_with_launcher(
             auto_compact_tokens: 0,
         }),
         compact_cooldowns: Mutex::new(HashMap::new()),
+        agy_profile_root: PathBuf::from("/tmp/manager-test-agy-profiles"),
     };
     let request = TurnRequest {
         turn_id: TurnId::default(),
@@ -601,6 +603,7 @@ fn touch_usage_stats_skips_save_when_load_fails() {
         terminal_agents: Mutex::new(HashSet::new()),
         session_policy: Mutex::new(SessionPolicy::default()),
         compact_cooldowns: Mutex::new(HashMap::new()),
+        agy_profile_root: PathBuf::from("/tmp/manager-test-agy-profiles"),
     };
     runner.touch_usage_stats(agent.id);
 
@@ -659,6 +662,7 @@ async fn completed_turn_skips_usage_save_on_load_failure_and_still_completes() {
             auto_compact_tokens: 0,
         }),
         compact_cooldowns: Mutex::new(HashMap::new()),
+        agy_profile_root: PathBuf::from("/tmp/manager-test-agy-profiles"),
     });
 
     let turn_id = TurnId::fresh();
@@ -719,4 +723,254 @@ async fn completed_turn_skips_usage_save_on_load_failure_and_still_completes() {
     assert_eq!(output_tokens, 450);
     assert_eq!(total_turns, 7);
     assert_eq!(last_context_tokens, 12_345);
+}
+
+#[tokio::test]
+async fn mid_turn_switch_to_full_keeps_profile_dir_during_auto_compact_and_cleans_up_after() {
+    let dir = std::env::temp_dir().join(format!("agent-lab-compact-clean-{}", Uuid::new_v4()));
+    let profile_root = dir.join("agy-profiles");
+    std::fs::create_dir_all(&profile_root).unwrap();
+
+    let store = Store::open_in_memory().unwrap();
+    let profile = crate::model::CapabilityProfile::new("Lean");
+    store.upsert_capability_profile(&profile).unwrap();
+    let lab = Lab::new("Lab", dir.clone(), [0.0, 0.0]);
+    store.upsert_lab(&lab).unwrap();
+    let mut agent = AgentConfig::new(lab.id, "Worker", "Eng", Provider::Agy);
+    agent.capability_profile_id = Some(profile.id.clone());
+    store.upsert_agent(&agent).unwrap();
+
+    let profile_dir = profile_root.join(agent.id.to_string());
+    let (started_tx, mut started_rx) = mpsc::unbounded_channel::<(String, oneshot::Sender<()>)>();
+    let root_for_cli = profile_root.clone();
+    let launcher: CliLauncher = Box::new(move |req, _events, _cancel_rx, cli_started| {
+        cli_started.store(true, Ordering::Release);
+        let prompt = req.prompt.clone();
+        let agent_id = req.agent.id;
+        let pdir = root_for_cli.join(agent_id.to_string());
+        std::fs::create_dir_all(pdir.join(".agents")).unwrap();
+        let (exit_tx, exit_rx) = oneshot::channel();
+        let _ = started_tx.send((prompt.clone(), exit_tx));
+        Box::pin(async move {
+            let _ = exit_rx.await;
+            Ok(TurnOutcome {
+                session_id: Some("conv-compact-1".to_string()),
+                final_text: "ok".to_string(),
+                usage: TurnUsage {
+                    context_tokens: if prompt == "/compact" { 50 } else { 200 },
+                    ..TurnUsage::default()
+                },
+                duration_secs: 0.1,
+                permission_blocked: None,
+            })
+        })
+    });
+
+    let (event_tx, mut events) = mpsc::unbounded_channel();
+    let runner = Arc::new(TurnRunner {
+        launch_cli: launcher,
+        store: store.clone(),
+        event_tx,
+        repaint_ctx: Arc::new(Mutex::new(None)),
+        slots: Arc::new(TurnSlots::default()),
+        terminal_agents: Mutex::new(HashSet::new()),
+        session_policy: Mutex::new(SessionPolicy {
+            idle_reset_secs: 0,
+            min_context_tokens: 0,
+            auto_compact_tokens: 100,
+        }),
+        compact_cooldowns: Mutex::new(HashMap::new()),
+        agy_profile_root: profile_root,
+    });
+
+    let req = TurnRequest {
+        turn_id: TurnId::fresh(),
+        agent: agent.clone(),
+        lab,
+        linked_dirs: Vec::new(),
+        prompt: "go".to_string(),
+        user_prompt: "go".to_string(),
+        permission_override: None,
+        timeout_secs: None,
+        is_workflow: false,
+        behavior_reminder: None,
+        worker_reminder: None,
+        raw_prompt: false,
+        force_system_prompt: false,
+        auto_compact_window: None,
+        browser_mcp: None,
+        capability_limits: Some(crate::model::CapabilityLimits {
+            plugins: ["ponytail"].into_iter().map(String::from).collect(),
+            ..crate::model::CapabilityLimits::default()
+        }),
+        agy_profile_dir: None,
+        task_session: None,
+    };
+
+    let runner_task = runner.clone();
+    let handle = tokio::spawn(async move { runner_task.run_turn(req).await });
+
+    let (first_prompt, first_exit) = timeout(Duration::from_secs(5), started_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first_prompt, "go");
+    assert!(profile_dir.exists());
+
+    let mut full_agent = agent.clone();
+    full_agent.capability_profile_id = None;
+    store.upsert_agent(&full_agent).unwrap();
+    runner.try_cleanup_agy_profile(agent.id);
+    assert!(profile_dir.exists());
+
+    first_exit.send(()).unwrap();
+
+    let (compact_prompt, compact_exit) = timeout(Duration::from_secs(5), started_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(compact_prompt, "/compact");
+    assert!(
+        std::iter::from_fn(|| events.try_recv().ok())
+            .any(|ev| matches!(ev, RuntimeEvent::TurnCompleted { .. })),
+        "TurnCompleted should have fired before compact"
+    );
+    runner.try_cleanup_agy_profile(agent.id);
+    assert!(
+        profile_dir.exists(),
+        "profile folder must not be deleted while auto-compact is running"
+    );
+
+    compact_exit.send(()).unwrap();
+    handle.await.unwrap().expect("turn ok");
+    assert!(
+        !profile_dir.exists(),
+        "profile folder must be removed once auto-compact finishes and slot is free"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn consecutive_workflow_steps_on_one_agent_keep_step_twos_profile_dir() {
+    use crate::model::{Workflow, WorkflowStep};
+
+    let dir = std::env::temp_dir().join(format!("agent-lab-wf-clean-{}", Uuid::new_v4()));
+    let profile_root = dir.join("agy-profiles");
+    std::fs::create_dir_all(&profile_root).unwrap();
+
+    let store = Store::open_in_memory().unwrap();
+    let profile = crate::model::CapabilityProfile::new("Lean");
+    store.upsert_capability_profile(&profile).unwrap();
+    let lab = Lab::new("Lab", dir.clone(), [0.0, 0.0]);
+    store.upsert_lab(&lab).unwrap();
+    let mut agent = AgentConfig::new(lab.id, "Worker", "Eng", Provider::Agy);
+    agent.capability_profile_id = Some(profile.id.clone());
+    store.upsert_agent(&agent).unwrap();
+
+    let mut wf = Workflow::new("Two-step");
+    wf.enabled = true;
+    wf.steps = vec![
+        WorkflowStep::new(0, agent.id, "step-1"),
+        WorkflowStep::new(1, agent.id, "step-2"),
+    ];
+    store.upsert_workflow(&wf).unwrap();
+
+    let profile_dir = profile_root.join(agent.id.to_string());
+    let (started_tx, mut started_rx) = mpsc::unbounded_channel::<(String, oneshot::Sender<()>)>();
+    let root_for_cli = profile_root.clone();
+    let launcher: CliLauncher = Box::new(move |req, _events, _cancel_rx, cli_started| {
+        cli_started.store(true, Ordering::Release);
+        let prompt = req.prompt.clone();
+        let pdir = root_for_cli.join(req.agent.id.to_string());
+        std::fs::create_dir_all(pdir.join(".agents")).unwrap();
+        std::fs::write(pdir.join("marker.txt"), &prompt).unwrap();
+        let (exit_tx, exit_rx) = oneshot::channel();
+        let _ = started_tx.send((prompt, exit_tx));
+        Box::pin(async move {
+            let _ = exit_rx.await;
+            Ok(TurnOutcome {
+                session_id: Some("conv-wf-1".to_string()),
+                final_text: "step done".to_string(),
+                usage: TurnUsage::default(),
+                duration_secs: 0.1,
+                permission_blocked: None,
+            })
+        })
+    });
+
+    let (event_tx, _events) = mpsc::unbounded_channel();
+    let runner = Arc::new(TurnRunner {
+        launch_cli: launcher,
+        store: store.clone(),
+        event_tx: event_tx.clone(),
+        repaint_ctx: Arc::new(Mutex::new(None)),
+        slots: Arc::new(TurnSlots::default()),
+        terminal_agents: Mutex::new(HashSet::new()),
+        session_policy: Mutex::new(SessionPolicy::default()),
+        compact_cooldowns: Mutex::new(HashMap::new()),
+        agy_profile_root: profile_root,
+    });
+
+    let wf_task = tokio::spawn(execute_workflow(
+        wf,
+        String::new(),
+        "Manual".to_string(),
+        store.clone(),
+        runner.clone(),
+        event_tx,
+    ));
+
+    let (p1, exit1) = timeout(Duration::from_secs(5), started_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(p1.contains("step-1"), "{p1}");
+    exit1.send(()).unwrap();
+
+    let (p2, exit2) = timeout(Duration::from_secs(5), started_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(p2.contains("step-2"), "{p2}");
+
+    let mut full_agent = agent.clone();
+    full_agent.capability_profile_id = None;
+    store.upsert_agent(&full_agent).unwrap();
+    runner.try_cleanup_agy_profile(agent.id);
+    assert!(
+        profile_dir.join("marker.txt").is_file(),
+        "Step 2's profile folder must not be deleted while Step 2 is running"
+    );
+
+    exit2.send(()).unwrap();
+    wf_task.await.unwrap();
+    assert!(!profile_dir.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn cleanup_with_wait_pid_waits_until_process_exits() {
+    let dir = std::env::temp_dir().join(format!("agent-lab-wait-pid-{}", Uuid::new_v4()));
+    let profile_root = dir.join("agy-profiles");
+    let store = Store::open_in_memory().unwrap();
+    let lab = Lab::new("Lab", dir.clone(), [0.0, 0.0]);
+    store.upsert_lab(&lab).unwrap();
+    let agent = AgentConfig::new(lab.id, "Worker", "Eng", Provider::Agy);
+    store.upsert_agent(&agent).unwrap();
+
+    let profile_dir = profile_root.join(agent.id.to_string());
+    std::fs::create_dir_all(profile_dir.join(".agents")).unwrap();
+
+    let mut child = std::process::Command::new("sleep")
+        .arg("0.2")
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    assert!(pid_is_alive(pid));
+    let exited = wait_for_pid_exit(pid, Duration::from_secs(5)).await;
+    let _ = child.wait();
+    assert!(exited);
+    assert!(!pid_is_alive(pid));
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

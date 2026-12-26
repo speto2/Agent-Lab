@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use tokio::sync::{oneshot, Mutex as AsyncMutex, OwnedMutexGuard};
 use uuid::Uuid;
@@ -13,6 +14,7 @@ struct AgentSlot {
     cancelled_through: TurnId,
     session_reset_through: TurnId,
     cli: Arc<AsyncMutex<()>>,
+    queued: Arc<AtomicUsize>,
 }
 
 impl AgentSlot {
@@ -31,16 +33,24 @@ impl AgentSlot {
 }
 
 pub(crate) struct TurnTicket {
-    cancel_rx: oneshot::Receiver<()>,
+    cancel_rx: Option<oneshot::Receiver<()>>,
     cli: Arc<AsyncMutex<()>>,
+    queued: Arc<AtomicUsize>,
     pub(crate) replaces_running: bool,
 }
 
+impl Drop for TurnTicket {
+    fn drop(&mut self) {
+        self.queued.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 impl TurnTicket {
-    pub(crate) async fn wait_for_cli(self) -> Option<(oneshot::Receiver<()>, OwnedMutexGuard<()>)> {
-        let Self {
-            mut cancel_rx, cli, ..
-        } = self;
+    pub(crate) async fn wait_for_cli(
+        mut self,
+    ) -> Option<(oneshot::Receiver<()>, OwnedMutexGuard<()>)> {
+        let mut cancel_rx = self.cancel_rx.take()?;
+        let cli = self.cli.clone();
         tokio::select! {
             biased;
             _ = &mut cancel_rx => None,
@@ -67,11 +77,33 @@ impl TurnSlots {
         }
         slot.newest = turn_id;
         let replaces_running = slot.cli.try_lock().is_err();
+        slot.queued.fetch_add(1, Ordering::AcqRel);
         Some(TurnTicket {
-            cancel_rx: slot.arm(),
+            cancel_rx: Some(slot.arm()),
             replaces_running,
             cli: slot.cli.clone(),
+            queued: slot.queued.clone(),
         })
+    }
+
+    pub(crate) fn has_pending_turn(&self, agent_id: Uuid, turn_id: TurnId) -> bool {
+        let agents = self.lock();
+        agents
+            .get(&agent_id)
+            .is_some_and(|s| s.newest > turn_id && s.newest > s.cancelled_through)
+    }
+
+    pub(crate) fn try_lock_cli(&self, agent_id: Uuid) -> Option<OwnedMutexGuard<()>> {
+        let (cli, queued) = {
+            let mut agents = self.lock();
+            let slot = agents.entry(agent_id).or_default();
+            (slot.cli.clone(), slot.queued.clone())
+        };
+        let guard = cli.try_lock_owned().ok()?;
+        if queued.load(Ordering::Acquire) > 0 {
+            return None;
+        }
+        Some(guard)
     }
 
     pub(crate) fn rearm(&self, agent_id: Uuid, turn_id: TurnId) -> Option<oneshot::Receiver<()>> {
@@ -132,7 +164,7 @@ mod tests {
         let mut running = slots.register(agent, newer).unwrap();
 
         assert!(slots.register(agent, older).is_none());
-        assert!(!is_cancelled(&mut running.cancel_rx));
+        assert!(!is_cancelled(running.cancel_rx.as_mut().unwrap()));
         assert!(slots.register(Uuid::new_v4(), older).is_some());
     }
 
@@ -142,8 +174,8 @@ mod tests {
         let mut first = slots.register(agent, TurnId::fresh()).unwrap();
         let mut second = slots.register(agent, TurnId::fresh()).unwrap();
 
-        assert!(is_cancelled(&mut first.cancel_rx));
-        assert!(!is_cancelled(&mut second.cancel_rx));
+        assert!(is_cancelled(first.cancel_rx.as_mut().unwrap()));
+        assert!(!is_cancelled(second.cancel_rx.as_mut().unwrap()));
     }
 
     #[test]
@@ -154,12 +186,12 @@ mod tests {
         let queued = TurnId::fresh();
         slots.cancel(agent, TurnId::fresh());
 
-        assert!(is_cancelled(&mut ticket.cancel_rx));
+        assert!(is_cancelled(ticket.cancel_rx.as_mut().unwrap()));
         assert!(slots.rearm(agent, running).is_none());
         assert!(slots.register(agent, queued).is_none());
         let mut later = slots.register(agent, TurnId::fresh()).unwrap();
         slots.cancel(agent, queued);
-        assert!(!is_cancelled(&mut later.cancel_rx));
+        assert!(!is_cancelled(later.cancel_rx.as_mut().unwrap()));
     }
 
     #[tokio::test]

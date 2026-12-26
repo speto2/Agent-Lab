@@ -48,6 +48,7 @@ impl Dimensions for GridSize {
 #[derive(Default)]
 struct Shared {
     exited: AtomicBool,
+    child_exited: AtomicBool,
     exit_code: Mutex<Option<i32>>,
     title: Mutex<Option<String>>,
     /// Set once the event loop exists, so terminal replies (`PtyWrite`) can be
@@ -87,9 +88,11 @@ impl EventListener for EventProxy {
                 if let Ok(mut g) = self.shared.exit_code.lock() {
                     *g = status.code();
                 }
+                self.shared.child_exited.store(true, Ordering::SeqCst);
                 self.shared.exited.store(true, Ordering::SeqCst);
             }
             Event::Exit => {
+                self.shared.child_exited.store(true, Ordering::SeqCst);
                 self.shared.exited.store(true, Ordering::SeqCst);
             }
             // Clipboard, color and size queries are not supported; the CLIs
@@ -105,6 +108,7 @@ pub struct TerminalSession {
     term: Arc<FairMutex<Term<EventProxy>>>,
     sender: EventLoopSender,
     shared: Arc<Shared>,
+    child_pid: u32,
     size: GridSize,
     cell_px: (u16, u16),
     _pty_user_side: OwnedFd,
@@ -147,6 +151,7 @@ impl TerminalSession {
         let cell_px = (8, 16);
         let (pty, pty_user_side) = open_pty(&options, window_size(size, cell_px))
             .map_err(|e| format!("Failed to open terminal for `{program}`: {e}"))?;
+        let child_pid = pty.child().id();
 
         let shared = Arc::new(Shared::default());
         let proxy = EventProxy {
@@ -176,6 +181,7 @@ impl TerminalSession {
             term,
             sender,
             shared,
+            child_pid,
             size,
             cell_px,
             _pty_user_side: pty_user_side,
@@ -215,6 +221,14 @@ impl TerminalSession {
 
     pub fn has_exited(&self) -> bool {
         self.shared.exited.load(Ordering::SeqCst)
+    }
+
+    pub fn child_exited(&self) -> bool {
+        self.shared.child_exited.load(Ordering::SeqCst)
+    }
+
+    pub fn child_pid(&self) -> u32 {
+        self.child_pid
     }
 
     pub fn exit_code(&self) -> Option<i32> {

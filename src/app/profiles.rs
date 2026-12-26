@@ -128,7 +128,7 @@ impl AgentLabApp {
     }
 
     pub(super) fn maybe_cleanup_agy_profile_dir(&self, agent_id: Uuid) {
-        if self.turn_is_running(agent_id) || self.terminal_live(agent_id) {
+        if self.terminal_live(agent_id) {
             return;
         }
         let needs_cleanup = self
@@ -139,7 +139,10 @@ impl AgentLabApp {
                 a.provider != crate::model::Provider::Agy || a.capability_profile_id.is_none()
             });
         if needs_cleanup {
-            crate::runtime::capabilities::remove_agy_profile_dir(&self.agy_profile_root, agent_id);
+            self.runtime.send(RuntimeCommand::CleanupAgyProfile {
+                agent_id,
+                wait_pid: None,
+            });
         }
     }
 
@@ -624,7 +627,7 @@ mod tests {
     }
 
     #[test]
-    fn deleting_a_running_agent_waits_until_cancelled_turn_ends_before_removing_profile_dir() {
+    fn deleting_a_running_agent_requests_runtime_cleanup_and_does_not_delete_directly() {
         let dir = std::env::temp_dir().join(format!("agent-lab-cancel-del-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let store = Store::open_in_memory().unwrap();
@@ -633,15 +636,30 @@ mod tests {
         let agent = AgentConfig::new(lab.id, "Worker", "Eng", Provider::Agy);
         store.upsert_agent(&agent).unwrap();
 
-        let (runtime, events, _commands) = RuntimeHandle::for_test_with_commands();
+        let (runtime, events, mut commands) = RuntimeHandle::for_test_with_commands();
         let mut app = AgentLabApp::new(store, runtime, false, dir.join("overseer"));
         let profile_dir = app.agy_profile_root.join(agent.id.to_string());
         std::fs::create_dir_all(profile_dir.join(".agents")).unwrap();
 
         app.send_prompt_to_agent(agent.id, "go".to_string());
         assert!(app.turn_is_running(agent.id));
+        while commands.try_recv().is_ok() {}
         app.forget_agent(agent.id);
         assert!(profile_dir.exists());
+
+        let mut saw_cleanup = false;
+        while let Ok(cmd) = commands.try_recv() {
+            if matches!(
+                cmd,
+                RuntimeCommand::CleanupAgyProfile {
+                    agent_id,
+                    wait_pid: None
+                } if agent_id == agent.id
+            ) {
+                saw_cleanup = true;
+            }
+        }
+        assert!(saw_cleanup);
 
         events
             .send(RuntimeEvent::TurnFailed {
@@ -652,7 +670,7 @@ mod tests {
             })
             .unwrap();
         app.drain_runtime_events();
-        assert!(!profile_dir.exists());
+        assert!(profile_dir.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -720,7 +738,7 @@ mod tests {
     }
 
     #[test]
-    fn deleting_agent_with_live_terminal_skips_profile_dir_removal_until_sweep() {
+    fn deleting_agent_with_live_terminal_waits_for_terminal_pid_before_cleanup() {
         let dir = std::env::temp_dir().join(format!("agent-lab-live-term-del-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let store = Store::open_in_memory().unwrap();
@@ -729,7 +747,7 @@ mod tests {
         let agent = AgentConfig::new(lab.id, "Worker", "Eng", Provider::Agy);
         store.upsert_agent(&agent).unwrap();
 
-        let (runtime, _events, _commands) = RuntimeHandle::for_test_with_commands();
+        let (runtime, _events, mut commands) = RuntimeHandle::for_test_with_commands();
         let mut app = AgentLabApp::new(store, runtime, false, dir.join("overseer"));
         let profile_dir = app.agy_profile_root.join(agent.id.to_string());
         std::fs::create_dir_all(profile_dir.join(".agents")).unwrap();
@@ -742,10 +760,25 @@ mod tests {
             egui::Context::default(),
         )
         .unwrap();
+        let pid = terminal.child_pid();
         app.terminals.insert(agent.id, terminal);
+        while commands.try_recv().is_ok() {}
 
         app.forget_agent(agent.id);
         assert!(profile_dir.exists());
+        let mut saw_wait = false;
+        while let Ok(cmd) = commands.try_recv() {
+            if matches!(
+                cmd,
+                RuntimeCommand::CleanupAgyProfile {
+                    agent_id,
+                    wait_pid: Some(p)
+                } if agent_id == agent.id && p == pid
+            ) {
+                saw_wait = true;
+            }
+        }
+        assert!(saw_wait);
 
         crate::runtime::capabilities::sweep_agy_profile_dirs(
             &app.agy_profile_root,
@@ -827,56 +860,32 @@ mod tests {
     }
 
     #[test]
-    fn switching_to_full_mid_turn_or_terminal_cleans_up_when_not_in_use() {
-        let dir = std::env::temp_dir().join(format!("agent-lab-full-cleanup-{}", Uuid::new_v4()));
+    fn stop_terminal_and_reset_session_wait_for_child_pid_before_cleanup() {
+        let dir = std::env::temp_dir().join(format!("agent-lab-term-cleanup-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let store = Store::open_in_memory().unwrap();
-        let profile = CapabilityProfile::new("Lean");
-        store.upsert_capability_profile(&profile).unwrap();
         let lab = Lab::new("Lab", dir.clone(), [0.0, 0.0]);
         store.upsert_lab(&lab).unwrap();
-        let mut agent = AgentConfig::new(lab.id, "Worker", "Eng", Provider::Agy);
-        agent.capability_profile_id = Some(profile.id.clone());
+        let agent = AgentConfig::new(lab.id, "Worker", "Eng", Provider::Agy);
         store.upsert_agent(&agent).unwrap();
 
-        let (runtime, events, _commands) = RuntimeHandle::for_test_with_commands();
+        let (runtime, _events, mut commands) = RuntimeHandle::for_test_with_commands();
         let mut app = AgentLabApp::new(store, runtime, false, dir.join("overseer"));
         let profile_dir = app.agy_profile_root.join(agent.id.to_string());
-
         std::fs::create_dir_all(profile_dir.join(".agents")).unwrap();
-        app.send_prompt_to_agent(agent.id, "go".to_string());
-        app.agents[0].capability_profile_id = None;
-        app.maybe_cleanup_agy_profile_dir(agent.id);
-        assert!(profile_dir.exists());
-        events
-            .send(RuntimeEvent::TurnCompleted {
-                agent_id: agent.id,
-                turn_id: app.turn(agent.id).id,
-                final_text: "ok".to_string(),
-                usage: crate::model::TurnUsage::default(),
-                duration_secs: 0.1,
-                is_workflow: false,
-            })
-            .unwrap();
-        app.drain_runtime_events();
-        assert!(!profile_dir.exists());
 
-        app.agents[0].capability_profile_id = Some(profile.id.clone());
-        std::fs::create_dir_all(profile_dir.join(".agents")).unwrap();
-        app.send_prompt_to_agent(agent.id, "go2".to_string());
-        app.agents[0].capability_profile_id = None;
-        events
-            .send(RuntimeEvent::TurnFailed {
-                agent_id: agent.id,
-                turn_id: app.turn(agent.id).id,
-                error: "Turn cancelled by user".to_string(),
-                cli_started: true,
-            })
-            .unwrap();
-        app.drain_runtime_events();
-        assert!(!profile_dir.exists());
+        let drain_cleanups = |rx: &mut Commands| -> Vec<Option<u32>> {
+            let mut out = Vec::new();
+            while let Ok(cmd) = rx.try_recv() {
+                if let RuntimeCommand::CleanupAgyProfile { agent_id, wait_pid } = cmd {
+                    if agent_id == agent.id {
+                        out.push(wait_pid);
+                    }
+                }
+            }
+            out
+        };
 
-        std::fs::create_dir_all(profile_dir.join(".agents")).unwrap();
         let live_term = TerminalSession::spawn(
             "sleep",
             &["30".into()],
@@ -885,11 +894,33 @@ mod tests {
             egui::Context::default(),
         )
         .unwrap();
+        let stop_pid = live_term.child_pid();
         app.terminals.insert(agent.id, live_term);
-        app.maybe_cleanup_agy_profile_dir(agent.id);
+        let _ = drain_cleanups(&mut commands);
+
+        app.terminals.get(&agent.id).unwrap().kill();
+        assert!(app.terminals[&agent.id].has_exited());
+        assert!(!app.terminals[&agent.id].child_exited());
+        app.poll_terminal_exits();
+        assert_eq!(drain_cleanups(&mut commands), vec![Some(stop_pid)]);
         assert!(profile_dir.exists());
+
         app.close_terminal(agent.id);
-        assert!(profile_dir.exists());
+        assert_eq!(drain_cleanups(&mut commands), vec![Some(stop_pid)]);
+
+        let reset_term = TerminalSession::spawn(
+            "sleep",
+            &["30".into()],
+            std::path::Path::new("/"),
+            GridSize { cols: 80, rows: 24 },
+            egui::Context::default(),
+        )
+        .unwrap();
+        let reset_pid = reset_term.child_pid();
+        app.terminals.insert(agent.id, reset_term);
+        let _ = drain_cleanups(&mut commands);
+        app.close_terminal(agent.id);
+        assert_eq!(drain_cleanups(&mut commands), vec![Some(reset_pid)]);
 
         let exited_term = TerminalSession::spawn(
             "true",
@@ -900,31 +931,17 @@ mod tests {
         )
         .unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while !exited_term.has_exited() && std::time::Instant::now() < deadline {
+        while !exited_term.child_exited() && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        assert!(exited_term.has_exited());
+        assert!(exited_term.child_exited());
         app.terminals.insert(agent.id, exited_term);
+        let _ = drain_cleanups(&mut commands);
         app.poll_terminal_exits();
-        assert!(!profile_dir.exists());
+        assert_eq!(drain_cleanups(&mut commands), vec![None]);
 
-        std::fs::create_dir_all(profile_dir.join(".agents")).unwrap();
-        let exited_term2 = TerminalSession::spawn(
-            "true",
-            &[],
-            std::path::Path::new("/"),
-            GridSize { cols: 80, rows: 24 },
-            egui::Context::default(),
-        )
-        .unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while !exited_term2.has_exited() && std::time::Instant::now() < deadline {
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        assert!(exited_term2.has_exited());
-        app.terminals.insert(agent.id, exited_term2);
         app.close_terminal(agent.id);
-        assert!(!profile_dir.exists());
+        assert_eq!(drain_cleanups(&mut commands), vec![None]);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

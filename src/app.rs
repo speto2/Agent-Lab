@@ -583,8 +583,6 @@ impl AgentLabApp {
     /// Cancels any running turn for a deleted agent and drops all of its
     /// in-memory state. The caller is responsible for the SQLite delete.
     fn forget_agent(&mut self, agent_id: Uuid) {
-        let was_running = self.turn_is_running(agent_id);
-        let had_live_terminal = self.terminal_live(agent_id);
         self.runtime.send(RuntimeCommand::CancelAgent {
             agent_id,
             through: TurnId::fresh(),
@@ -594,9 +592,6 @@ impl AgentLabApp {
         self.open_agent_windows.retain(|id| *id != agent_id);
         self.agent_window_states.remove(&agent_id);
         self.close_terminal(agent_id);
-        if !was_running && !had_live_terminal {
-            crate::runtime::capabilities::remove_agy_profile_dir(&self.agy_profile_root, agent_id);
-        }
         self.messages.remove(&agent_id);
         self.statuses.remove(&agent_id);
         self.activities.remove(&agent_id);

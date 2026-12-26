@@ -10,7 +10,10 @@ use uuid::Uuid;
 
 use crate::db::Store;
 use crate::model::{AgentStatus, AgentUsageStats, LabGitStatus, Provider, TaskSession};
-use crate::runtime::agy::{fetch_agy_mcps, fetch_agy_models, fetch_agy_usage, run_agy_turn_with};
+use crate::runtime::agy::{
+    fetch_agy_mcps, fetch_agy_models, fetch_agy_usage, run_agy_turn_with_root,
+};
+use crate::runtime::capabilities::{default_agy_profile_root, remove_agy_profile_dir};
 use crate::runtime::claude::{fetch_claude_mcps, read_claude_local_stats, run_claude_turn_with};
 use crate::runtime::protocol::{
     parse_git_status_porcelain, run_discovery_command, RuntimeEvent, SessionPolicy,
@@ -67,6 +70,10 @@ pub enum RuntimeCommand {
     SetTerminalActive {
         agent_id: Uuid,
         active: bool,
+    },
+    CleanupAgyProfile {
+        agent_id: Uuid,
+        wait_pid: Option<u32>,
     },
     /// Scan skill and command folders for an agent (`~/.claude` + Lab `.claude`
     /// for Claude, or `~/.gemini/config` + Lab workspace roots for `agy`);
@@ -196,21 +203,21 @@ type CliLauncher = Box<
         + Sync,
 >;
 
-fn launch_cli(
-    req: TurnRequest,
-    events: mpsc::UnboundedSender<RuntimeEvent>,
-    cancel_rx: oneshot::Receiver<()>,
-    cli_started: Arc<AtomicBool>,
-) -> CliTurn {
-    match req.agent.provider {
-        Provider::Agy => Box::pin(run_agy_turn_with(req, events, cancel_rx, Some(cli_started))),
-        Provider::Claude => Box::pin(run_claude_turn_with(
-            req,
-            events,
-            cancel_rx,
-            Some(cli_started),
-        )),
-    }
+fn launch_cli_with_profile_root(agy_profile_root: std::path::PathBuf) -> CliLauncher {
+    Box::new(move |req, events, cancel_rx, cli_started| {
+        let root = agy_profile_root.clone();
+        match req.agent.provider {
+            Provider::Agy => Box::pin(async move {
+                run_agy_turn_with_root(req, &root, events, cancel_rx, Some(cli_started)).await
+            }),
+            Provider::Claude => Box::pin(run_claude_turn_with(
+                req,
+                events,
+                cancel_rx,
+                Some(cli_started),
+            )),
+        }
+    })
 }
 
 struct TurnRunner {
@@ -223,6 +230,7 @@ struct TurnRunner {
     session_policy: Mutex<SessionPolicy>,
     /// Earliest time another auto-compact attempt may run after a failure/timeout.
     compact_cooldowns: Mutex<HashMap<Uuid, std::time::Instant>>,
+    agy_profile_root: std::path::PathBuf,
 }
 
 impl TurnRunner {
@@ -395,7 +403,38 @@ impl TurnRunner {
                 cli_started.load(Ordering::Acquire),
             );
         }
+        if cli.is_some() && !self.slots.has_pending_turn(agent_id, turn_id) {
+            self.remove_agy_profile_if_unused_holding_cli(agent_id);
+        }
         result
+    }
+
+    fn remove_agy_profile_if_unused_holding_cli(&self, agent_id: Uuid) {
+        let terminal_open = self
+            .terminal_agents
+            .lock()
+            .map(|g| g.contains(&agent_id))
+            .unwrap_or(false);
+        if terminal_open {
+            return;
+        }
+        let Ok(agents) = self.store.load_all_agents() else {
+            return;
+        };
+        let needs_cleanup = agents
+            .iter()
+            .find(|a| a.id == agent_id)
+            .is_none_or(|a| a.provider != Provider::Agy || a.capability_profile_id.is_none());
+        if needs_cleanup {
+            remove_agy_profile_dir(&self.agy_profile_root, agent_id);
+        }
+    }
+
+    fn try_cleanup_agy_profile(&self, agent_id: Uuid) {
+        let Some(_cli) = self.slots.try_lock_cli(agent_id) else {
+            return;
+        };
+        self.remove_agy_profile_if_unused_holding_cli(agent_id);
     }
 
     async fn run_when_free(
@@ -593,6 +632,14 @@ impl StepExecutor for TurnRunner {
 }
 
 pub fn spawn_runtime(store: Store, initial_scheduler_enabled: bool) -> RuntimeHandle {
+    spawn_runtime_with_profile_root(store, initial_scheduler_enabled, default_agy_profile_root())
+}
+
+pub fn spawn_runtime_with_profile_root(
+    store: Store,
+    initial_scheduler_enabled: bool,
+    agy_profile_root: std::path::PathBuf,
+) -> RuntimeHandle {
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<RuntimeCommand>();
     let (event_tx, event_rx) = mpsc::unbounded_channel::<RuntimeEvent>();
     let repaint_ctx: Arc<Mutex<Option<eframe::egui::Context>>> = Arc::new(Mutex::new(None));
@@ -610,7 +657,7 @@ pub fn spawn_runtime(store: Store, initial_scheduler_enabled: bool) -> RuntimeHa
 
             rt.block_on(async move {
                 let runner = Arc::new(TurnRunner {
-                    launch_cli: Box::new(launch_cli),
+                    launch_cli: launch_cli_with_profile_root(agy_profile_root.clone()),
                     store: store.clone(),
                     event_tx: event_tx.clone(),
                     repaint_ctx: repaint_for_thread.clone(),
@@ -618,6 +665,7 @@ pub fn spawn_runtime(store: Store, initial_scheduler_enabled: bool) -> RuntimeHa
                     terminal_agents: Mutex::new(HashSet::new()),
                     session_policy: Mutex::new(SessionPolicy::default()),
                     compact_cooldowns: Mutex::new(HashMap::new()),
+                    agy_profile_root,
                 });
 
                 let scheduler_enabled = Arc::new(AtomicBool::new(initial_scheduler_enabled));
@@ -799,6 +847,19 @@ pub fn spawn_runtime(store: Store, initial_scheduler_enabled: bool) -> RuntimeHa
                                 }
                             }
                         }
+                        RuntimeCommand::CleanupAgyProfile { agent_id, wait_pid } => {
+                            let r = runner.clone();
+                            match wait_pid {
+                                None => r.try_cleanup_agy_profile(agent_id),
+                                Some(pid) => {
+                                    tokio::spawn(async move {
+                                        if wait_for_pid_exit(pid, Duration::from_secs(5)).await {
+                                            r.try_cleanup_agy_profile(agent_id);
+                                        }
+                                    });
+                                }
+                            }
+                        }
                         RuntimeCommand::RegisterAgyBrowser { host, port } => {
                             let tx = event_tx.clone();
                             let repaint = repaint_for_thread.clone();
@@ -849,6 +910,27 @@ pub fn spawn_runtime(store: Store, initial_scheduler_enabled: bool) -> RuntimeHa
         repaint_ctx,
         browser_frame_slot,
     }
+}
+
+async fn wait_for_pid_exit(pid: u32, max_wait: Duration) -> bool {
+    let deadline = tokio::time::Instant::now() + max_wait;
+    while pid_is_alive(pid) {
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    true
+}
+
+fn pid_is_alive(pid: u32) -> bool {
+    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return false;
+    };
+    let state = stat
+        .rsplit_once(')')
+        .and_then(|(_, rest)| rest.split_whitespace().next());
+    !matches!(state, Some("Z" | "X"))
 }
 
 fn spawn_discovery(

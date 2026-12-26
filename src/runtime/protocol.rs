@@ -1565,6 +1565,7 @@ pub fn parse_agy_mcp_list(raw: &str) -> Vec<DiscoveredMcp> {
     let mut mcps = Vec::new();
     let mut in_table = false;
     let mut saw_row = false;
+    let mut skipped_table_rows = 0usize;
     for line in raw.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -1588,6 +1589,7 @@ pub fn parse_agy_mcp_list(raw: &str) -> Vec<DiscoveredMcp> {
         }
         let cols = split_table_columns(trimmed);
         if cols.len() < 3 {
+            skipped_table_rows += 1;
             continue;
         }
         let name = cols[0];
@@ -1598,6 +1600,7 @@ pub fn parse_agy_mcp_list(raw: &str) -> Vec<DiscoveredMcp> {
             || transport.chars().any(char::is_whitespace)
             || status_raw.chars().any(char::is_whitespace)
         {
+            skipped_table_rows += 1;
             continue;
         }
         let status = match status_raw.to_lowercase().as_str() {
@@ -1618,6 +1621,21 @@ pub fn parse_agy_mcp_list(raw: &str) -> Vec<DiscoveredMcp> {
             status,
             endpoint,
         });
+    }
+    let trimmed_raw = raw.trim();
+    if skipped_table_rows > 0 {
+        tracing::warn!(
+            skipped = skipped_table_rows,
+            "Skipped unparseable row(s) in `agy mcp list` output"
+        );
+    } else if mcps.is_empty()
+        && !trimmed_raw.is_empty()
+        && !trimmed_raw.to_ascii_lowercase().starts_with("no mcp")
+    {
+        tracing::warn!(
+            first_line = %trimmed_raw.lines().next().unwrap_or(""),
+            "Could not parse non-empty `agy mcp list` output"
+        );
     }
     mcps
 }

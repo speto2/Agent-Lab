@@ -871,6 +871,59 @@ Error: trailing error message here
 }
 
 #[test]
+fn parse_agy_mcp_list_requires_header_and_warns_on_unparseable_output() {
+    #[derive(Clone, Default)]
+    struct LogBuf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for LogBuf {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let capture_logs = |f: &dyn Fn()| -> String {
+        let buf = LogBuf::default();
+        let writer = buf.clone();
+        let sub = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(sub, f);
+        let bytes = buf.0.lock().unwrap().clone();
+        String::from_utf8(bytes).unwrap()
+    };
+
+    let headerless = "blender          stdio  enabled  /home/ty/.local/bin/uvx blender-mcp\n";
+    let logs = capture_logs(&|| {
+        assert!(parse_agy_mcp_list(headerless).is_empty());
+    });
+    assert!(
+        logs.contains("Could not parse non-empty `agy mcp list` output"),
+        "{logs}"
+    );
+
+    let bad_row_in_table = "\
+NAME             TYPE   STATUS   COMMAND/URL
+blender          stdio  enabled  /home/ty/.local/bin/uvx blender-mcp
+Error: failed mid-table
+";
+    let row_logs = capture_logs(&|| {
+        assert_eq!(parse_agy_mcp_list(bad_row_in_table).len(), 1);
+    });
+    assert!(
+        row_logs.contains("Skipped unparseable row(s) in `agy mcp list` output"),
+        "{row_logs}"
+    );
+
+    let no_mcp_logs = capture_logs(&|| {
+        assert!(parse_agy_mcp_list("No MCP servers configured.\n").is_empty());
+    });
+    assert!(no_mcp_logs.is_empty(), "unexpected warn: {no_mcp_logs}");
+}
+
+#[test]
 fn mixed_mcp_and_bash_denial_still_triggers_permission_block() {
     use agent_lab::runtime::protocol::looks_like_permission_block;
 

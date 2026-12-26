@@ -18,15 +18,6 @@ impl AgentLabApp {
             // cancellation result) must not resurrect its in-memory state.
             if let Some(agent_id) = runtime_event_agent(&ev) {
                 if !self.agents.iter().any(|a| a.id == agent_id) {
-                    if matches!(
-                        ev,
-                        RuntimeEvent::TurnCompleted { .. } | RuntimeEvent::TurnFailed { .. }
-                    ) {
-                        crate::runtime::capabilities::remove_agy_profile_dir(
-                            &self.agy_profile_root,
-                            agent_id,
-                        );
-                    }
                     continue;
                 }
             }
@@ -301,7 +292,6 @@ impl AgentLabApp {
                         self.handle_overseer_reply(agent_id, reply);
                     }
                     let blocked = self.end_turn(agent_id).block_reported;
-                    self.maybe_cleanup_agy_profile_dir(agent_id);
                     let origin = self.dispatch_guard.take_origin(agent_id);
                     // A worker finished a task its Lab Overseer sent: tell the LO.
                     if let Some(origin) = origin {
@@ -357,7 +347,6 @@ impl AgentLabApp {
                     } else if let Some(kind) = WatchKind::from_turn_error(&error) {
                         self.note_watch_event(agent_id, kind, origin.map_or(0, |o| o.depth));
                     }
-                    self.maybe_cleanup_agy_profile_dir(agent_id);
                     self.sim.record_status_changed(agent_id, &AgentStatus::Idle);
                     self.close_streaming_message(agent_id);
                     let err_msg = ChatMessage::new(agent_id, MessageRole::System, error.clone());
