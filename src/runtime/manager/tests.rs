@@ -950,6 +950,14 @@ async fn consecutive_workflow_steps_on_one_agent_keep_step_twos_profile_dir() {
 
 #[tokio::test]
 async fn cleanup_with_wait_pid_waits_until_process_exits() {
+    struct KillOnDrop(std::process::Child);
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
     let dir = std::env::temp_dir().join(format!("agent-lab-wait-pid-{}", Uuid::new_v4()));
     let profile_root = dir.join("agy-profiles");
     let store = Store::open_in_memory().unwrap();
@@ -961,16 +969,58 @@ async fn cleanup_with_wait_pid_waits_until_process_exits() {
     let profile_dir = profile_root.join(agent.id.to_string());
     std::fs::create_dir_all(profile_dir.join(".agents")).unwrap();
 
-    let mut child = std::process::Command::new("sleep")
-        .arg("0.2")
-        .spawn()
-        .unwrap();
-    let pid = child.id();
+    let sentinel_id = Uuid::new_v4();
+    let sentinel_dir = profile_root.join(sentinel_id.to_string());
+    std::fs::create_dir_all(sentinel_dir.join(".agents")).unwrap();
+
+    let handle = spawn_runtime_with_profile_root(store, false, profile_root.clone());
+
+    let mut child = KillOnDrop(
+        std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap(),
+    );
+    let pid = child.0.id();
     assert!(pid_is_alive(pid));
-    let exited = wait_for_pid_exit(pid, Duration::from_secs(5)).await;
-    let _ = child.wait();
-    assert!(exited);
+
+    handle.send(RuntimeCommand::CleanupAgyProfile {
+        agent_id: agent.id,
+        wait_pid: Some(pid),
+    });
+    handle.send(RuntimeCommand::CleanupAgyProfile {
+        agent_id: sentinel_id,
+        wait_pid: None,
+    });
+
+    let sentinel_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while sentinel_dir.exists() && tokio::time::Instant::now() < sentinel_deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        !sentinel_dir.exists(),
+        "runtime command loop should have processed queued cleanup commands"
+    );
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        profile_dir.exists(),
+        "profile folder must remain while wait_pid process is still alive"
+    );
+
+    let _ = child.0.kill();
+    let _ = child.0.wait();
     assert!(!pid_is_alive(pid));
 
+    let cleanup_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while profile_dir.exists() && tokio::time::Instant::now() < cleanup_deadline {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        !profile_dir.exists(),
+        "profile folder must be removed after wait_pid process exits"
+    );
+
+    drop(handle);
     let _ = std::fs::remove_dir_all(&dir);
 }

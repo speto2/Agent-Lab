@@ -1561,12 +1561,21 @@ fn split_table_columns(line: &str) -> Vec<&str> {
     cols
 }
 
-pub fn parse_agy_mcp_list(raw: &str) -> Vec<DiscoveredMcp> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgyMcpListParseResult {
+    pub mcps: Vec<DiscoveredMcp>,
+    pub skipped_line_numbers: Vec<usize>,
+    pub unrecognized_output: bool,
+    pub line_count: usize,
+}
+
+pub fn parse_agy_mcp_list_detailed(raw: &str) -> AgyMcpListParseResult {
     let mut mcps = Vec::new();
     let mut in_table = false;
     let mut saw_row = false;
-    let mut skipped_table_rows = 0usize;
-    for line in raw.lines() {
+    let mut skipped_line_numbers = Vec::new();
+    for (idx, line) in raw.lines().enumerate() {
+        let line_no = idx + 1;
         let trimmed = line.trim();
         if trimmed.is_empty() {
             if saw_row {
@@ -1589,7 +1598,7 @@ pub fn parse_agy_mcp_list(raw: &str) -> Vec<DiscoveredMcp> {
         }
         let cols = split_table_columns(trimmed);
         if cols.len() < 3 {
-            skipped_table_rows += 1;
+            skipped_line_numbers.push(line_no);
             continue;
         }
         let name = cols[0];
@@ -1600,7 +1609,7 @@ pub fn parse_agy_mcp_list(raw: &str) -> Vec<DiscoveredMcp> {
             || transport.chars().any(char::is_whitespace)
             || status_raw.chars().any(char::is_whitespace)
         {
-            skipped_table_rows += 1;
+            skipped_line_numbers.push(line_no);
             continue;
         }
         let status = match status_raw.to_lowercase().as_str() {
@@ -1623,21 +1632,38 @@ pub fn parse_agy_mcp_list(raw: &str) -> Vec<DiscoveredMcp> {
         });
     }
     let trimmed_raw = raw.trim();
-    if skipped_table_rows > 0 {
+    let line_count = if trimmed_raw.is_empty() {
+        0
+    } else {
+        trimmed_raw.lines().count()
+    };
+    let unrecognized_output = skipped_line_numbers.is_empty()
+        && mcps.is_empty()
+        && !trimmed_raw.is_empty()
+        && !trimmed_raw.to_ascii_lowercase().starts_with("no mcp");
+    AgyMcpListParseResult {
+        mcps,
+        skipped_line_numbers,
+        unrecognized_output,
+        line_count,
+    }
+}
+
+pub fn parse_agy_mcp_list(raw: &str) -> Vec<DiscoveredMcp> {
+    let parsed = parse_agy_mcp_list_detailed(raw);
+    if !parsed.skipped_line_numbers.is_empty() {
         tracing::warn!(
-            skipped = skipped_table_rows,
+            skipped = parsed.skipped_line_numbers.len(),
+            lines = ?parsed.skipped_line_numbers,
             "Skipped unparseable row(s) in `agy mcp list` output"
         );
-    } else if mcps.is_empty()
-        && !trimmed_raw.is_empty()
-        && !trimmed_raw.to_ascii_lowercase().starts_with("no mcp")
-    {
+    } else if parsed.unrecognized_output {
         tracing::warn!(
-            first_line = %trimmed_raw.lines().next().unwrap_or(""),
+            lines = parsed.line_count,
             "Could not parse non-empty `agy mcp list` output"
         );
     }
-    mcps
+    parsed.mcps
 }
 
 pub fn parse_claude_mcp_list(raw: &str) -> Vec<DiscoveredMcp> {

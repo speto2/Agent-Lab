@@ -403,7 +403,7 @@ impl TurnRunner {
                 cli_started.load(Ordering::Acquire),
             );
         }
-        if cli.is_some() && !self.slots.has_pending_turn(agent_id, turn_id) {
+        if cli.is_some() {
             self.remove_agy_profile_if_unused_holding_cli(agent_id);
         }
         result
@@ -418,8 +418,12 @@ impl TurnRunner {
         if terminal_open {
             return;
         }
-        let Ok(agents) = self.store.load_all_agents() else {
-            return;
+        let agents = match self.store.load_all_agents() {
+            Ok(agents) => agents,
+            Err(e) => {
+                tracing::warn!(%agent_id, "Failed to load agents before agy profile cleanup: {e}");
+                return;
+            }
         };
         let needs_cleanup = agents
             .iter()
@@ -855,6 +859,12 @@ pub fn spawn_runtime_with_profile_root(
                                     tokio::spawn(async move {
                                         if wait_for_pid_exit(pid, Duration::from_secs(5)).await {
                                             r.try_cleanup_agy_profile(agent_id);
+                                        } else {
+                                            tracing::warn!(
+                                                %agent_id,
+                                                pid,
+                                                "Timed out waiting for terminal process to exit; skipping agy profile cleanup"
+                                            );
                                         }
                                     });
                                 }
