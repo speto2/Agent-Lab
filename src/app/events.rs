@@ -331,9 +331,14 @@ impl AgentLabApp {
                     );
                 }
                 RuntimeEvent::TurnFailed {
-                    agent_id, error, ..
+                    agent_id,
+                    error,
+                    cli_started,
+                    ..
                 } => {
-                    self.touch_usage(agent_id);
+                    if cli_started {
+                        self.touch_usage(agent_id);
+                    }
                     self.in_flight_browser_tools.remove(&agent_id);
                     self.reply_offsets.remove(&agent_id);
                     let origin = self.dispatch_guard.take_origin(agent_id);

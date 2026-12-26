@@ -198,6 +198,7 @@ pub enum RuntimeEvent {
         agent_id: Uuid,
         turn_id: TurnId,
         error: String,
+        cli_started: bool,
     },
     DiscoveryUpdated {
         agy_quota: Option<AgyQuotaSnapshot>,

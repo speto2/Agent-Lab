@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::{ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
@@ -309,6 +310,7 @@ pub(crate) async fn run_cli_turn(
     req: &TurnRequest,
     event_tx: &mpsc::UnboundedSender<RuntimeEvent>,
     mut cancel_rx: oneshot::Receiver<()>,
+    cli_started: Option<&AtomicBool>,
 ) -> Result<TurnOutcome, String> {
     let program = provider.as_str();
     if req.agent.browser_access == BrowserAccess::Attach {
@@ -333,6 +335,9 @@ pub(crate) async fn run_cli_turn(
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("Failed to spawn `{program}`: {e}"))?;
+    if let Some(flag) = cli_started {
+        flag.store(true, Ordering::Release);
+    }
     let stdout = child
         .stdout
         .take()

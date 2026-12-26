@@ -1,4 +1,6 @@
 use std::ffi::OsString;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 use tokio::process::Command;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
@@ -152,7 +154,26 @@ pub async fn run_agy_turn(
 ) -> Result<TurnOutcome, String> {
     let mut cmd = Command::new("agy");
     cmd.args(build_agy_args(&req));
-    run_cli_turn(Provider::Agy, cmd, &req, &event_tx, cancel_rx).await
+    run_cli_turn(Provider::Agy, cmd, &req, &event_tx, cancel_rx, None).await
+}
+
+pub(crate) async fn run_agy_turn_tracked(
+    req: TurnRequest,
+    event_tx: mpsc::UnboundedSender<RuntimeEvent>,
+    cancel_rx: oneshot::Receiver<()>,
+    cli_started: Arc<AtomicBool>,
+) -> Result<TurnOutcome, String> {
+    let mut cmd = Command::new("agy");
+    cmd.args(build_agy_args(&req));
+    run_cli_turn(
+        Provider::Agy,
+        cmd,
+        &req,
+        &event_tx,
+        cancel_rx,
+        Some(&cli_started),
+    )
+    .await
 }
 
 pub async fn fetch_agy_usage() -> Option<AgyQuotaSnapshot> {

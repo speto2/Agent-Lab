@@ -1506,6 +1506,65 @@ fn fresh_task_session_drops_agy_conversation_and_keeps_persona() {
     assert_eq!(stored.session_id.as_deref(), Some("conv-env"));
 }
 
+#[test]
+fn browser_preflight_failure_does_not_touch_last_active() {
+    use agent_lab::db::Store;
+    use agent_lab::model::{AgentUsageStats, BrowserAccess};
+    use agent_lab::runtime::browser::BrowserMcp;
+    use agent_lab::runtime::{spawn_runtime, RuntimeCommand};
+    use chrono::{Duration as ChronoDuration, Utc};
+
+    let _bin = fake_bin_dir();
+    let store = Store::open_in_memory().unwrap();
+    let mut req = request(Provider::Claude, scratch_dir("preflight-no-touch"));
+    req.agent.browser_access = BrowserAccess::Attach;
+    req.browser_mcp = Some(BrowserMcp {
+        host: "127.0.0.1".into(),
+        port: 1,
+        profile_dir: PathBuf::from("/tmp"),
+    });
+    store.upsert_lab(&req.lab).unwrap();
+    store.upsert_agent(&req.agent).unwrap();
+
+    let old_time = Utc::now() - ChronoDuration::seconds(600);
+    let mut stats = AgentUsageStats::empty(req.agent.id);
+    stats.total_turns = 1;
+    stats.last_context_tokens = 50_000;
+    stats.last_active = Some(old_time);
+    store.upsert_usage_stats(&stats).unwrap();
+
+    let mut handle = spawn_runtime(store.clone(), false);
+    handle.send(RuntimeCommand::SendPrompt {
+        req: Box::new(req.clone()),
+    });
+
+    let mut failed_cli_started = None;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while std::time::Instant::now() < deadline {
+        if let Some(RuntimeEvent::TurnFailed {
+            agent_id,
+            cli_started,
+            ..
+        }) = handle.try_recv_event()
+        {
+            if agent_id == req.agent.id {
+                failed_cli_started = Some(cli_started);
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(failed_cli_started, Some(false));
+
+    let after = store
+        .load_all_usage_stats()
+        .unwrap()
+        .into_iter()
+        .find(|s| s.agent_id == req.agent.id)
+        .unwrap();
+    assert_eq!(after.last_active, Some(old_time));
+}
+
 fn agent_that_compacts_forever(
     name: &str,
     session: &str,

@@ -19,7 +19,8 @@ struct Bench {
 }
 
 fn cli_that_exits_on_command(started: mpsc::UnboundedSender<RunningCli>) -> CliLauncher {
-    Box::new(move |req, events, cancel_rx| {
+    Box::new(move |req, events, cancel_rx, cli_started| {
+        cli_started.store(true, Ordering::Release);
         let (cancelled_tx, cancelled) = oneshot::channel();
         let (exit, mut exit_rx) = oneshot::channel();
         let _ = started.send(RunningCli {
@@ -176,7 +177,8 @@ fn cli_that_completes_with_session(
     started: mpsc::UnboundedSender<RunningCli>,
     new_session: &'static str,
 ) -> CliLauncher {
-    Box::new(move |req, events, cancel_rx| {
+    Box::new(move |req, events, cancel_rx, cli_started| {
+        cli_started.store(true, Ordering::Release);
         let (cancelled_tx, cancelled) = oneshot::channel();
         let (exit, mut exit_rx) = oneshot::channel();
         let _ = started.send(RunningCli {
@@ -558,4 +560,56 @@ async fn fresh_turn_saves_the_newly_created_session() {
         .find(|a| a.id == agent_id)
         .unwrap();
     assert_eq!(stored.session_id.as_deref(), Some("sess-new"));
+}
+
+#[test]
+fn touch_usage_stats_skips_save_when_load_fails() {
+    let dir = std::env::temp_dir().join(format!("agent-lab-touch-err-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("state.db");
+    let store = Store::open(&db_path).unwrap();
+    let lab = Lab::new("Lab", dir.clone(), [0.0, 0.0]);
+    let agent = AgentConfig::new(lab.id, "Builder", "Eng", Provider::Claude);
+    store.upsert_lab(&lab).unwrap();
+    store.upsert_agent(&agent).unwrap();
+
+    let mut seeded = AgentUsageStats::empty(agent.id);
+    seeded.input_tokens = 9_999;
+    seeded.total_turns = 7;
+    store.upsert_usage_stats(&seeded).unwrap();
+
+    let raw = rusqlite::Connection::open(&db_path).unwrap();
+    raw.execute(
+        "INSERT INTO usage_stats (agent_id, input_tokens, output_tokens, thinking_tokens,
+            cache_read_tokens, total_turns, total_tool_calls, total_duration_secs,
+            last_active, last_context_tokens)
+         VALUES ('corrupt-row', 'not-an-int', 0, 0, 0, 0, 0, 0.0, NULL, 0)",
+        [],
+    )
+    .unwrap();
+
+    let (started, _clis) = mpsc::unbounded_channel();
+    let (event_tx, _events) = mpsc::unbounded_channel();
+    let runner = TurnRunner {
+        launch_cli: cli_that_exits_on_command(started),
+        store,
+        event_tx,
+        repaint_ctx: Arc::new(Mutex::new(None)),
+        slots: Arc::new(TurnSlots::default()),
+        terminal_agents: Mutex::new(HashSet::new()),
+        session_policy: Mutex::new(SessionPolicy::default()),
+        compact_cooldowns: Mutex::new(HashMap::new()),
+    };
+    runner.touch_usage_stats(agent.id);
+
+    let (input_tokens, total_turns): (i64, i64) = raw
+        .query_row(
+            "SELECT input_tokens, total_turns FROM usage_stats WHERE agent_id = ?1",
+            [agent.id.to_string()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(input_tokens, 9_999);
+    assert_eq!(total_turns, 7);
 }

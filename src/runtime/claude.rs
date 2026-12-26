@@ -1,6 +1,8 @@
 use chrono::Local;
 use serde_json::{json, Map, Value};
 use std::ffi::OsString;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot};
 
@@ -213,7 +215,29 @@ pub async fn run_claude_turn(
         cmd.env("CLAUDE_CODE_AUTO_COMPACT_WINDOW", window.to_string());
     }
     cmd.args(build_claude_args(&req));
-    run_cli_turn(Provider::Claude, cmd, &req, &event_tx, cancel_rx).await
+    run_cli_turn(Provider::Claude, cmd, &req, &event_tx, cancel_rx, None).await
+}
+
+pub(crate) async fn run_claude_turn_tracked(
+    req: TurnRequest,
+    event_tx: mpsc::UnboundedSender<RuntimeEvent>,
+    cancel_rx: oneshot::Receiver<()>,
+    cli_started: Arc<AtomicBool>,
+) -> Result<TurnOutcome, String> {
+    let mut cmd = Command::new("claude");
+    if let Some(window) = req.auto_compact_window.filter(|&w| w >= 100_000) {
+        cmd.env("CLAUDE_CODE_AUTO_COMPACT_WINDOW", window.to_string());
+    }
+    cmd.args(build_claude_args(&req));
+    run_cli_turn(
+        Provider::Claude,
+        cmd,
+        &req,
+        &event_tx,
+        cancel_rx,
+        Some(&cli_started),
+    )
+    .await
 }
 
 pub async fn fetch_claude_mcps() -> Vec<DiscoveredMcp> {

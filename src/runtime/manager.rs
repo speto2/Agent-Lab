@@ -10,8 +10,10 @@ use uuid::Uuid;
 
 use crate::db::Store;
 use crate::model::{AgentStatus, AgentUsageStats, LabGitStatus, Provider, TaskSession};
-use crate::runtime::agy::{fetch_agy_mcps, fetch_agy_models, fetch_agy_usage, run_agy_turn};
-use crate::runtime::claude::{fetch_claude_mcps, read_claude_local_stats, run_claude_turn};
+use crate::runtime::agy::{
+    fetch_agy_mcps, fetch_agy_models, fetch_agy_usage, run_agy_turn_tracked,
+};
+use crate::runtime::claude::{fetch_claude_mcps, read_claude_local_stats, run_claude_turn_tracked};
 use crate::runtime::protocol::{
     parse_git_status_porcelain, run_discovery_command, RuntimeEvent, SessionPolicy,
     SessionResetReason, TurnId, TurnOutcome, TurnRequest, TURN_CANCELLED,
@@ -186,7 +188,12 @@ const COMPACT_TIMEOUT: Duration = Duration::from_secs(120);
 
 type CliTurn = Pin<Box<dyn Future<Output = Result<TurnOutcome, String>> + Send>>;
 type CliLauncher = Box<
-    dyn Fn(TurnRequest, mpsc::UnboundedSender<RuntimeEvent>, oneshot::Receiver<()>) -> CliTurn
+    dyn Fn(
+            TurnRequest,
+            mpsc::UnboundedSender<RuntimeEvent>,
+            oneshot::Receiver<()>,
+            Arc<AtomicBool>,
+        ) -> CliTurn
         + Send
         + Sync,
 >;
@@ -195,10 +202,11 @@ fn launch_cli(
     req: TurnRequest,
     events: mpsc::UnboundedSender<RuntimeEvent>,
     cancel_rx: oneshot::Receiver<()>,
+    cli_started: Arc<AtomicBool>,
 ) -> CliTurn {
     match req.agent.provider {
-        Provider::Agy => Box::pin(run_agy_turn(req, events, cancel_rx)),
-        Provider::Claude => Box::pin(run_claude_turn(req, events, cancel_rx)),
+        Provider::Agy => Box::pin(run_agy_turn_tracked(req, events, cancel_rx, cli_started)),
+        Provider::Claude => Box::pin(run_claude_turn_tracked(req, events, cancel_rx, cli_started)),
     }
 }
 
@@ -242,11 +250,12 @@ impl TurnRunner {
         }
     }
 
-    fn fail_turn(&self, agent_id: Uuid, turn_id: TurnId, error: String) {
+    fn fail_turn(&self, agent_id: Uuid, turn_id: TurnId, error: String, cli_started: bool) {
         self.emit(RuntimeEvent::TurnFailed {
             agent_id,
             turn_id,
             error: error.clone(),
+            cli_started,
         });
         self.emit(RuntimeEvent::StatusChanged {
             agent_id,
@@ -256,15 +265,21 @@ impl TurnRunner {
     }
 
     fn touch_usage_stats(&self, agent_id: Uuid) {
-        let mut stats = self
-            .store
-            .load_all_usage_stats()
-            .unwrap_or_default()
+        let list = match self.store.load_all_usage_stats() {
+            Ok(list) => list,
+            Err(e) => {
+                tracing::warn!(%agent_id, "Failed to load usage stats before touch: {e}");
+                return;
+            }
+        };
+        let mut stats = list
             .into_iter()
             .find(|s| s.agent_id == agent_id)
             .unwrap_or_else(|| AgentUsageStats::empty(agent_id));
         stats.touch();
-        let _ = self.store.upsert_usage_stats(&stats);
+        if let Err(e) = self.store.upsert_usage_stats(&stats) {
+            tracing::warn!(%agent_id, "Failed to save touched usage stats: {e}");
+        }
     }
 
     fn apply_session_policy(
@@ -282,7 +297,9 @@ impl TurnRunner {
         match req.task_session {
             Some(TaskSession::Fresh) => {
                 req.agent.session_id = None;
-                let _ = self.store.update_agent_session(agent_id, None);
+                if let Err(e) = self.store.update_agent_session(agent_id, None) {
+                    tracing::warn!(%agent_id, "Failed to clear agent session for fresh task: {e}");
+                }
                 if has_session {
                     self.emit(RuntimeEvent::SessionReset {
                         agent_id,
@@ -309,7 +326,12 @@ impl TurnRunner {
                             .map(|t| now.signed_duration_since(t).num_seconds().max(0) as u64)
                             .unwrap_or(policy.idle_reset_secs);
                         req.agent.session_id = None;
-                        let _ = self.store.update_agent_session(agent_id, None);
+                        if let Err(e) = self.store.update_agent_session(agent_id, None) {
+                            tracing::warn!(
+                                %agent_id,
+                                "Failed to clear stale agent session: {e}"
+                            );
+                        }
                         self.emit(RuntimeEvent::SessionReset {
                             agent_id,
                             turn_id,
@@ -327,9 +349,10 @@ impl TurnRunner {
         events: mpsc::UnboundedSender<RuntimeEvent>,
         cancel_rx: oneshot::Receiver<()>,
         limit: Option<Duration>,
+        cli_started: Arc<AtomicBool>,
     ) -> Result<TurnOutcome, String> {
         let (agent_id, turn_id) = (req.agent.id, req.turn_id);
-        let mut turn = (self.launch_cli)(req, events, cancel_rx);
+        let mut turn = (self.launch_cli)(req, events, cancel_rx, cli_started);
         let Some(limit) = limit else {
             return turn.await;
         };
@@ -346,9 +369,15 @@ impl TurnRunner {
     async fn run_turn(&self, req: TurnRequest) -> Result<TurnOutcome, String> {
         let (agent_id, turn_id) = (req.agent.id, req.turn_id);
         let mut cli = None;
-        let result = self.run_when_free(req, &mut cli).await;
+        let cli_started = Arc::new(AtomicBool::new(false));
+        let result = self.run_when_free(req, &mut cli, cli_started.clone()).await;
         if let Err(ref error) = result {
-            self.fail_turn(agent_id, turn_id, error.clone());
+            self.fail_turn(
+                agent_id,
+                turn_id,
+                error.clone(),
+                cli_started.load(Ordering::Acquire),
+            );
         }
         result
     }
@@ -357,6 +386,7 @@ impl TurnRunner {
         &self,
         req: TurnRequest,
         cli: &mut Option<OwnedMutexGuard<()>>,
+        cli_started: Arc<AtomicBool>,
     ) -> Result<TurnOutcome, String> {
         let (agent_id, turn_id) = (req.agent.id, req.turn_id);
         let ticket = self
@@ -371,7 +401,8 @@ impl TurnRunner {
         let replaces_running = ticket.replaces_running;
         let (cancel_rx, free_cli) = ticket.wait_for_cli().await.ok_or(TURN_CANCELLED)?;
         *cli = Some(free_cli);
-        self.run_alone(req, cancel_rx, replaces_running).await
+        self.run_alone(req, cancel_rx, replaces_running, cli_started)
+            .await
     }
 
     async fn run_alone(
@@ -379,6 +410,7 @@ impl TurnRunner {
         mut req: TurnRequest,
         cancel_rx: oneshot::Receiver<()>,
         replaces_running: bool,
+        cli_started: Arc<AtomicBool>,
     ) -> Result<TurnOutcome, String> {
         let (agent_id, turn_id) = (req.agent.id, req.turn_id);
         let is_workflow = req.is_workflow;
@@ -428,14 +460,18 @@ impl TurnRunner {
             (provider == Provider::Agy && !is_raw_prompt && policy.auto_compact_tokens > 0)
                 .then(|| req.clone());
 
-        let result = self.run_cli(req, inner_tx, cancel_rx, timeout_limit).await;
+        let result = self
+            .run_cli(req, inner_tx, cancel_rx, timeout_limit, cli_started.clone())
+            .await;
 
         let _ = forwarder.await;
 
         let outcome = match result {
             Ok(outcome) => outcome,
             Err(err) => {
-                self.touch_usage_stats(agent_id);
+                if cli_started.load(Ordering::Acquire) {
+                    self.touch_usage_stats(agent_id);
+                }
                 return Err(err);
             }
         };
@@ -513,7 +549,11 @@ impl TurnRunner {
 
         let (throwaway_tx, _throwaway_rx) = mpsc::unbounded_channel::<RuntimeEvent>();
         let limit = Some(COMPACT_TIMEOUT);
-        if let Err(e) = self.run_cli(req, throwaway_tx, cancel_rx, limit).await {
+        let compact_started = Arc::new(AtomicBool::new(false));
+        if let Err(e) = self
+            .run_cli(req, throwaway_tx, cancel_rx, limit, compact_started)
+            .await
+        {
             self.note_compact_failure(agent_id);
             tracing::warn!("agy auto-compact failed for {agent_id}: {e}");
             return;

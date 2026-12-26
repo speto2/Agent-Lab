@@ -144,6 +144,7 @@ pub fn process_reply(
         ..Default::default()
     };
     let mut remember_count = 0usize;
+    let mut dispatched_targets = HashSet::new();
     for action in actions {
         let (outcome, effects) = execute_action_with_budget(
             world,
@@ -153,6 +154,7 @@ pub fn process_reply(
             false,
             now,
             &mut remember_count,
+            &mut dispatched_targets,
         );
         report.effects.extend(effects);
         report.results.push((action, outcome));
@@ -176,6 +178,7 @@ pub fn execute_action(
     now: Instant,
 ) -> (ActionOutcome, Vec<Effect>) {
     let mut remember_count = 0usize;
+    let mut dispatched_targets = HashSet::new();
     execute_action_with_budget(
         world,
         guard,
@@ -184,9 +187,11 @@ pub fn execute_action(
         approved,
         now,
         &mut remember_count,
+        &mut dispatched_targets,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute_action_with_budget(
     world: &mut OverseerWorld<'_>,
     guard: &mut DispatchGuard,
@@ -195,6 +200,7 @@ fn execute_action_with_budget(
     approved: bool,
     now: Instant,
     remember_count: &mut usize,
+    dispatched_targets: &mut HashSet<Uuid>,
 ) -> (ActionOutcome, Vec<Effect>) {
     match run(
         world,
@@ -204,6 +210,7 @@ fn execute_action_with_budget(
         approved,
         now,
         remember_count,
+        dispatched_targets,
     ) {
         Ok(Step::Applied(msg, effects)) => (ActionOutcome::Applied(msg), effects),
         Ok(Step::Pending(msg)) => (ActionOutcome::Pending(msg), Vec::new()),
@@ -380,6 +387,7 @@ fn db<T>(r: Result<T, crate::db::DbError>) -> Result<T, String> {
 
 // --- Execution ---
 
+#[allow(clippy::too_many_arguments)]
 fn run(
     world: &mut OverseerWorld<'_>,
     guard: &mut DispatchGuard,
@@ -388,6 +396,7 @@ fn run(
     approved: bool,
     now: Instant,
     remember_count: &mut usize,
+    dispatched_targets: &mut HashSet<Uuid>,
 ) -> Result<Step, String> {
     let actor = world
         .agents
@@ -772,6 +781,12 @@ fn run(
                         .to_string(),
                 );
             }
+            if dispatched_targets.contains(&target_agent.id) {
+                return Err(format!(
+                    "\"{}\" already received a task in this reply; send at most one task per agent per reply",
+                    target_agent.name
+                ));
+            }
             if actor.kind == AgentKind::LabOverseer
                 && (target_agent.lab_id != actor.lab_id || target_agent.kind != AgentKind::Worker)
             {
@@ -812,6 +827,7 @@ fn run(
                 return Err("rate limit reached (tasks per minute); wait".to_string());
             }
             guard.record_send(actor.id, now);
+            dispatched_targets.insert(target_agent.id);
             let has_session = target_agent
                 .session_id
                 .as_deref()

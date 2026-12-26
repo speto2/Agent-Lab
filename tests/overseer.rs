@@ -1848,3 +1848,56 @@ fn knowledge_packs_document_task_session_choice() {
         );
     }
 }
+
+#[test]
+fn second_send_task_to_same_worker_in_one_reply_is_rejected() {
+    use agent_lab::model::TaskSession;
+    use agent_lab::overseer::executor::process_reply;
+
+    let mut fx = Fx::new();
+    let eo = fx.eo();
+    let lo = fx.lo("Backend");
+    let reply = r#"```agentlab-actions
+[
+  {"action":"SendTask","target":"Builder","prompt":"first","session":"fresh"},
+  {"action":"SendTask","target":"Builder","prompt":"second","session":"continue"}
+]
+```"#;
+    let report = {
+        let (mut w, g) = fx.world();
+        process_reply(&mut w, g, lo, reply, Instant::now())
+    };
+    assert_eq!(report.results.len(), 2);
+    assert!(matches!(report.results[0].1, ActionOutcome::Applied(_)));
+    assert!(
+        matches!(&report.results[1].1, ActionOutcome::Rejected(msg) if msg.contains("already")),
+        "expected duplicate-target rejection, got: {:?}",
+        report.results[1].1
+    );
+    let dispatches: Vec<_> = report
+        .effects
+        .iter()
+        .filter(|e| matches!(e, Effect::Dispatch { .. }))
+        .collect();
+    assert_eq!(dispatches.len(), 1);
+    assert!(matches!(
+        dispatches[0],
+        Effect::Dispatch {
+            session: Some(TaskSession::Fresh),
+            ..
+        }
+    ));
+
+    let two_workers = r#"```agentlab-actions
+[
+  {"action":"SendTask","target":"Builder","prompt":"a","session":"fresh"},
+  {"action":"SendTask","target":"Designer","prompt":"b","session":"fresh"}
+]
+```"#;
+    let report2 = {
+        let (mut w, g) = fx.world();
+        process_reply(&mut w, g, eo, two_workers, Instant::now())
+    };
+    assert!(matches!(report2.results[0].1, ActionOutcome::Applied(_)));
+    assert!(matches!(report2.results[1].1, ActionOutcome::Applied(_)));
+}

@@ -34,7 +34,7 @@ uses the idle-reset rule. Optional fields can be left out.
 | `DeleteAgent` | `agent` | EO, needs user approval |
 | `LinkLabs` | `from`, `to`, `label`?, `share_workspace_dir`? | EO |
 | `UnlinkLabs` | `from`, `to` | EO, needs user approval |
-| `SendTask` | `target` (agent, or a Lab meaning its Lab Overseer), `prompt`, `session`? (`"fresh"` or `"continue"`; `"fresh"` is workers only) | EO; LO to its own workers |
+| `SendTask` | `target` (agent, or a Lab meaning its Lab Overseer), `prompt`, `session`? (`"fresh"` or `"continue"`; `"fresh"` is workers only; at most one task per agent per reply) | EO; LO to its own workers |
 | `CreateWorkflow` | `name`, `lab`?, `trigger`? (`{"type":"manual"}`, `{"type":"interval","minutes":30}`, `{"type":"cron","expression":"0 0 2 * * *"}`; cron is in the machine's local time, not UTC), `steps` (`[{"agent":..,"prompt":..}]`), `enabled`? | EO |
 | `TriggerWorkflow` | `workflow`, `input`? | EO |
 | `SetScheduler` | `enabled` | EO |

@@ -274,6 +274,11 @@ impl AgentLabApp {
             RuntimeEvent::SessionCompacted {
                 agent_id, after, ..
             } => self.record_compaction(*agent_id, *after),
+            RuntimeEvent::TurnFailed {
+                agent_id,
+                cli_started: true,
+                ..
+            } => self.touch_usage(*agent_id),
             _ => {}
         }
     }
