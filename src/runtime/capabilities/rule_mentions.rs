@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
@@ -7,10 +7,19 @@ use crate::runtime::slash::dir_paths;
 
 const SKIPPED_FOLDERS: [&str; 3] = [".git", "target", "node_modules"];
 const MAX_GLOB_ALTERNATIVES: usize = 256;
+const MAX_WALKED_ENTRIES_PER_LAB: usize = 50_000;
 
 pub fn read_rule_mentions(
     user_claude_dir: &Path,
     lab_roots: &[PathBuf],
+) -> Option<BTreeSet<String>> {
+    read_with_limit(user_claude_dir, lab_roots, MAX_WALKED_ENTRIES_PER_LAB)
+}
+
+fn read_with_limit(
+    user_claude_dir: &Path,
+    lab_roots: &[PathBuf],
+    max_entries: usize,
 ) -> Option<BTreeSet<String>> {
     let mut names = rule_names(&read_or_empty_if_missing(&user_claude_dir.join("CLAUDE.md")).ok()?);
     let roots: BTreeSet<&PathBuf> = lab_roots.iter().collect();
@@ -23,24 +32,15 @@ pub fn read_rule_mentions(
         ));
     }
 
-    let mut scoped = Vec::new();
+    let mut scoped: BTreeMap<Vec<String>, BTreeSet<String>> = BTreeMap::new();
     for file in rule_files(user_claude_dir, &roots) {
         let text = read_or_empty_if_missing(&file).unwrap_or_default();
-        let globs = scope_globs(&text);
-        if globs.is_empty() {
-            names.extend(rule_names(&text));
-        } else {
-            scoped.push((globs, rule_names(&text)));
+        match scope_globs(&file, &text) {
+            Some(globs) => scoped.entry(globs).or_default().extend(rule_names(&text)),
+            None => names.extend(rule_names(&text)),
         }
     }
-    let wanted = scoped.iter().flat_map(|(globs, _)| globs.clone()).collect();
-    let unmatched = unmatched_globs(&roots, wanted);
-    names.extend(
-        scoped
-            .into_iter()
-            .filter(|(globs, _)| globs.iter().any(|glob| !unmatched.contains(glob)))
-            .flat_map(|(_, names)| names),
-    );
+    names.extend(names_of_matching_rules(&roots, scoped, max_entries));
     Some(names)
 }
 
@@ -75,40 +75,80 @@ fn rule_files(user_claude_dir: &Path, roots: &BTreeSet<&PathBuf>) -> Vec<PathBuf
     files
 }
 
-fn unmatched_globs(roots: &BTreeSet<&PathBuf>, mut globs: BTreeSet<String>) -> BTreeSet<String> {
+fn names_of_matching_rules(
+    roots: &BTreeSet<&PathBuf>,
+    mut undecided: BTreeMap<Vec<String>, BTreeSet<String>>,
+    max_entries: usize,
+) -> BTreeSet<String> {
+    undecided.retain(|globs, _| !globs.is_empty());
+    let mut found = BTreeSet::new();
     for root in roots {
-        let mut folders = vec![root.to_path_buf()];
-        while let Some(folder) = folders.pop() {
-            if globs.is_empty() {
-                return globs;
-            }
-            for path in dir_paths(&folder) {
-                let is_real_folder = path.symlink_metadata().is_ok_and(|meta| meta.is_dir());
-                if is_real_folder {
-                    let name = path.file_name().unwrap_or_default();
-                    if !SKIPPED_FOLDERS.iter().any(|skipped| name == *skipped) {
-                        folders.push(path);
-                    }
-                } else if let Ok(relative) = path.strip_prefix(root) {
-                    let relative = relative.to_string_lossy();
-                    globs.retain(|glob| !glob_matches(glob, &relative));
+        if undecided.is_empty() {
+            break;
+        }
+        let is_decided = walk_lab(root, max_entries, |file| {
+            undecided.retain(|globs, names| {
+                let is_match = globs.iter().any(|glob| glob_matches(glob, file));
+                if is_match {
+                    found.append(names);
                 }
+                !is_match
+            });
+            undecided.is_empty()
+        });
+        if !is_decided {
+            tracing::warn!(
+                "Stopped after {max_entries} entries in {}; rules without a matching file so \
+                 far count as needed",
+                root.display()
+            );
+            found.extend(undecided.into_values().flatten());
+            break;
+        }
+    }
+    found
+}
+
+fn walk_lab(root: &Path, max_entries: usize, mut is_done: impl FnMut(&str) -> bool) -> bool {
+    let mut folders = VecDeque::from([root.to_path_buf()]);
+    let mut entries = 0;
+    while let Some(folder) = folders.pop_front() {
+        for path in dir_paths(&folder) {
+            if entries == max_entries {
+                return false;
+            }
+            entries += 1;
+            if path.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
+                let name = path.file_name().unwrap_or_default();
+                if !SKIPPED_FOLDERS.iter().any(|skipped| name == *skipped) {
+                    folders.push_back(path);
+                }
+                continue;
+            }
+            let relative = path.strip_prefix(root).unwrap_or(&path);
+            if is_done(&relative.to_string_lossy()) {
+                return true;
             }
         }
     }
-    globs
+    true
 }
 
-fn scope_globs(text: &str) -> Vec<String> {
-    let mut lines = text.trim_start_matches('\u{feff}').lines();
+fn scope_globs(file: &Path, text: &str) -> Option<Vec<String>> {
+    let text = text.trim_start_matches('\u{feff}');
+    let mut lines = text.lines();
     if lines.next().map(str::trim) != Some("---") {
-        return Vec::new();
+        return None;
+    }
+    if !lines.clone().any(|line| line.trim() == "---") {
+        tracing::warn!(
+            "Unclosed frontmatter in {}; the rule counts for every Lab",
+            file.display()
+        );
+        return None;
     }
     let mut block = lines.take_while(|line| line.trim() != "---");
-    let Some(inline) = block.find_map(|line| line.strip_prefix("paths:")) else {
-        return Vec::new();
-    };
-    let inline = without_comment(inline);
+    let inline = without_comment(block.find_map(|line| line.strip_prefix("paths:"))?);
     let values: Vec<&str> = if inline.is_empty() {
         block
             .map(str::trim)
@@ -120,12 +160,25 @@ fn scope_globs(text: &str) -> Vec<String> {
         let list = inline.strip_prefix('[').and_then(|l| l.strip_suffix(']'));
         split_outside_braces(list.unwrap_or(inline))
     };
-    values
+    let globs: Vec<&str> = values
         .into_iter()
-        .map(|value| value.trim().trim_matches(['"', '\'']).to_string())
+        .map(|value| value.trim().trim_matches(['"', '\'']))
         .filter(|glob| !glob.is_empty())
-        .flat_map(|glob| brace_alternatives(&glob))
-        .collect()
+        .collect();
+    if globs.is_empty() {
+        return None;
+    }
+    let alternatives = globs.into_iter().filter_map(|glob| {
+        let found = brace_alternatives(glob);
+        if found.is_none() {
+            tracing::warn!(
+                "Too many alternatives in a path of {}; that path is ignored",
+                file.display()
+            );
+        }
+        found
+    });
+    Some(alternatives.flatten().collect())
 }
 
 fn without_comment(value: &str) -> &str {
@@ -133,6 +186,12 @@ fn without_comment(value: &str) -> &str {
 }
 
 fn glob_matches(glob: &str, path: &str) -> bool {
+    let glob_name = glob.rsplit('/').next().unwrap_or_default();
+    let file_name = path.rsplit('/').next().unwrap_or_default();
+    let is_any_name = glob_name.is_empty() || glob_name == "**";
+    if !is_any_name && !segment_matches(glob_name, file_name) {
+        return false;
+    }
     let segments: Vec<&str> = path.split('/').collect();
     let glob = glob.trim_start_matches("./").trim_start_matches('/');
     let whole_folder = glob.ends_with('/').then_some("**");
@@ -146,6 +205,13 @@ fn glob_matches(glob: &str, path: &str) -> bool {
 }
 
 fn segment_matches(pattern: &str, name: &str) -> bool {
+    let is_literal = |text: &str| !text.contains(['*', '?']);
+    if is_literal(pattern) {
+        return pattern == name;
+    }
+    if let Some(suffix) = pattern.strip_prefix('*').filter(|rest| is_literal(rest)) {
+        return name.ends_with(suffix);
+    }
     let name: Vec<char> = name.chars().collect();
     let is_wildcard = |p: &char| *p == '*';
     matches_sequence(pattern.chars(), &name, is_wildcard, |p, c| {
@@ -175,24 +241,25 @@ fn matches_sequence<P, T>(
     reachable[items.len()]
 }
 
-fn brace_alternatives(glob: &str) -> Vec<String> {
+fn brace_alternatives(glob: &str) -> Option<Vec<String>> {
     let mut pending = vec![glob.to_string()];
     let mut done = Vec::new();
     while let Some(glob) = pending.pop() {
-        if done.len() + pending.len() >= MAX_GLOB_ALTERNATIVES {
-            tracing::warn!("Too many alternatives in a rule path; some are ignored: {glob}");
-            break;
+        let Some((before, group, after)) = brace_group(&glob) else {
+            done.push(glob);
+            continue;
+        };
+        let choices = split_outside_braces(group);
+        if done.len() + pending.len() + choices.len() > MAX_GLOB_ALTERNATIVES {
+            return None;
         }
-        match brace_group(&glob) {
-            Some((before, group, after)) => pending.extend(
-                split_outside_braces(group)
-                    .into_iter()
-                    .map(|choice| format!("{before}{choice}{after}")),
-            ),
-            None => done.push(glob),
-        }
+        pending.extend(
+            choices
+                .into_iter()
+                .map(|choice| format!("{before}{choice}{after}")),
+        );
     }
-    done
+    Some(done)
 }
 
 fn brace_group(glob: &str) -> Option<(&str, &str, &str)> {
@@ -370,6 +437,139 @@ mod tests {
         );
     }
 
+    const GO_RULE: (&str, &str) = (
+        "home/rules/go.md",
+        "---\npaths: \"**/*.go\"\n---\nUse **go-reviewer**.",
+    );
+
+    fn mentions_and_logs(
+        tree: &TempTree,
+        max_entries: usize,
+    ) -> (Option<BTreeSet<String>>, String) {
+        let mut found = None;
+        let logs = logs_of(|| {
+            found = read_with_limit(&tree.0.join("home"), &[tree.0.join("lab")], max_entries);
+        });
+        (found, logs)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_walk_ends_when_every_rule_has_one_matching_glob() {
+        use std::os::unix::fs::PermissionsExt;
+        let tree = TempTree::new(&[
+            (
+                "home/rules/rust.md",
+                "---\npaths: \"**/*.rs, **/Cargo.toml\"\n---\nUse **rust-reviewer**.",
+            ),
+            ("lab/main.rs", ""),
+            ("lab/closed/a.txt", ""),
+        ]);
+        let closed = tree.0.join("lab/closed");
+        let set_mode = |mode| {
+            std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        set_mode(0o000);
+        let (found, logs) = mentions_and_logs(&tree, 10);
+        set_mode(0o755);
+        assert_eq!(found, Some(set(&["rust-reviewer"])));
+        assert_eq!(logs, "", "the walk went on into the closed folder");
+    }
+
+    #[test]
+    fn a_lab_with_too_many_files_marks_the_undecided_rules_and_is_logged() {
+        let tree = TempTree::new(&[
+            GO_RULE,
+            ("lab/a.txt", ""),
+            ("lab/b.txt", ""),
+            ("lab/c.txt", ""),
+        ]);
+        let (found, logs) = mentions_and_logs(&tree, 2);
+        assert_eq!(found, Some(set(&["go-reviewer"])));
+        let lab = tree.0.join("lab");
+        assert!(
+            logs.contains(&format!("Stopped after 2 entries in {}", lab.display())),
+            "{logs}"
+        );
+
+        let (found, logs) = mentions_and_logs(&tree, 3);
+        assert_eq!(found, Some(BTreeSet::new()));
+        assert_eq!(logs, "");
+    }
+
+    #[test]
+    fn a_rule_whose_path_has_too_many_alternatives_is_skipped_and_logged() {
+        let rule = format!(
+            "---\npaths: \"{}\"\n---\nUse **planner**.",
+            "{a,b}".repeat(40)
+        );
+        let tree = TempTree::new(&[("home/rules/huge.md", &rule), ("lab/a.txt", "")]);
+        let (found, logs) = mentions_and_logs(&tree, 10);
+        assert_eq!(found, Some(BTreeSet::new()));
+        let file = tree.0.join("home/rules/huge.md");
+        assert!(logs.contains("Too many alternatives"), "{logs}");
+        assert!(logs.contains(&file.display().to_string()), "{logs}");
+    }
+
+    #[test]
+    fn a_rule_with_unclosed_frontmatter_always_counts_and_is_logged() {
+        let tree = TempTree::new(&[
+            (
+                "home/rules/open.md",
+                "---\npaths: \"**/*.go\"\nUse **go-reviewer**.",
+            ),
+            ("lab/a.txt", ""),
+        ]);
+        let (found, logs) = mentions_and_logs(&tree, 10);
+        assert_eq!(found, Some(set(&["go-reviewer"])));
+        let file = tree.0.join("home/rules/open.md");
+        let line = format!("Unclosed frontmatter in {}", file.display());
+        assert!(logs.contains(&line), "{logs}");
+    }
+
+    #[test]
+    fn malformed_frontmatter_without_usable_paths_leaves_a_rule_unscoped() {
+        for front in [
+            "",
+            "paths",
+            "paths: []",
+            "paths:\n  key: value",
+            ": [}\n\t- x",
+        ] {
+            let rule = format!("---\n{front}\n---\nUse **planner**.");
+            let found = mentions(&[("home/rules/a.md", &rule)]);
+            assert_eq!(found, Some(set(&["planner"])), "{front}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_loop_inside_a_lab_is_not_followed() {
+        let tree = TempTree::new(&[GO_RULE, ("lab/src/a.txt", "")]);
+        std::os::unix::fs::symlink(tree.0.join("lab"), tree.0.join("lab/src/loop")).unwrap();
+        let (found, logs) = mentions_and_logs(&tree, 10);
+        assert_eq!(found, Some(BTreeSet::new()));
+        assert_eq!(logs, "");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_lab_folder_is_logged_and_the_others_still_count() {
+        use std::os::unix::fs::PermissionsExt;
+        let tree = TempTree::new(&[GO_RULE, ("lab/closed/a.txt", ""), ("lab/open/b/c.go", "")]);
+        let closed = tree.0.join("lab/closed");
+        let set_mode = |mode| {
+            std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        set_mode(0o000);
+        let is_enforced = std::fs::read_dir(&closed).is_err();
+        let (found, logs) = mentions_and_logs(&tree, 10);
+        set_mode(0o755);
+        assert_eq!(found, Some(set(&["go-reviewer"])));
+        let line = format!("Cannot scan {}", closed.display());
+        assert!(!is_enforced || logs.contains(&line), "{logs}");
+    }
+
     #[test]
     fn scope_globs_reads_lists_and_single_values() {
         let expected = set(&["src/**/*.ts", "src/**/*.tsx", "**/go.mod"]);
@@ -380,7 +580,7 @@ mod tests {
             "paths: src/**/*.{ts,tsx}, **/go.mod",
         ] {
             let text = format!("---\n{paths}\n---\n- not a path");
-            let found = BTreeSet::from_iter(scope_globs(&text));
+            let found = BTreeSet::from_iter(scope_globs(Path::new("rule.md"), &text).unwrap());
             assert_eq!(found, expected, "{paths}");
         }
         for unscoped in [
@@ -388,7 +588,11 @@ mod tests {
             "---\nname: x\n---\npaths: y",
             "---\npaths:\n---\n",
         ] {
-            assert!(scope_globs(unscoped).is_empty(), "{unscoped}");
+            assert_eq!(
+                scope_globs(Path::new("rule.md"), unscoped),
+                None,
+                "{unscoped}"
+            );
         }
     }
 
@@ -420,7 +624,7 @@ mod tests {
 
     #[test]
     fn braces_are_written_out_up_to_a_limit() {
-        let found = BTreeSet::from_iter(brace_alternatives("{src,lib/{a,b}}/*.{ts,js}"));
+        let found = BTreeSet::from_iter(brace_alternatives("{src,lib/{a,b}}/*.{ts,js}").unwrap());
         let expected = [
             "lib/a/*.js",
             "lib/a/*.ts",
@@ -430,11 +634,8 @@ mod tests {
             "src/*.ts",
         ];
         assert_eq!(found, set(&expected));
-        assert_eq!(brace_alternatives("open{a"), ["open{a"]);
-        let logs = logs_of(|| {
-            let many = brace_alternatives(&"{a,b}".repeat(40));
-            assert!(many.len() <= MAX_GLOB_ALTERNATIVES);
-        });
-        assert!(logs.contains("Too many alternatives"), "{logs}");
+        assert_eq!(brace_alternatives("open{a").unwrap(), ["open{a"]);
+        assert_eq!(brace_alternatives(&"{a,b}".repeat(8)).unwrap().len(), 256);
+        assert_eq!(brace_alternatives(&"{a,b}".repeat(9)), None);
     }
 }
