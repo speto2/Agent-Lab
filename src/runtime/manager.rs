@@ -869,7 +869,7 @@ fn spawn_capability_scan(
             let user_dir = home.join(".claude");
             (
                 crate::runtime::capabilities::scan_capabilities(&user_dir, &lab_roots),
-                crate::runtime::capabilities::read_rule_mentions(&user_dir),
+                crate::runtime::capabilities::read_rule_mentions(&user_dir, &lab_roots),
             )
         })
         .await;

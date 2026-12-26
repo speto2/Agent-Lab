@@ -20,6 +20,6 @@ Cross-cutting rules that no single card owns, and what outside the repository th
   - SQLite DB (WAL): `ProjectDirs::from("dev", "agent-lab", "AgentLab")` -> `~/.local/share/agentlab/agent_lab.db` on Linux, fallback `.agent_lab.db` (`src/main.rs`).
   - Local CLIs on `PATH`: `agy` (`--output-format stream-json`, `models`, `quota`, `mcp list`) and `claude` (`-p --output-format stream-json`).
   - Local files read for discovery/usage: `~/.gemini/antigravity-cli/mcp/` (`src/runtime/agy.rs`), `~/.claude/history.jsonl` and `~/.claude/stats-cache.json` (`src/runtime/claude.rs`).
-  - Capability scan: `~/.claude/{skills,commands,agents}` and `~/.claude/CLAUDE.md`, plus the same folders in each Lab's `.claude` (`src/runtime/capabilities.rs`). Read only.
+  - Capability scan: `~/.claude/{skills,commands,agents,rules}` and `~/.claude/CLAUDE.md`, plus the same folders in each Lab's `.claude` and the Lab's `CLAUDE.md` and `AGENTS.md` (`src/runtime/capabilities.rs`). Rules with `paths:` also need the file names in each Lab, without `.git`, `target` and `node_modules`. Read only.
   - Loopback HTTP port `127.0.0.1:47600` (`remote_port`), open only while `remote_enabled` is on (`src/remote/server.rs`).
   - Workspace directories configured in `Lab.folders` (passed via `--add-dir` / `cwd` to spawned CLI agents).
