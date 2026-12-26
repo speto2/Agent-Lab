@@ -12,4 +12,4 @@ mod turn;
 mod turn_slots;
 
 pub use manager::{session_is_stale, spawn_runtime, RuntimeCommand, RuntimeHandle};
-pub use protocol::{RuntimeEvent, SessionPolicy, TurnId, TurnRequest};
+pub use protocol::{RuntimeEvent, SessionPolicy, SessionResetReason, TurnId, TurnRequest};

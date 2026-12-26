@@ -1,13 +1,14 @@
 //! Compact text snapshots of the environment, prepended to overseer turns.
 
-use chrono::Local;
+use chrono::{Local, Utc};
 use std::collections::HashMap;
 use std::fmt::Write;
 use uuid::Uuid;
 
 use crate::model::{
-    find_preset_by_id, AgentConfig, AgentStatus, BehaviorPreset, CapabilityProfile, ChatMessage,
-    Lab, LabLink, MemoryEntry, MessageRole, PresetKind, Provider, Workflow,
+    find_preset_by_id, AgentConfig, AgentStatus, AgentUsageStats, BehaviorPreset,
+    CapabilityProfile, ChatMessage, Lab, LabLink, MemoryEntry, MessageRole, PresetKind, Provider,
+    Workflow,
 };
 use crate::overseer::memory::render_for_snapshot;
 
@@ -22,6 +23,7 @@ pub struct SnapshotInput<'a> {
     pub labs: &'a [Lab],
     pub agents: &'a [AgentConfig],
     pub statuses: &'a HashMap<Uuid, AgentStatus>,
+    pub usage_stats: &'a HashMap<Uuid, AgentUsageStats>,
     pub links: &'a [LabLink],
     pub workflows: &'a [Workflow],
     pub messages: &'a HashMap<Uuid, Vec<ChatMessage>>,
@@ -83,6 +85,30 @@ fn auto_watch_text(lab: &Lab, global: bool) -> String {
     }
 }
 
+fn format_context_tokens(tokens: u64) -> String {
+    if tokens >= 1_000 {
+        format!("{}K", tokens / 1_000)
+    } else {
+        tokens.to_string()
+    }
+}
+
+fn format_idle_duration(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3_600 {
+        format!("{}m", secs / 60)
+    } else {
+        let hours = secs / 3_600;
+        let mins = (secs % 3_600) / 60;
+        if mins == 0 {
+            format!("{hours}h")
+        } else {
+            format!("{hours}h{mins}m")
+        }
+    }
+}
+
 fn write_agent(out: &mut String, input: &SnapshotInput<'_>, a: &AgentConfig, last_message: bool) {
     let _ = write!(
         out,
@@ -113,6 +139,23 @@ fn write_agent(out: &mut String, input: &SnapshotInput<'_>, a: &AgentConfig, las
     }
     if let Some(e) = a.effort {
         let _ = write!(out, " effort={}", e.as_cli_arg());
+    }
+    if !a.is_overseer() {
+        let has_session = a.session_id.as_deref().is_some_and(|s| !s.is_empty());
+        if has_session {
+            let stats = input.usage_stats.get(&a.id);
+            let tokens = stats.map(|s| s.last_context_tokens).unwrap_or(0);
+            let _ = write!(out, " session={}", format_context_tokens(tokens));
+            if let Some(last_active) = stats.and_then(|s| s.last_active) {
+                let secs = Utc::now()
+                    .signed_duration_since(last_active)
+                    .num_seconds()
+                    .max(0) as u64;
+                let _ = write!(out, " idle={}", format_idle_duration(secs));
+            }
+        } else {
+            out.push_str(" session=none");
+        }
     }
     if last_message {
         let last = input.messages.get(&a.id).and_then(|msgs| {

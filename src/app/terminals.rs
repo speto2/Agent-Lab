@@ -77,6 +77,7 @@ impl AgentLabApp {
             auto_compact_window: None,
             browser_mcp,
             capability_limits: self.capabilities.limits_for(&agent),
+            task_session: None,
         };
 
         let has_session = agent.session_id.as_deref().is_some_and(|s| !s.is_empty());

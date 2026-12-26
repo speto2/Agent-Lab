@@ -1,5 +1,5 @@
 use super::*;
-use crate::model::{AgentConfig, Lab};
+use crate::model::{AgentConfig, Lab, TaskSession, TurnUsage};
 use std::path::PathBuf;
 
 const CRASHED: &str = "the CLI crashed";
@@ -81,6 +81,7 @@ fn bench() -> Bench {
         auto_compact_window: None,
         browser_mcp: None,
         capability_limits: None,
+        task_session: None,
     };
     Bench {
         runner: Arc::new(runner),
@@ -157,6 +158,102 @@ fn session_resets(events: &[RuntimeEvent]) -> Vec<TurnId> {
             _ => None,
         })
         .collect()
+}
+
+fn session_reset_reasons(events: &[RuntimeEvent]) -> Vec<(TurnId, SessionResetReason)> {
+    events
+        .iter()
+        .filter_map(|ev| match ev {
+            RuntimeEvent::SessionReset {
+                turn_id, reason, ..
+            } => Some((*turn_id, *reason)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn cli_that_completes_with_session(
+    started: mpsc::UnboundedSender<RunningCli>,
+    new_session: &'static str,
+) -> CliLauncher {
+    Box::new(move |req, events, cancel_rx| {
+        let (cancelled_tx, cancelled) = oneshot::channel();
+        let (exit, mut exit_rx) = oneshot::channel();
+        let _ = started.send(RunningCli {
+            turn_id: req.turn_id,
+            session_id: req.agent.session_id.clone(),
+            cancelled,
+            exit,
+        });
+        Box::pin(async move {
+            let _events = events;
+            tokio::select! {
+                _ = cancel_rx => {
+                    let _ = cancelled_tx.send(());
+                    let _ = exit_rx.await;
+                    Err(TURN_CANCELLED.to_string())
+                }
+                _ = &mut exit_rx => Ok(TurnOutcome {
+                    final_text: "ok".to_string(),
+                    session_id: Some(new_session.to_string()),
+                    usage: TurnUsage::default(),
+                    duration_secs: 0.1,
+                    permission_blocked: None,
+                }),
+            }
+        })
+    })
+}
+
+fn bench_with_launcher(
+    make_launcher: impl FnOnce(mpsc::UnboundedSender<RunningCli>) -> CliLauncher,
+) -> Bench {
+    let store = Store::open_in_memory().unwrap();
+    let lab = Lab::new("Lab", PathBuf::from("/tmp/manager-test"), [0.0, 0.0]);
+    let agent = AgentConfig::new(lab.id, "Builder", "Eng", Provider::Claude);
+    store.upsert_lab(&lab).unwrap();
+    store.upsert_agent(&agent).unwrap();
+    let (started, clis) = mpsc::unbounded_channel();
+    let (event_tx, events) = mpsc::unbounded_channel();
+    let runner = TurnRunner {
+        launch_cli: make_launcher(started),
+        store,
+        event_tx,
+        repaint_ctx: Arc::new(Mutex::new(None)),
+        slots: Arc::new(TurnSlots::default()),
+        terminal_agents: Mutex::new(HashSet::new()),
+        session_policy: Mutex::new(SessionPolicy {
+            idle_reset_secs: 300,
+            min_context_tokens: 30_000,
+            auto_compact_tokens: 0,
+        }),
+        compact_cooldowns: Mutex::new(HashMap::new()),
+    };
+    let request = TurnRequest {
+        turn_id: TurnId::default(),
+        agent,
+        lab,
+        linked_dirs: Vec::new(),
+        prompt: "go".to_string(),
+        user_prompt: "go".to_string(),
+        permission_override: None,
+        timeout_secs: None,
+        is_workflow: false,
+        behavior_reminder: None,
+        worker_reminder: None,
+        raw_prompt: false,
+        force_system_prompt: false,
+        auto_compact_window: None,
+        browser_mcp: None,
+        capability_limits: None,
+        task_session: None,
+    };
+    Bench {
+        runner: Arc::new(runner),
+        clis,
+        events,
+        request,
+    }
 }
 
 #[tokio::test]
@@ -330,4 +427,135 @@ async fn a_turn_refused_before_cli_starts_does_not_touch_stats() {
         .unwrap();
     assert_eq!(after.last_active, Some(old_time));
     assert_eq!(after.total_turns, 1);
+}
+
+#[tokio::test]
+async fn fresh_drops_a_recent_session_and_emits_one_reset() {
+    let mut b = bench();
+    let agent_id = b.request.agent.id;
+    let mut stats = AgentUsageStats::empty(agent_id);
+    stats.last_active = Some(Utc::now());
+    stats.last_context_tokens = 50_000;
+    b.runner.store.upsert_usage_stats(&stats).unwrap();
+    b.runner
+        .store
+        .update_agent_session(agent_id, Some("sess-1"))
+        .unwrap();
+
+    let turn = b.start(|req| {
+        req.agent.session_id = Some("sess-1".to_string());
+        req.task_session = Some(TaskSession::Fresh);
+    });
+    let cli = b.next_cli().await;
+    assert_eq!(cli.turn_id, turn);
+    assert_eq!(cli.session_id, None);
+    assert_eq!(
+        session_reset_reasons(&b.seen_events()),
+        [(turn, SessionResetReason::NewTask)]
+    );
+    let stored = b
+        .runner
+        .store
+        .load_all_agents()
+        .unwrap()
+        .into_iter()
+        .find(|a| a.id == agent_id)
+        .unwrap();
+    assert_eq!(stored.session_id, None);
+    cli.exit.send(()).unwrap();
+}
+
+#[tokio::test]
+async fn fresh_without_a_session_emits_no_reset() {
+    let mut b = bench();
+    let turn = b.start(|req| {
+        req.agent.session_id = None;
+        req.task_session = Some(TaskSession::Fresh);
+    });
+    let cli = b.next_cli().await;
+    assert_eq!(cli.turn_id, turn);
+    assert_eq!(cli.session_id, None);
+    assert!(session_resets(&b.seen_events()).is_empty());
+    cli.exit.send(()).unwrap();
+}
+
+#[tokio::test]
+async fn continue_keeps_a_stale_session() {
+    let mut b = bench();
+    b.make_session_stale();
+    let turn = b.start(|req| {
+        req.agent.session_id = Some("sess-stale".to_string());
+        req.task_session = Some(TaskSession::Continue);
+    });
+    let cli = b.next_cli().await;
+    assert_eq!(cli.turn_id, turn);
+    assert_eq!(cli.session_id.as_deref(), Some("sess-stale"));
+    assert!(session_resets(&b.seen_events()).is_empty());
+    cli.exit.send(()).unwrap();
+}
+
+#[tokio::test]
+async fn none_task_session_keeps_today_idle_rule() {
+    let mut b = bench();
+    let agent_id = b.request.agent.id;
+    let mut stats = AgentUsageStats::empty(agent_id);
+    stats.last_active = Some(Utc::now());
+    stats.last_context_tokens = 50_000;
+    b.runner.store.upsert_usage_stats(&stats).unwrap();
+
+    let recent = b.start(|req| {
+        req.agent.session_id = Some("sess-1".to_string());
+        req.task_session = None;
+    });
+    let cli1 = b.next_cli().await;
+    assert_eq!(cli1.turn_id, recent);
+    assert_eq!(cli1.session_id.as_deref(), Some("sess-1"));
+    assert!(session_resets(&b.seen_events()).is_empty());
+    cli1.exit.send(()).unwrap();
+    let_other_tasks_run().await;
+    let _ = b.seen_events();
+
+    b.make_session_stale();
+    let stale = b.start(|req| {
+        req.agent.session_id = Some("sess-1".to_string());
+        req.task_session = None;
+    });
+    let cli2 = b.next_cli().await;
+    assert_eq!(cli2.turn_id, stale);
+    assert_eq!(cli2.session_id, None);
+    let reasons = session_reset_reasons(&b.seen_events());
+    assert_eq!(reasons.len(), 1);
+    assert_eq!(reasons[0].0, stale);
+    assert!(matches!(reasons[0].1, SessionResetReason::Idle { .. }));
+    cli2.exit.send(()).unwrap();
+}
+
+#[tokio::test]
+async fn fresh_turn_saves_the_newly_created_session() {
+    let mut b = bench_with_launcher(|tx| cli_that_completes_with_session(tx, "sess-new"));
+    let agent_id = b.request.agent.id;
+    b.runner
+        .store
+        .update_agent_session(agent_id, Some("sess-old"))
+        .unwrap();
+
+    let turn = b.start(|req| {
+        req.agent.session_id = Some("sess-old".to_string());
+        req.task_session = Some(TaskSession::Fresh);
+    });
+    let cli = b.next_cli().await;
+    assert_eq!(cli.turn_id, turn);
+    assert_eq!(cli.session_id, None);
+    cli.exit.send(()).unwrap();
+    let_other_tasks_run().await;
+
+    let stored = b
+        .runner
+        .store
+        .load_all_agents()
+        .unwrap()
+        .into_iter()
+        .find(|a| a.id == agent_id)
+        .unwrap();
+    assert_eq!(stored.session_id.as_deref(), Some("sess-new"));
 }

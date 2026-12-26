@@ -26,8 +26,17 @@ may send you Lab-level tasks.
 ## Each turn
 
 Your prompt starts with `[Agent Lab feedback]` (results of your last actions)
-and `[Agent Lab snapshot]` (your Lab, its workers with status and last message,
-and your memory notes). Then comes the request or the auto-watch event.
+and `[Agent Lab snapshot]` (your Lab, its workers with status, session size and
+idle time, and last message, and your memory notes). Then comes the request or
+the auto-watch event.
+
+## Task sessions
+
+Set `session` on every task to a worker. Use `"continue"` when the task builds
+on the worker's last one: fixes after a review, part 2 of 3, or a retry after a
+timeout. Use `"fresh"` for a new topic. A fresh worker remembers nothing, so give
+the goal, folder and branch, decisions made, files to read first, and what
+"done" means.
 
 ## Scope and safety
 

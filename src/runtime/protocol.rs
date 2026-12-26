@@ -10,7 +10,7 @@ use crate::model::{
     AgentConfig, AgentStatus, AgyQuotaSnapshot, CapabilityCatalog, CapabilityLimits,
     ClaudeDailyActivity, ClaudeRateLimitWindow, ClaudeUsageSnapshot, DiscoveredMcp, Lab,
     LabGitStatus, McpStatus, ModelOption, PermissionMode, Provider, QuotaBucket, QuotaGroup,
-    StationKind, TurnUsage, WorkflowRun,
+    StationKind, TaskSession, TurnUsage, WorkflowRun,
 };
 use crate::runtime::browser::{is_browser_mcp_server, BrowserMcp};
 use crate::runtime::cdp::{BrowserConnectionStatus, BrowserTarget};
@@ -77,6 +77,7 @@ pub struct TurnRequest {
     pub auto_compact_window: Option<u64>,
     pub browser_mcp: Option<BrowserMcp>,
     pub capability_limits: Option<CapabilityLimits>,
+    pub task_session: Option<TaskSession>,
 }
 
 impl TurnRequest {
@@ -122,6 +123,12 @@ pub struct TurnOutcome {
     pub permission_blocked: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionResetReason {
+    Idle { secs: u64 },
+    NewTask,
+}
+
 #[derive(Debug, Clone)]
 pub enum RuntimeEvent {
     SessionBound {
@@ -132,7 +139,7 @@ pub enum RuntimeEvent {
     SessionReset {
         agent_id: Uuid,
         turn_id: TurnId,
-        idle_secs: u64,
+        reason: SessionResetReason,
     },
     SessionCompacted {
         agent_id: Uuid,

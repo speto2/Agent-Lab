@@ -2,7 +2,9 @@ use std::collections::HashMap;
 use uuid::Uuid;
 
 use super::{agy_persona_step, log_db, sends_prompt_unchanged, AgentLabApp};
-use crate::model::{AgentStatus, BrowserAccess, ChatMessage, Lab, MessageRole, PermissionMode};
+use crate::model::{
+    AgentStatus, BrowserAccess, ChatMessage, Lab, MessageRole, PermissionMode, TaskSession,
+};
 use crate::overseer::guard::TaskOrigin;
 use crate::runtime::scheduler::resolve_linked_dirs;
 use crate::runtime::{RuntimeCommand, RuntimeEvent, TurnId, TurnRequest};
@@ -67,6 +69,27 @@ impl AgentLabApp {
         prompt: String,
         permission_override: Option<PermissionMode>,
         origin: TaskOrigin,
+    ) {
+        self.start_turn_inner(agent_id, prompt, permission_override, origin, None);
+    }
+
+    pub(super) fn start_task_turn(
+        &mut self,
+        agent_id: Uuid,
+        prompt: String,
+        origin: TaskOrigin,
+        task_session: Option<TaskSession>,
+    ) {
+        self.start_turn_inner(agent_id, prompt, None, origin, task_session);
+    }
+
+    fn start_turn_inner(
+        &mut self,
+        agent_id: Uuid,
+        prompt: String,
+        permission_override: Option<PermissionMode>,
+        origin: TaskOrigin,
+        task_session: Option<TaskSession>,
     ) {
         let Some(agent) = self.agents.iter().find(|a| a.id == agent_id).cloned() else {
             return;
@@ -181,6 +204,7 @@ impl AgentLabApp {
                 auto_compact_window: None,
                 browser_mcp,
                 capability_limits,
+                task_session,
             }),
         });
     }

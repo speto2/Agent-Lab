@@ -9,12 +9,12 @@ use tokio::time::{interval, timeout, Duration};
 use uuid::Uuid;
 
 use crate::db::Store;
-use crate::model::{AgentStatus, AgentUsageStats, LabGitStatus, Provider};
+use crate::model::{AgentStatus, AgentUsageStats, LabGitStatus, Provider, TaskSession};
 use crate::runtime::agy::{fetch_agy_mcps, fetch_agy_models, fetch_agy_usage, run_agy_turn};
 use crate::runtime::claude::{fetch_claude_mcps, read_claude_local_stats, run_claude_turn};
 use crate::runtime::protocol::{
-    parse_git_status_porcelain, run_discovery_command, RuntimeEvent, SessionPolicy, TurnId,
-    TurnOutcome, TurnRequest, TURN_CANCELLED,
+    parse_git_status_porcelain, run_discovery_command, RuntimeEvent, SessionPolicy,
+    SessionResetReason, TurnId, TurnOutcome, TurnRequest, TURN_CANCELLED,
 };
 use crate::runtime::scheduler::{claim_due_workflows, execute_workflow, StepExecutor};
 use crate::runtime::turn_slots::TurnSlots;
@@ -267,6 +267,60 @@ impl TurnRunner {
         let _ = self.store.upsert_usage_stats(&stats);
     }
 
+    fn apply_session_policy(
+        &self,
+        req: &mut TurnRequest,
+        policy: SessionPolicy,
+        replaces_running: bool,
+    ) {
+        let (agent_id, turn_id) = (req.agent.id, req.turn_id);
+        let has_session = req
+            .agent
+            .session_id
+            .as_deref()
+            .is_some_and(|s| !s.is_empty());
+        match req.task_session {
+            Some(TaskSession::Fresh) => {
+                req.agent.session_id = None;
+                let _ = self.store.update_agent_session(agent_id, None);
+                if has_session {
+                    self.emit(RuntimeEvent::SessionReset {
+                        agent_id,
+                        turn_id,
+                        reason: SessionResetReason::NewTask,
+                    });
+                }
+            }
+            Some(TaskSession::Continue) => {}
+            None => {
+                if !req.raw_prompt && !replaces_running && has_session {
+                    let stats = self
+                        .store
+                        .load_all_usage_stats()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .find(|s| s.agent_id == agent_id);
+                    let (last_active, last_ctx) = stats
+                        .map(|s| (s.last_active, s.last_context_tokens))
+                        .unwrap_or((None, 0));
+                    let now = Utc::now();
+                    if session_is_stale(last_active, now, policy, last_ctx) {
+                        let idle_secs = last_active
+                            .map(|t| now.signed_duration_since(t).num_seconds().max(0) as u64)
+                            .unwrap_or(policy.idle_reset_secs);
+                        req.agent.session_id = None;
+                        let _ = self.store.update_agent_session(agent_id, None);
+                        self.emit(RuntimeEvent::SessionReset {
+                            agent_id,
+                            turn_id,
+                            reason: SessionResetReason::Idle { secs: idle_secs },
+                        });
+                    }
+                }
+            }
+        }
+    }
+
     async fn run_cli(
         &self,
         req: TurnRequest,
@@ -341,35 +395,7 @@ impl TurnRunner {
         }
 
         let policy = self.session_policy();
-        let has_session = req
-            .agent
-            .session_id
-            .as_deref()
-            .is_some_and(|s| !s.is_empty());
-        if !req.raw_prompt && !replaces_running && has_session {
-            let stats = self
-                .store
-                .load_all_usage_stats()
-                .unwrap_or_default()
-                .into_iter()
-                .find(|s| s.agent_id == agent_id);
-            let (last_active, last_ctx) = stats
-                .map(|s| (s.last_active, s.last_context_tokens))
-                .unwrap_or((None, 0));
-            let now = Utc::now();
-            if session_is_stale(last_active, now, policy, last_ctx) {
-                let idle_secs = last_active
-                    .map(|t| now.signed_duration_since(t).num_seconds().max(0) as u64)
-                    .unwrap_or(policy.idle_reset_secs);
-                req.agent.session_id = None;
-                let _ = self.store.update_agent_session(agent_id, None);
-                self.emit(RuntimeEvent::SessionReset {
-                    agent_id,
-                    turn_id,
-                    idle_secs,
-                });
-            }
-        }
+        self.apply_session_policy(&mut req, policy, replaces_running);
 
         // Bridge child events so each one triggers UI repaint
         let (inner_tx, mut inner_rx) = mpsc::unbounded_channel::<RuntimeEvent>();

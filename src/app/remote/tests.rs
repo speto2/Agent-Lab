@@ -962,6 +962,7 @@ fn stall_list_is_newest_first_and_explains_each_stall() {
         OverseerAction::SendTask {
             target: "Tester".to_string(),
             prompt: "go".to_string(),
+            session: None,
         },
         ActionStatus::Rejected("dispatch chain too deep (max 10)".to_string()),
     );
@@ -2735,4 +2736,61 @@ fn a_phone_can_pair_and_send_over_http() {
     assert!(again.starts_with("HTTP/1.1 409"), "got: {again}");
     let stranger = drive(&mut b.app, post(&path, "nope", r#"{"text":"hello"}"#));
     assert!(stranger.starts_with("HTTP/1.1 401"), "got: {stranger}");
+}
+
+#[test]
+fn fresh_task_dispatch_keeps_chat_posts_note_and_does_not_report_user_stop() {
+    use crate::model::{ChatMessage, MessageRole, TaskSession};
+    use crate::runtime::SessionResetReason;
+
+    let mut b = bench();
+    let worker = b.add_agent("Tester");
+    b.app.agents[0].kind = AgentKind::LabOverseer;
+    b.app.agents[1].session_id = Some("old-worker-sess".to_string());
+    let earlier = ChatMessage::new(worker, MessageRole::Assistant, "Previous work done.");
+    b.app.messages.entry(worker).or_default().push(earlier);
+
+    b.app.handle_overseer_reply(
+        b.agent_id,
+        "```agentlab-actions\n{\"action\":\"SendTask\",\"target\":\"Tester\",\"prompt\":\"new task\",\"session\":\"fresh\"}\n```",
+    );
+
+    let sent = b.sent();
+    let req = sent
+        .iter()
+        .find_map(|cmd| match cmd {
+            RuntimeCommand::SendPrompt { req } if req.agent.id == worker => Some(req.as_ref()),
+            _ => None,
+        })
+        .expect("worker turn should be dispatched");
+    assert_eq!(req.task_session, Some(TaskSession::Fresh));
+
+    let turn_id = req.turn_id;
+    b.events
+        .send(RuntimeEvent::SessionReset {
+            agent_id: worker,
+            turn_id,
+            reason: SessionResetReason::NewTask,
+        })
+        .unwrap();
+    b.app.drain_runtime_events();
+
+    let msgs = &b.app.messages[&worker];
+    assert!(
+        msgs.iter().any(|m| m.content == "Previous work done."),
+        "earlier chat messages must be kept"
+    );
+    assert!(
+        msgs.iter()
+            .any(|m| m.content == "New task: started a fresh session"),
+        "expected fresh-session note in chat: {msgs:?}"
+    );
+    assert!(
+        !msgs
+            .iter()
+            .any(|m| m.content.to_lowercase().contains("stopped by the user")),
+        "fresh dispatch must not report stopped by the user"
+    );
+    assert_eq!(b.app.agents[1].session_id, None);
+    assert!(!b.app.turn(worker).was_stopped());
 }

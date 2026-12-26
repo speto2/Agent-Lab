@@ -43,16 +43,21 @@ impl AgentLabApp {
                     }
                 }
                 RuntimeEvent::SessionReset {
-                    agent_id,
-                    idle_secs,
-                    ..
+                    agent_id, reason, ..
                 } => {
                     if let Some(a) = self.agents.iter_mut().find(|a| a.id == agent_id) {
                         a.session_id = None;
                     }
                     self.set_agy_persona_pending(agent_id, false);
-                    let mins = (idle_secs / 60).max(1);
-                    let note = format!("Session auto-reset after {mins} min idle");
+                    let note = match reason {
+                        crate::runtime::SessionResetReason::Idle { secs } => {
+                            let mins = (secs / 60).max(1);
+                            format!("Session auto-reset after {mins} min idle")
+                        }
+                        crate::runtime::SessionResetReason::NewTask => {
+                            "New task: started a fresh session".to_string()
+                        }
+                    };
                     self.push_system_message(agent_id, note.clone());
                     self.push_activity(agent_id, "RESET", note, None);
                 }

@@ -1,5 +1,6 @@
 //! The `agentlab-actions` protocol: action types and the lenient block parser.
 
+use crate::model::TaskSession;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -104,6 +105,8 @@ pub enum OverseerAction {
     SendTask {
         target: String,
         prompt: String,
+        #[serde(default)]
+        session: Option<TaskSession>,
     },
     CreateWorkflow {
         name: String,

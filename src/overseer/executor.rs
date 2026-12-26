@@ -14,7 +14,7 @@ use crate::db::Store;
 use crate::model::{
     find_preset, AgentConfig, AgentKind, AgentStatus, BehaviorPreset, CapabilityProfile,
     EffortLevel, Lab, LabLink, LinkKind, MemorySource, PermissionMode, PresetKind, Provider,
-    Workflow, WorkflowStep, WorkflowTrigger,
+    TaskSession, Workflow, WorkflowStep, WorkflowTrigger,
 };
 use crate::overseer::actions::{parse_actions, OverseerAction, TriggerSpec};
 use crate::overseer::guard::DispatchGuard;
@@ -62,6 +62,7 @@ pub enum Effect {
         to: Uuid,
         prompt: String,
         depth: u8,
+        session: Option<TaskSession>,
     },
     Packet {
         from_lab: Uuid,
@@ -718,7 +719,11 @@ fn run(
             ))
         }
 
-        OverseerAction::SendTask { target, prompt } => {
+        OverseerAction::SendTask {
+            target,
+            prompt,
+            session,
+        } => {
             let prompt = non_empty(prompt, "prompt")?.to_string();
             let as_agent = find_by(world.agents, target, |a| a.id, |a| a.name.as_str());
             let as_lab = find_by(world.labs, target, |l| l.id, |l| l.name.as_str());
@@ -761,6 +766,12 @@ fn run(
             if target_agent.kind == AgentKind::EnvOverseer {
                 return Err("tasks cannot be sent to the Environment Overseer".to_string());
             }
+            if *session == Some(TaskSession::Fresh) && target_agent.kind != AgentKind::Worker {
+                return Err(
+                    "fresh sessions are for workers only; a Lab Overseer keeps its session so it does not forget work in progress"
+                        .to_string(),
+                );
+            }
             if actor.kind == AgentKind::LabOverseer
                 && (target_agent.lab_id != actor.lab_id || target_agent.kind != AgentKind::Worker)
             {
@@ -801,14 +812,37 @@ fn run(
                 return Err("rate limit reached (tasks per minute); wait".to_string());
             }
             guard.record_send(actor.id, now);
+            let has_session = target_agent
+                .session_id
+                .as_deref()
+                .is_some_and(|s| !s.is_empty());
+            let feedback = match session {
+                Some(TaskSession::Fresh) => {
+                    format!("task sent to \"{}\" (fresh session)", target_agent.name)
+                }
+                Some(TaskSession::Continue) if has_session => {
+                    format!(
+                        "task sent to \"{}\" (continues its session)",
+                        target_agent.name
+                    )
+                }
+                Some(TaskSession::Continue) => {
+                    format!(
+                        "task sent to \"{}\" (it had no session, so it starts fresh)",
+                        target_agent.name
+                    )
+                }
+                None => format!("task sent to \"{}\"", target_agent.name),
+            };
             Ok(Step::Applied(
-                format!("task sent to \"{}\"", target_agent.name),
+                feedback,
                 vec![
                     Effect::Dispatch {
                         from: actor.id,
                         to: target_agent.id,
                         prompt: prompt.clone(),
                         depth,
+                        session: *session,
                     },
                     Effect::Packet {
                         from_lab: actor.lab_id,
