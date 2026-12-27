@@ -270,6 +270,14 @@ pub(super) fn show_config_tab(
                         .size(typo.scaled_ui(11.0))
                         .color(theme::permission_color(draft.permission_mode)),
                 );
+                if let Some(warn) = draft.permission_mode.agy_write_warning(draft.provider) {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(warn)
+                            .size(typo.scaled_ui(11.0))
+                            .color(pal.color_warn),
+                    );
+                }
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     ui.label("Browser Access:");

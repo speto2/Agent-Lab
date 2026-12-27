@@ -54,3 +54,9 @@ All Labs, Agents, chat transcripts, usage stats, workflows, and run history are 
 `~/.local/share/agentlab/agent_lab.db`
 
 The schema version is tracked with SQLite `PRAGMA user_version`; Agent Lab applies pending migrations (`MIGRATIONS` in `src/db/store.rs`) on startup.
+
+## Known Limitations
+- **Permission modes (`agy`)**: With agy 1.6.4 and toolPermission=always-proceed, Plan and Sandbox do not stop file writes. Use a claude agent for read-only work.
+
+## License
+Agent Lab is licensed under the [MIT License](LICENSE).
