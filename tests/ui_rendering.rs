@@ -4647,3 +4647,114 @@ fn changing_the_profile_makes_the_config_dirty() {
     draft.capability_profile_id = Some("profile:x".to_string());
     assert!(agent_lab::ui::agent_window::is_config_dirty(&live, &draft));
 }
+
+#[test]
+fn agy_read_only_warning_shows_only_for_agy_plan_and_sandbox_across_pickers() {
+    use agent_lab::model::{PermissionMode, Workflow, WorkflowStep, AGY_READ_ONLY_WARNING};
+    use agent_lab::ui::lab_dialog::{show_add_agent_dialog, AddAgentDialogState};
+    use agent_lab::ui::workflow_panel::{show_workflow_panel, WorkflowPanelState};
+
+    let _theme = theme_guard();
+    let lab = Lab::new("Warn Lab", PathBuf::from("/tmp"), [40.0, 40.0]);
+    let labs = vec![lab.clone()];
+    let render_text = |mut ui_fn: Box<dyn FnMut(&egui::Context)>| {
+        let ctx = egui::Context::default();
+        placed_texts(&ctx, Vec::new(), &mut ui_fn);
+        joined(&placed_texts(&ctx, Vec::new(), &mut ui_fn))
+    };
+
+    for provider in [Provider::Agy, Provider::Claude] {
+        for mode in PermissionMode::ALL {
+            let expected = provider == Provider::Agy
+                && matches!(mode, PermissionMode::Plan | PermissionMode::Sandbox);
+
+            let mut agent = AgentConfig::new(lab.id, "Worker", "Eng", provider);
+            agent.permission_mode = mode;
+            let stats = AgentUsageStats::empty(agent.id);
+            let mut win_state = AgentWindowState {
+                active_tab: AgentTab::Config,
+                ..Default::default()
+            };
+            let ctx = egui::Context::default();
+            let mut show_cfg = |ctx: &egui::Context| {
+                let _ = show_agent_window(
+                    ctx,
+                    &agent,
+                    &labs,
+                    &AgentStatus::Idle,
+                    &[],
+                    &[],
+                    &stats,
+                    None,
+                    &[],
+                    None,
+                    &mut win_state,
+                    None,
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                );
+            };
+            placed_texts(&ctx, Vec::new(), &mut show_cfg);
+            let frame2 = placed_texts(&ctx, Vec::new(), &mut show_cfg);
+            let perm_pos = frame2
+                .iter()
+                .find(|(t, _)| t == "PERMISSIONS & GUARDRAILS")
+                .expect("PERMISSIONS & GUARDRAILS header should be rendered")
+                .1;
+            let scroll_events = vec![
+                egui::Event::PointerMoved(perm_pos),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, -400.0),
+                    modifiers: egui::Modifiers::default(),
+                },
+            ];
+            placed_texts(&ctx, scroll_events, &mut show_cfg);
+            let config_text = joined(&placed_texts(&ctx, Vec::new(), &mut show_cfg));
+            assert_eq!(
+                config_text.contains(AGY_READ_ONLY_WARNING),
+                expected,
+                "config tab mismatch for {provider:?} + {mode:?}: {config_text}"
+            );
+
+            let mut add_state = AddAgentDialogState::new(lab.id);
+            add_state.agent.provider = provider;
+            add_state.agent.permission_mode = mode;
+            let labs_a = labs.clone();
+            let add_text = render_text(Box::new(move |ctx| {
+                let _ = show_add_agent_dialog(ctx, &mut add_state, &labs_a, &[], &[], &[]);
+            }));
+            assert_eq!(
+                add_text.contains(AGY_READ_ONLY_WARNING),
+                expected,
+                "add agent dialog mismatch for {provider:?} + {mode:?}: {add_text}"
+            );
+
+            let mut wf_agent = AgentConfig::new(lab.id, "WF Worker", "Eng", provider);
+            wf_agent.permission_mode = PermissionMode::AcceptEdits;
+            let mut wf = Workflow::new("Test WF");
+            wf.lab_id = Some(lab.id);
+            let mut step = WorkflowStep::new(1, wf_agent.id, "{{input}}");
+            step.permission_override = Some(mode);
+            wf.steps.push(step);
+            let mut wf_state = WorkflowPanelState {
+                selected_id: Some(wf.id),
+                draft: Some(wf.clone()),
+                ..Default::default()
+            };
+            let workflows = [wf];
+            let agents = [wf_agent];
+            let labs_w = labs.clone();
+            let wf_text = render_text(Box::new(move |ctx| {
+                let _ = show_workflow_panel(ctx, &mut wf_state, &workflows, &[], &labs_w, &agents);
+            }));
+            assert_eq!(
+                wf_text.contains(AGY_READ_ONLY_WARNING),
+                expected,
+                "workflow panel mismatch for {provider:?} + {mode:?}: {wf_text}"
+            );
+        }
+    }
+}

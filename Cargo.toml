@@ -2,6 +2,7 @@
 name = "agent-lab"
 version = "0.1.0"
 edition = "2021"
+license = "MIT"
 description = "Native Linux desktop multi-agent lab harness for agy and claude subscriptions"
 
 [lib]

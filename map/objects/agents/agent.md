@@ -20,7 +20,7 @@ Persisting only `AgentConfig` keeps SQLite clean across restarts while allowing 
 ## Shape
 
 - `Provider`: `Agy | Claude` (`src/model/agent.rs`), defaults to distinct avatar color/shape via `Provider::default_avatar()` (`Hexagon` blue for `Agy`, `RoundedSquare` orange for `Claude`).
-- `PermissionMode`: `Plan | AcceptEdits | Auto | Sandbox | Bypass` (`src/model/agent.rs`); `is_elevated()` is true only for `Bypass`.
+- `PermissionMode`: `Plan | AcceptEdits | Auto | Sandbox | Bypass` (`src/model/agent.rs`); `is_elevated()` is true only for `Bypass`. `agy_write_warning(provider)` returns `Some(AGY_READ_ONLY_WARNING)` only for `Provider::Agy` with `Plan` or `Sandbox`.
 - `BrowserAccess`: `Off | Attach` (default `Off`, `src/model/agent.rs`); persisted as `off|attach` on `agents.browser_access` (migration v10). Enforced per agent for both Claude (`--mcp-config`/`--allowedTools` only on `Attach`) and `agy` (`--settings '{"permissions":{"deny":["mcp(labbrowser/*)"]}}'` on `Off`).
 - `EffortLevel`: `Low | Medium | High | XHigh | Max` (`src/model/agent.rs`).
 - `AvatarShape`: `Circle | Hexagon | Diamond | RoundedSquare` (`src/model/agent.rs`).

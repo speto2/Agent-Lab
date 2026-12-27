@@ -51,6 +51,8 @@ impl Provider {
     }
 }
 
+pub const AGY_READ_ONLY_WARNING: &str = "With agy 1.6.4 and toolPermission=always-proceed, Plan and Sandbox do not stop file writes. Use a claude agent for read-only work.";
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub enum PermissionMode {
     Plan,
@@ -101,6 +103,15 @@ impl PermissionMode {
 
     pub fn is_elevated(&self) -> bool {
         matches!(self, PermissionMode::Bypass)
+    }
+
+    pub fn agy_write_warning(self, provider: Provider) -> Option<&'static str> {
+        match (provider, self) {
+            (Provider::Agy, PermissionMode::Plan | PermissionMode::Sandbox) => {
+                Some(AGY_READ_ONLY_WARNING)
+            }
+            _ => None,
+        }
     }
 
     pub fn as_str(&self) -> &'static str {
@@ -541,5 +552,15 @@ mod tests {
         };
         assert_eq!(running.attention(0), None);
         assert_eq!(running.attention(5), None);
+    }
+
+    #[test]
+    fn agy_write_warning_only_triggers_for_agy_plan_and_sandbox() {
+        for mode in PermissionMode::ALL {
+            assert_eq!(mode.agy_write_warning(Provider::Claude), None);
+            let expected = matches!(mode, PermissionMode::Plan | PermissionMode::Sandbox)
+                .then_some(AGY_READ_ONLY_WARNING);
+            assert_eq!(mode.agy_write_warning(Provider::Agy), expected);
+        }
     }
 }

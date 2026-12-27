@@ -717,14 +717,31 @@ pub fn show_add_agent_dialog(
                     ui.end_row();
 
                     ui.label("Permissions:");
-                    egui::ComboBox::from_id_salt("add_agent_perm")
-                        .selected_text(state.agent.permission_mode.label())
-                        .show_ui(ui, |ui| {
-                            for m in PermissionMode::ALL {
-                                ui.selectable_value(&mut state.agent.permission_mode, m, m.label())
+                    ui.vertical(|ui| {
+                        egui::ComboBox::from_id_salt("add_agent_perm")
+                            .selected_text(state.agent.permission_mode.label())
+                            .show_ui(ui, |ui| {
+                                for m in PermissionMode::ALL {
+                                    ui.selectable_value(
+                                        &mut state.agent.permission_mode,
+                                        m,
+                                        m.label(),
+                                    )
                                     .on_hover_text(m.description());
-                            }
-                        });
+                                }
+                            });
+                        if let Some(warn) = state
+                            .agent
+                            .permission_mode
+                            .agy_write_warning(state.agent.provider)
+                        {
+                            ui.label(
+                                RichText::new(warn)
+                                    .size(theme::typography().scaled_ui(11.0))
+                                    .color(theme::palette().color_warn),
+                            );
+                        }
+                    });
                     ui.end_row();
 
                     ui.label("Avatar Image:");

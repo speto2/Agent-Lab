@@ -458,6 +458,20 @@ fn show_editor_view(
                                 ui.label("Timeout(s):");
                                 ui.add(egui::DragValue::new(&mut step.timeout_secs).range(15..=3600));
                             });
+                            let step_agent = agents.iter().find(|a| a.id == step.agent_id);
+                            let effective_perm = step
+                                .permission_override
+                                .or_else(|| step_agent.map(|a| a.permission_mode));
+                            if let (Some(agent), Some(perm)) = (step_agent, effective_perm) {
+                                if let Some(warn) = perm.agy_write_warning(agent.provider) {
+                                    ui.add_space(3.0);
+                                    ui.label(
+                                        RichText::new(warn)
+                                            .size(theme::typography().scaled_ui(11.0))
+                                            .color(pal.color_warn),
+                                    );
+                                }
+                            }
                         });
                     ui.add_space(5.0);
                 }

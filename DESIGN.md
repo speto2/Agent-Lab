@@ -88,4 +88,3 @@ Map: src/ui/theme.rs
 Map: src/ui/settings_panel.rs
 Map: src/ui/top_bar.rs
 Map: src/ui/canvas.rs
-Full: .impeccable/design-full.md (read a section when you need its detail)
