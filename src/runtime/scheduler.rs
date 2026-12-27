@@ -375,6 +375,7 @@ pub async fn execute_workflow<E: StepExecutor>(
             auto_compact_window: None,
             browser_mcp,
             capability_limits: capabilities.limits_for(&agent),
+            agy_profile_dir: None,
             task_session: None,
         };
 

@@ -39,6 +39,7 @@ fn request(provider: Provider, root: PathBuf) -> TurnRequest {
         auto_compact_window: None,
         browser_mcp: None,
         capability_limits: None,
+        agy_profile_dir: None,
         task_session: None,
     }
 }
@@ -453,11 +454,14 @@ fn limits_keep_the_browser_config_and_prompt_order() {
 }
 
 #[test]
-fn agy_arguments_ignore_capability_limits() {
+fn agy_arguments_apply_mcp_limits_and_ignore_claude_only_fields() {
     let mut req = request(Provider::Agy, PathBuf::from("/tmp"));
+    let mut claude_only = CapabilityLimits::default();
+    claude_only.subagents.insert("vue-reviewer".to_string());
+    claude_only.all_claude_ai_connectors = true;
     let headless = build_agy_args(&req);
     let interactive = build_agy_interactive_args(&req);
-    req.capability_limits = Some(some_limits());
+    req.capability_limits = Some(claude_only);
     assert_eq!(build_agy_args(&req), headless);
     assert_eq!(build_agy_interactive_args(&req), interactive);
 }
@@ -727,7 +731,11 @@ async fn a_claude_turn_reports_the_capabilities_of_its_init_line() {
     run_claude_turn(req, tx, cancel_rx).await.expect("turn ok");
     assert!(drain(&mut rx).iter().any(|e| matches!(
         e,
-        RuntimeEvent::CapabilitiesDiscovered { found, rule_mentions: None }
+        RuntimeEvent::CapabilitiesDiscovered {
+            found,
+            rule_mentions: None,
+            ..
+        }
             if found.skills.contains("caveman") && found.subagents.contains("Explore")
     )));
 }
@@ -2795,4 +2803,261 @@ fn git_status_poll_sets_git_optional_locks_zero() {
     assert!(polled, "expected LabGitStatusesUpdated for poll lab");
     let logged = std::fs::read_to_string(root.join(".fake_git_locks")).unwrap();
     assert_eq!(logged, "0");
+}
+
+#[test]
+fn agy_without_profile_produces_exact_same_args_as_before() {
+    use agent_lab::model::BrowserAccess;
+    let root = scratch_dir("agy-full-args");
+    let mut req = request(Provider::Agy, root.clone());
+    req.agent.browser_access = BrowserAccess::Off;
+    let baseline = strings(&build_agy_args(&req));
+    assert_eq!(
+        baseline,
+        vec![
+            "--output-format",
+            "stream-json",
+            "--mode",
+            "accept-edits",
+            "--settings",
+            r#"{"permissions":{"deny":["mcp(labbrowser/*)"]}}"#,
+            "-p",
+            "do the thing",
+        ]
+    );
+
+    req.capability_limits = Some(agent_lab::model::CapabilityLimits::default());
+    assert_eq!(strings(&build_agy_args(&req)), baseline);
+
+    req.agent.browser_access = BrowserAccess::Attach;
+    req.capability_limits = None;
+    let attach_args = strings(&build_agy_args(&req));
+    assert!(!attach_args.iter().any(|a| a == "--settings"));
+}
+
+#[test]
+fn agy_merges_profile_mcp_denies_with_labbrowser_and_adds_profile_dir() {
+    use agent_lab::model::{BrowserAccess, CapabilityLimits};
+    use agent_lab::runtime::agy::{agy_permission_denies, agy_settings_json};
+    use std::collections::BTreeSet;
+
+    let root = scratch_dir("agy-profile-args");
+    let profile_dir = scratch_dir("agy-profile-dir");
+    let mut req = request(Provider::Agy, root);
+    req.agent.browser_access = BrowserAccess::Off;
+    req.agy_profile_dir = Some(profile_dir.clone());
+    req.capability_limits = Some(CapabilityLimits {
+        mcp_servers: ["agy-fast_fast", "context7", "labbrowser"]
+            .into_iter()
+            .map(String::from)
+            .collect::<BTreeSet<_>>(),
+        ..CapabilityLimits::default()
+    });
+
+    for args in [
+        strings(&build_agy_args(&req)),
+        strings(&build_agy_interactive_args(&req)),
+    ] {
+        let settings_flags: Vec<&str> = args
+            .windows(2)
+            .filter(|w| w[0] == "--settings")
+            .map(|w| w[1].as_str())
+            .collect();
+        assert_eq!(settings_flags.len(), 1, "{args:?}");
+        let parsed: serde_json::Value = serde_json::from_str(settings_flags[0]).unwrap();
+        assert_eq!(
+            parsed,
+            serde_json::json!({
+                "permissions": {
+                    "deny": [
+                        "mcp(labbrowser/*)",
+                        "mcp(agy-fast_fast/*)",
+                        "mcp(context7/*)"
+                    ]
+                }
+            })
+        );
+        assert!(
+            args.windows(2)
+                .any(|w| w[0] == "--add-dir" && w[1] == profile_dir.to_string_lossy()),
+            "{args:?}"
+        );
+    }
+
+    req.agent.browser_access = BrowserAccess::Attach;
+    let args = strings(&build_agy_args(&req));
+    let settings_val = args
+        .windows(2)
+        .find(|w| w[0] == "--settings")
+        .map(|w| w[1].as_str())
+        .unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(settings_val).unwrap();
+    assert_eq!(
+        parsed,
+        serde_json::json!({
+            "permissions": {
+                "deny": ["mcp(agy-fast_fast/*)", "mcp(context7/*)"]
+            }
+        })
+    );
+
+    let mut denies = agy_permission_denies(BrowserAccess::Off, req.capability_limits.as_ref());
+    denies.push("edit_file".to_string());
+    let composed: serde_json::Value =
+        serde_json::from_str(&agy_settings_json(&denies).unwrap()).unwrap();
+    assert_eq!(
+        composed["permissions"]["deny"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap(),
+        "edit_file"
+    );
+
+    let bad_limits = CapabilityLimits {
+        mcp_servers: [
+            "valid_srv",
+            "bad*",
+            "paren(1)",
+            "has space",
+            "slash/srv",
+            "\"quoted\"",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect(),
+        ..CapabilityLimits::default()
+    };
+    let filtered = agy_permission_denies(BrowserAccess::Attach, Some(&bad_limits));
+    assert_eq!(filtered, vec!["mcp(valid_srv/*)"]);
+}
+
+#[test]
+fn prepare_agy_turn_profile_writes_folder_and_emits_turn_warning_on_failure() {
+    use agent_lab::model::CapabilityLimits;
+    use agent_lab::runtime::agy::prepare_agy_turn_profile;
+    use std::collections::BTreeSet;
+
+    let root = scratch_dir("agy-turn-prof-root");
+    let mut req = request(Provider::Agy, scratch_dir("agy-turn-prof-lab"));
+    req.capability_limits = Some(CapabilityLimits {
+        plugins: ["ponytail"]
+            .into_iter()
+            .map(String::from)
+            .collect::<BTreeSet<_>>(),
+        ..CapabilityLimits::default()
+    });
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    prepare_agy_turn_profile(&mut req, &root, &tx);
+    let expected_dir = root.join(req.agent.id.to_string());
+    assert_eq!(req.agy_profile_dir.as_ref(), Some(&expected_dir));
+    assert!(expected_dir.join(".agents/plugins.json").is_file());
+    assert!(rx.try_recv().is_err());
+
+    let bad_root = root.join("not-a-dir");
+    std::fs::write(&bad_root, "file").unwrap();
+    req.agy_profile_dir = None;
+    prepare_agy_turn_profile(&mut req, &bad_root, &tx);
+    assert_eq!(req.agy_profile_dir, None);
+    let ev = rx.try_recv().expect("TurnWarning");
+    match ev {
+        RuntimeEvent::TurnWarning { agent_id, message } => {
+            assert_eq!(agent_id, req.agent.id);
+            assert!(
+                message.contains("Could not write agy profile folder"),
+                "{message}"
+            );
+        }
+        other => panic!("unexpected event: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn run_agy_turn_with_program_passes_profile_dir_and_warns_on_prepare_failure() {
+    use agent_lab::model::CapabilityLimits;
+    use agent_lab::runtime::agy::run_agy_turn_with_program;
+    use std::collections::BTreeSet;
+
+    let work = scratch_dir("agy-turn-wiring");
+    let args_file = work.join("captured.args");
+    let fake_agy = work.join("fake-agy");
+    let script = format!(
+        "#!/bin/sh\nprintf '%s\\0' \"$@\" > \"{}\"\ncat <<'EOF'\n{{\"event\":\"result\",\"result\":{{\"conversation_id\":\"conv-wiring-1\",\"status\":\"SUCCESS\",\"response\":\"Done.\",\"duration_seconds\":0.5,\"usage\":{{\"input_tokens\":10,\"output_tokens\":5,\"total_tokens\":15}}}}}}\nEOF\n",
+        args_file.display()
+    );
+    std::fs::write(&fake_agy, script).unwrap();
+    std::fs::set_permissions(&fake_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let profile_root = work.join("agy-profiles");
+    let lab_root = scratch_dir("agy-turn-wiring-lab");
+    let mut req = request(Provider::Agy, lab_root.clone());
+    req.capability_limits = Some(CapabilityLimits {
+        plugins: ["ponytail"]
+            .into_iter()
+            .map(String::from)
+            .collect::<BTreeSet<_>>(),
+        ..CapabilityLimits::default()
+    });
+    let agent_id = req.agent.id;
+    let expected_dir = profile_root.join(agent_id.to_string());
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (_cancel_tx, cancel_rx) = oneshot::channel();
+    let outcome = run_agy_turn_with_program(req, &fake_agy, &profile_root, tx, cancel_rx, None)
+        .await
+        .expect("turn ok");
+    assert_eq!(outcome.final_text, "Done.");
+    assert!(expected_dir.join(".agents/plugins.json").is_file());
+    let captured = read_args(&args_file);
+    assert!(
+        has_pair(&captured, "--add-dir", &expected_dir.to_string_lossy()),
+        "{captured:?}"
+    );
+    assert!(
+        !drain(&mut rx)
+            .iter()
+            .any(|e| matches!(e, RuntimeEvent::TurnWarning { .. })),
+        "unexpected TurnWarning on happy path"
+    );
+
+    let bad_root = work.join("not-a-dir");
+    std::fs::write(&bad_root, "file").unwrap();
+    let mut warn_req = request(Provider::Agy, lab_root.clone());
+    warn_req.agent.id = agent_id;
+    warn_req.capability_limits = Some(CapabilityLimits {
+        plugins: ["ponytail"]
+            .into_iter()
+            .map(String::from)
+            .collect::<BTreeSet<_>>(),
+        ..CapabilityLimits::default()
+    });
+    let (tx2, mut rx2) = mpsc::unbounded_channel();
+    let (_cancel_tx2, cancel_rx2) = oneshot::channel();
+    let outcome2 = run_agy_turn_with_program(warn_req, &fake_agy, &bad_root, tx2, cancel_rx2, None)
+        .await
+        .expect("turn still runs on prepare failure");
+    assert_eq!(outcome2.final_text, "Done.");
+    let captured2 = read_args(&args_file);
+    assert!(!captured2.iter().any(|a| a == "--add-dir"), "{captured2:?}");
+    let events2 = drain(&mut rx2);
+    assert!(
+        events2.iter().any(|e| matches!(
+            e,
+            RuntimeEvent::TurnWarning {
+                agent_id: id,
+                message
+            } if *id == agent_id && message.contains("Could not write agy profile folder")
+        )),
+        "{events2:?}"
+    );
+
+    let mut full_req = request(Provider::Agy, lab_root);
+    full_req.agent.id = agent_id;
+    full_req.capability_limits = None;
+    let (tx3, _rx3) = mpsc::unbounded_channel();
+    let (_cancel_tx3, cancel_rx3) = oneshot::channel();
+    run_agy_turn_with_program(full_req, &fake_agy, &profile_root, tx3, cancel_rx3, None)
+        .await
+        .expect("full turn ok");
+    assert!(!expected_dir.exists());
 }

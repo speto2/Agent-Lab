@@ -8,11 +8,11 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use crate::model::{
-    AgentConfig, AgentKind, AgentUsageStats, AvatarImage, AvatarShape, BehaviorPreset,
-    BrowserAccess, CapabilityCatalog, CapabilityProfile, ChatMessage, EffortLevel, Lab, LabKind,
-    LabLink, LinkKind, MemoryEntry, MemorySource, MessageRole, PermissionMode, PresetKind,
-    Provider, RunStatus, Selection, StepRun, ToolCallRecord, Workflow, WorkflowRun, WorkflowStep,
-    WorkflowTrigger,
+    AgentConfig, AgentKind, AgentUsageStats, AgyCapabilityCatalog, AgySelections, AvatarImage,
+    AvatarShape, BehaviorPreset, BrowserAccess, CapabilityCatalog, CapabilityProfile, ChatMessage,
+    EffortLevel, Lab, LabKind, LabLink, LinkKind, MemoryEntry, MemorySource, MessageRole,
+    PermissionMode, PresetKind, Provider, RunStatus, Selection, StepRun, ToolCallRecord, Workflow,
+    WorkflowRun, WorkflowStep, WorkflowTrigger,
 };
 
 #[derive(Debug, Error)]
@@ -30,6 +30,7 @@ pub enum DbError {
 pub const AUTO_WATCH_DEFAULT_KEY: &str = "overseer.auto_watch_default";
 pub const LO_BACKFILL_PENDING_KEY: &str = "overseer.lo_backfill_pending";
 pub const CAPABILITY_CATALOG_KEY: &str = "claude_capability_catalog_json";
+pub const AGY_CAPABILITY_CATALOG_KEY: &str = "agy_capability_catalog_json";
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -38,6 +39,7 @@ struct StoredSelections {
     plugins: Selection,
     subagents: Selection,
     mcp_servers: Selection,
+    agy: AgySelections,
 }
 
 #[derive(Debug, Clone)]
@@ -1207,6 +1209,7 @@ impl Store {
                 plugins: selections.plugins,
                 subagents: selections.subagents,
                 mcp_servers: selections.mcp_servers,
+                agy: selections.agy,
                 created_at: DateTime::parse_from_rfc3339(&created_s)
                     .map(|dt| dt.with_timezone(&Utc))
                     .unwrap_or_else(|_| Utc::now()),
@@ -1232,6 +1235,7 @@ impl Store {
             plugins: profile.plugins.clone(),
             subagents: profile.subagents.clone(),
             mcp_servers: profile.mcp_servers.clone(),
+            agy: profile.agy.clone(),
         })?;
         let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
         conn.execute(
@@ -1274,6 +1278,20 @@ impl Store {
 
     pub fn save_capability_catalog(&self, catalog: &CapabilityCatalog) -> Result<(), DbError> {
         self.set_setting(CAPABILITY_CATALOG_KEY, &serde_json::to_string(catalog)?)
+    }
+
+    pub fn load_agy_capability_catalog(&self) -> Result<AgyCapabilityCatalog, DbError> {
+        match self.get_setting(AGY_CAPABILITY_CATALOG_KEY)? {
+            Some(raw) => Ok(serde_json::from_str::<AgyCapabilityCatalog>(&raw)?.sanitized()),
+            None => Ok(AgyCapabilityCatalog::default()),
+        }
+    }
+
+    pub fn save_agy_capability_catalog(
+        &self,
+        catalog: &AgyCapabilityCatalog,
+    ) -> Result<(), DbError> {
+        self.set_setting(AGY_CAPABILITY_CATALOG_KEY, &serde_json::to_string(catalog)?)
     }
 
     pub fn list_memories(&self, agent_id: Uuid) -> Result<Vec<MemoryEntry>, DbError> {

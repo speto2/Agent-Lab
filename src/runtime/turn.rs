@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::process::{ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -7,13 +7,16 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot};
 
-use crate::model::{AgentStatus, BrowserAccess, Provider, StationKind, TurnUsage};
+use crate::model::{
+    is_valid_agy_mcp_server_name, AgentStatus, BrowserAccess, Provider, StationKind, TurnUsage,
+    BROWSER_MCP_NAME,
+};
 use crate::runtime::browser::preflight_browser;
 use crate::runtime::protocol::{
     apply_cli_env_overrides, classify_tool_station, extract_subagent_spawns,
-    looks_like_permission_block, parse_stream_json_line, read_line_lossy, strip_host_hook_env,
-    summarize_tool_call, ParsedStreamItem, RuntimeEvent, SubAgentSpawn, TurnOutcome, TurnRequest,
-    TURN_CANCELLED,
+    is_expected_agy_mcp_deny, looks_like_permission_block, parse_stream_json_line, read_line_lossy,
+    strip_host_hook_env, summarize_tool_call, ParsedStreamItem, RuntimeEvent, SubAgentSpawn,
+    TurnOutcome, TurnRequest, TURN_CANCELLED,
 };
 
 struct TurnStream<'a> {
@@ -108,8 +111,10 @@ impl<'a> TurnStream<'a> {
                 });
             }
             ParsedStreamItem::PermissionBlocked(reason) => {
-                self.permission_blocked = Some(reason.clone());
-                self.emit_permission_blocked(reason);
+                if !self.is_expected_mcp_deny(&reason) {
+                    self.permission_blocked = Some(reason.clone());
+                    self.emit_permission_blocked(reason);
+                }
             }
             ParsedStreamItem::RateLimit(rl) => {
                 self.emit(RuntimeEvent::ClaudeRateLimitUpdated(rl));
@@ -127,6 +132,7 @@ impl<'a> TurnStream<'a> {
             ParsedStreamItem::Capabilities(found) => {
                 self.emit(RuntimeEvent::CapabilitiesDiscovered {
                     found,
+                    agy_found: Default::default(),
                     rule_mentions: None,
                 });
             }
@@ -164,6 +170,24 @@ impl<'a> TurnStream<'a> {
             turn_id: self.req.turn_id,
             session_id: sid,
         });
+    }
+
+    fn is_expected_mcp_deny(&self, text: &str) -> bool {
+        if self.provider != Provider::Agy {
+            return false;
+        }
+        let mut denied = BTreeSet::new();
+        if self.req.agent.browser_access == BrowserAccess::Off {
+            denied.insert(BROWSER_MCP_NAME.to_string());
+        }
+        if let Some(ref limits) = self.req.capability_limits {
+            for server in &limits.mcp_servers {
+                if server != BROWSER_MCP_NAME && is_valid_agy_mcp_server_name(server) {
+                    denied.insert(server.clone());
+                }
+            }
+        }
+        is_expected_agy_mcp_deny(text, &denied)
     }
 
     fn emit_permission_blocked(&self, reason: String) {
@@ -260,7 +284,10 @@ impl<'a> TurnStream<'a> {
         elapsed_secs: f64,
     ) -> Result<TurnOutcome, String> {
         if let Some(err) = self.final_error.take() {
-            if looks_like_permission_block(&err) && self.permission_blocked.is_none() {
+            if looks_like_permission_block(&err)
+                && !self.is_expected_mcp_deny(&err)
+                && self.permission_blocked.is_none()
+            {
                 self.emit_permission_blocked(err.clone());
             }
             return Err(err);

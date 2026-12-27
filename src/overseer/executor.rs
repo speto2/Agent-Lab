@@ -318,17 +318,10 @@ fn parse_effort(s: &str) -> Result<EffortLevel, String> {
         .ok_or_else(|| format!("unknown effort \"{s}\" (low, medium, high, xhigh, max)"))
 }
 
-fn parse_profile(
-    key: &str,
-    provider: Provider,
-    profiles: &[CapabilityProfile],
-) -> Result<Option<String>, String> {
+fn parse_profile(key: &str, profiles: &[CapabilityProfile]) -> Result<Option<String>, String> {
     let key = key.trim();
     if key.is_empty() {
         return Ok(None);
-    }
-    if provider != Provider::Claude {
-        return Err("profiles only work for claude agents".to_string());
     }
     if let Some(profile) = profiles.iter().find(|p| p.id == key) {
         return Ok(Some(profile.id.clone()));
@@ -553,7 +546,7 @@ fn run(
                 agent.system_prompt = s.clone();
             }
             if let Some(p) = profile {
-                agent.capability_profile_id = parse_profile(p, provider, world.profiles)?;
+                agent.capability_profile_id = parse_profile(p, world.profiles)?;
             }
             if agent.permission_mode.is_elevated() && !approved {
                 return Ok(Step::Pending(format!(
@@ -622,7 +615,7 @@ fn run(
                 updated.system_prompt = s.clone();
             }
             if let Some(p) = profile {
-                updated.capability_profile_id = parse_profile(p, updated.provider, world.profiles)?;
+                updated.capability_profile_id = parse_profile(p, world.profiles)?;
             }
             // Same merge as a Config-tab save, with the live agent as baseline
             // so a permission change here is applied, not dropped.

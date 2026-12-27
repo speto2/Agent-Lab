@@ -31,7 +31,7 @@ Both the UI thread (`AgentLabApp`) and the background Tokio runtime (`TurnRunner
   5. `usage_stats` (keyed by `agent_id`)
   6. `workflows` (`trigger_json`, `steps_json`, `last_run_at`, `next_run_at`, nullable `lab_id` added by migration v2)
   7. `workflow_runs` (indexed on `started_at DESC`; `step_runs_json`)
-  8. `app_settings` (key/value: `scheduler_enabled`, `claude_rate_limits_json`, `theme_config_json`, `claude_capability_catalog_json`)
+  8. `app_settings` (key/value: `scheduler_enabled`, `claude_rate_limits_json`, `theme_config_json`, `claude_capability_catalog_json`, `agy_capability_catalog_json`)
   9. `agent_presets` (user-created custom Role & Personality presets; `delete_custom_preset` nulls out `agents.role_id`/`personality_id` in one transaction)
   10. `agent_memories` (per-agent notes: `id`, `agent_id`, `note`, `locked`, `source`, `created_at`, `updated_at`; indexed on `agent_id`). CRUD/maintenance: `list_memories`, `load_all_memories`, `get_memory`, `add_memory`, `add_memory_at`, `update_memory`, `set_memory_locked`, `delete_memories`, `prune_memories` (unlocked notes older than cutoff for agents with `memory_auto_prune = 1`), and idempotent `import_legacy_memory(root)` (renames imported files to `*.migrated`).
   11. `capability_profiles` (`id`, `name`, `selections_json`, `created_at`; unreadable `selections_json` loads as `All` with `unreadable = true`, and `upsert_capability_profile` refuses such a profile with `DbError::Protected`, so the stored data stays). `delete_capability_profile` sets `agents.capability_profile_id` to NULL in the same transaction.

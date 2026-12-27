@@ -112,6 +112,7 @@ pub fn runtime_event_turn(ev: &RuntimeEvent) -> Option<TurnId> {
         | RuntimeEvent::WorkflowTriggeredMessage { turn_id, .. } => Some(*turn_id),
         RuntimeEvent::SlashCommandsDiscovered { .. }
         | RuntimeEvent::CapabilitiesDiscovered { .. }
+        | RuntimeEvent::TurnWarning { .. }
         | RuntimeEvent::DiscoveryUpdated { .. }
         | RuntimeEvent::ClaudeRateLimitUpdated(_)
         | RuntimeEvent::WorkflowRunUpdated(_)
@@ -139,7 +140,8 @@ pub fn runtime_event_agent(ev: &RuntimeEvent) -> Option<Uuid> {
         | RuntimeEvent::TurnCompleted { agent_id, .. }
         | RuntimeEvent::TurnFailed { agent_id, .. }
         | RuntimeEvent::WorkflowTriggeredMessage { agent_id, .. }
-        | RuntimeEvent::SlashCommandsDiscovered { agent_id, .. } => Some(*agent_id),
+        | RuntimeEvent::SlashCommandsDiscovered { agent_id, .. }
+        | RuntimeEvent::TurnWarning { agent_id, .. } => Some(*agent_id),
         RuntimeEvent::DiscoveryUpdated { .. }
         | RuntimeEvent::CapabilitiesDiscovered { .. }
         | RuntimeEvent::ClaudeRateLimitUpdated(_)
@@ -361,6 +363,7 @@ pub struct AgentLabApp {
     /// User-created Role & Personality presets (built-ins live in `model::preset`).
     custom_presets: Vec<BehaviorPreset>,
     capabilities: Arc<CapabilityState>,
+    agy_profile_root: PathBuf,
     workflow_panel_state: WorkflowPanelState,
 
     // Overseers
@@ -526,6 +529,7 @@ impl AgentLabApp {
             profile_dialog: None,
             custom_presets,
             capabilities,
+            agy_profile_root: crate::runtime::capabilities::agy_profile_root_for(&overseer_root),
             workflow_panel_state: WorkflowPanelState::default(),
             auto_watch_default,
             pending_feedback: HashMap::new(),
@@ -1121,6 +1125,11 @@ impl eframe::App for AgentLabApp {
                 Some(owner_id) if owner_id != agent_id => Some(self.agent_name(owner_id)),
                 _ => None,
             };
+            let visible_slash = profiles::visible_slash_commands(
+                self.slash_catalogs.get(&agent_id),
+                &self.capabilities,
+                &agent,
+            );
             let win_state = self.agent_window_states.entry(agent_id).or_default();
             win_state.capabilities = Arc::clone(&self.capabilities);
             if agent.browser_access == BrowserAccess::Attach {
@@ -1153,10 +1162,7 @@ impl eframe::App for AgentLabApp {
                 self.terminals.get_mut(&agent_id),
                 &self.action_log,
                 &self.custom_presets,
-                self.slash_catalogs
-                    .get(&agent_id)
-                    .map(|c| c.commands.as_slice())
-                    .unwrap_or_default(),
+                &visible_slash,
                 memories,
             );
             collected_agent_actions.extend(a_acts);
@@ -1203,6 +1209,7 @@ impl eframe::App for AgentLabApp {
                             || existing.provider != merged.provider;
                         *existing = merged;
                     }
+                    self.maybe_cleanup_agy_profile_dir(updated_id);
                     // Commands depend on the Lab folder and the CLI: rediscover.
                     if commands_stale {
                         self.slash_catalogs.remove(&updated_id);

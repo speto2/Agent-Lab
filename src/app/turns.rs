@@ -204,6 +204,7 @@ impl AgentLabApp {
                 auto_compact_window: None,
                 browser_mcp,
                 capability_limits,
+                agy_profile_dir: None,
                 task_session,
             }),
         });

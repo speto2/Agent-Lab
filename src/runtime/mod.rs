@@ -11,5 +11,7 @@ pub mod terminal;
 mod turn;
 mod turn_slots;
 
-pub use manager::{session_is_stale, spawn_runtime, RuntimeCommand, RuntimeHandle};
+pub use manager::{
+    session_is_stale, spawn_runtime, spawn_runtime_with_profile_root, RuntimeCommand, RuntimeHandle,
+};
 pub use protocol::{RuntimeEvent, SessionPolicy, SessionResetReason, TurnId, TurnRequest};

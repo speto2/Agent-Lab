@@ -209,6 +209,7 @@ impl AgentLabApp {
                         st.config_draft = None;
                         st.config_baseline = None;
                     }
+                    self.maybe_cleanup_agy_profile_dir(id);
                 }
                 Effect::AgentRemoved(id) => self.forget_agent(id),
                 Effect::MemoryChanged(id) => self.reload_agent_memories(id),

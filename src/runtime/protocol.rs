@@ -7,10 +7,10 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt};
 use uuid::Uuid;
 
 use crate::model::{
-    AgentConfig, AgentStatus, AgyQuotaSnapshot, CapabilityCatalog, CapabilityLimits,
-    ClaudeDailyActivity, ClaudeRateLimitWindow, ClaudeUsageSnapshot, DiscoveredMcp, Lab,
-    LabGitStatus, McpStatus, ModelOption, PermissionMode, Provider, QuotaBucket, QuotaGroup,
-    StationKind, TaskSession, TurnUsage, WorkflowRun,
+    AgentConfig, AgentStatus, AgyCapabilityCatalog, AgyQuotaSnapshot, CapabilityCatalog,
+    CapabilityLimits, ClaudeDailyActivity, ClaudeRateLimitWindow, ClaudeUsageSnapshot,
+    DiscoveredMcp, Lab, LabGitStatus, McpStatus, ModelOption, PermissionMode, Provider,
+    QuotaBucket, QuotaGroup, StationKind, TaskSession, TurnUsage, WorkflowRun,
 };
 use crate::runtime::browser::{is_browser_mcp_server, BrowserMcp};
 use crate::runtime::cdp::{BrowserConnectionStatus, BrowserTarget};
@@ -77,6 +77,7 @@ pub struct TurnRequest {
     pub auto_compact_window: Option<u64>,
     pub browser_mcp: Option<BrowserMcp>,
     pub capability_limits: Option<CapabilityLimits>,
+    pub agy_profile_dir: Option<PathBuf>,
     pub task_session: Option<TaskSession>,
 }
 
@@ -235,7 +236,12 @@ pub enum RuntimeEvent {
     },
     CapabilitiesDiscovered {
         found: CapabilityCatalog,
+        agy_found: AgyCapabilityCatalog,
         rule_mentions: Option<BTreeSet<String>>,
+    },
+    TurnWarning {
+        agent_id: Uuid,
+        message: String,
     },
     AgyBrowserRegistered(Result<String, String>),
     BrowserTargets(Vec<BrowserTarget>),
@@ -1299,6 +1305,27 @@ pub fn looks_like_permission_block(text: &str) -> bool {
             || l.contains("blocked"))
 }
 
+pub fn is_expected_agy_mcp_deny(text: &str, denied_servers: &BTreeSet<String>) -> bool {
+    if denied_servers.is_empty() {
+        return false;
+    }
+    let mut remainder = text.to_lowercase();
+    let mut matched = false;
+    for server in denied_servers {
+        let server_lower = server.to_lowercase();
+        let deny_pat = format!("permission denied for mcp({server_lower}/");
+        if remainder.contains(&deny_pat) {
+            matched = true;
+            remainder = remainder.replace(&deny_pat, "");
+        }
+        let check_pat = format!("permission check failed for mcp \"{server_lower}/");
+        if remainder.contains(&check_pat) {
+            remainder = remainder.replace(&check_pat, "");
+        }
+    }
+    matched && !looks_like_permission_block(&remainder)
+}
+
 /// Claude CLI >= 2.1 reports every window under `unifiedWindows` and omits the
 /// top-level `utilization` unless a single window is in a warning state. Read
 /// `unifiedWindows` first; fall back to the legacy single-window shape.
@@ -1508,37 +1535,135 @@ pub fn parse_agy_models_output(raw: &str) -> Vec<ModelOption> {
     models
 }
 
-pub fn parse_agy_mcp_list(raw: &str) -> Vec<DiscoveredMcp> {
+fn split_table_columns(line: &str) -> Vec<&str> {
+    let mut cols = Vec::new();
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let start = i;
+        while i < bytes.len() {
+            if bytes[i] == b'\t' {
+                break;
+            }
+            if bytes[i] == b' ' && i + 1 < bytes.len() && bytes[i + 1] == b' ' {
+                break;
+            }
+            i += 1;
+        }
+        cols.push(line[start..i].trim());
+    }
+    cols
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgyMcpListParseResult {
+    pub mcps: Vec<DiscoveredMcp>,
+    pub skipped_line_numbers: Vec<usize>,
+    pub unrecognized_output: bool,
+    pub line_count: usize,
+}
+
+pub fn parse_agy_mcp_list_detailed(raw: &str) -> AgyMcpListParseResult {
     let mut mcps = Vec::new();
-    for line in raw.lines() {
+    let mut in_table = false;
+    let mut saw_row = false;
+    let mut skipped_line_numbers = Vec::new();
+    for (idx, line) in raw.lines().enumerate() {
+        let line_no = idx + 1;
         let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with("NAME") || trimmed.starts_with("---") {
+        if trimmed.is_empty() {
+            if saw_row {
+                in_table = false;
+            }
             continue;
         }
-        let parts: Vec<&str> = trimmed.split_whitespace().collect();
-        if parts.len() >= 3 {
-            let name = parts[0].to_string();
-            let transport = parts[1].to_string();
-            let status = match parts[2].to_lowercase().as_str() {
-                "enabled" | "connected" => McpStatus::Connected,
-                "disabled" => McpStatus::Disabled,
-                _ => McpStatus::Unknown,
-            };
-            let endpoint = if parts.len() > 3 {
-                parts[3..].join(" ")
-            } else {
-                String::new()
-            };
-            mcps.push(DiscoveredMcp {
-                name,
-                provider: Provider::Agy,
-                transport,
-                status,
-                endpoint,
-            });
+        let words: Vec<&str> = trimmed.split_whitespace().collect();
+        if words.len() >= 3
+            && words[0].eq_ignore_ascii_case("NAME")
+            && words[1].eq_ignore_ascii_case("TYPE")
+            && words[2].eq_ignore_ascii_case("STATUS")
+        {
+            in_table = true;
+            saw_row = false;
+            continue;
         }
+        if !in_table || trimmed.starts_with("---") {
+            continue;
+        }
+        let cols = split_table_columns(trimmed);
+        if cols.len() < 3 {
+            skipped_line_numbers.push(line_no);
+            continue;
+        }
+        let name = cols[0];
+        let transport = cols[1];
+        let status_raw = cols[2];
+        if name.ends_with(':')
+            || !crate::model::is_valid_agy_mcp_server_name(name)
+            || transport.chars().any(char::is_whitespace)
+            || status_raw.chars().any(char::is_whitespace)
+        {
+            skipped_line_numbers.push(line_no);
+            continue;
+        }
+        let status = match status_raw.to_lowercase().as_str() {
+            "enabled" | "connected" => McpStatus::Connected,
+            "disabled" => McpStatus::Disabled,
+            _ => McpStatus::Unknown,
+        };
+        let endpoint = if cols.len() > 3 {
+            cols[3..].join(" ")
+        } else {
+            String::new()
+        };
+        saw_row = true;
+        mcps.push(DiscoveredMcp {
+            name: name.to_string(),
+            provider: Provider::Agy,
+            transport: transport.to_string(),
+            status,
+            endpoint,
+        });
     }
-    mcps
+    let trimmed_raw = raw.trim();
+    let line_count = if trimmed_raw.is_empty() {
+        0
+    } else {
+        trimmed_raw.lines().count()
+    };
+    let unrecognized_output = skipped_line_numbers.is_empty()
+        && mcps.is_empty()
+        && !trimmed_raw.is_empty()
+        && !trimmed_raw.to_ascii_lowercase().starts_with("no mcp");
+    AgyMcpListParseResult {
+        mcps,
+        skipped_line_numbers,
+        unrecognized_output,
+        line_count,
+    }
+}
+
+pub fn parse_agy_mcp_list(raw: &str) -> Vec<DiscoveredMcp> {
+    let parsed = parse_agy_mcp_list_detailed(raw);
+    if !parsed.skipped_line_numbers.is_empty() {
+        tracing::warn!(
+            skipped = parsed.skipped_line_numbers.len(),
+            lines = ?parsed.skipped_line_numbers,
+            "Skipped unparseable row(s) in `agy mcp list` output"
+        );
+    } else if parsed.unrecognized_output {
+        tracing::warn!(
+            lines = parsed.line_count,
+            "Could not parse non-empty `agy mcp list` output"
+        );
+    }
+    parsed.mcps
 }
 
 pub fn parse_claude_mcp_list(raw: &str) -> Vec<DiscoveredMcp> {

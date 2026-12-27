@@ -795,3 +795,115 @@ fn classifies_browser_mcp_tools_to_tool_browser_station() {
     );
     assert_eq!(StationKind::ToolBrowser.short_label(), "Browser");
 }
+
+#[test]
+fn denied_mcp_call_is_suppressed_only_for_expected_servers_and_never_hides_other_denials() {
+    use agent_lab::runtime::protocol::{is_expected_agy_mcp_deny, looks_like_permission_block};
+    use std::collections::BTreeSet;
+
+    let denied: BTreeSet<String> = ["context7", "agy-fast_fast", "labbrowser"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+
+    assert!(is_expected_agy_mcp_deny(
+        "Permission denied for mcp(context7/query-docs)",
+        &denied
+    ));
+    assert!(is_expected_agy_mcp_deny(
+        "Encountered error in tool execution: permission check failed for mcp \"agy-fast_fast/quick_outline\": Permission denied for mcp(agy-fast_fast/quick_outline). Matches user-configured deny rule.",
+        &denied
+    ));
+    assert!(is_expected_agy_mcp_deny(
+        "Permission denied for mcp(labbrowser/new_page)",
+        &denied
+    ));
+    assert!(!is_expected_agy_mcp_deny(
+        "Permission denied for mcp(other-server/tool)",
+        &denied
+    ));
+    assert!(!is_expected_agy_mcp_deny(
+        "Permission denied for mcp(context7/query-docs)\nPermission denied for Bash: rm -rf /tmp",
+        &denied
+    ));
+    assert!(!is_expected_agy_mcp_deny(
+        "Permission denied for mcp(context7/query-docs)",
+        &BTreeSet::new()
+    ));
+    assert!(looks_like_permission_block(
+        "Permission denied for Bash: rm -rf /tmp/foo"
+    ));
+    assert!(looks_like_permission_block(
+        "Tool requires approval in plan mode (permission blocked)"
+    ));
+}
+
+#[test]
+fn parse_agy_mcp_list_ignores_no_mcp_servers_configured() {
+    assert!(parse_agy_mcp_list("No MCP servers configured.\n").is_empty());
+    assert!(parse_agy_mcp_list("no mcp servers configured.").is_empty());
+}
+
+#[test]
+fn parse_agy_mcp_list_maps_unlisted_status_to_unknown_and_rejects_prose_or_error_lines() {
+    let raw = "\
+Error: failed to contact daemon
+Warning: retrying in background
+Failed to list MCP servers: timeout
+NAME             TYPE   STATUS    COMMAND/URL
+blender          stdio  pending   /home/ty/.local/bin/uvx blender-mcp
+context7         http   degraded  https://mcp.context7.com/mcp
+Error:           http   enabled   https://should-not-parse
+Warning: some free text warning inside output
+
+Error: trailing error message here
+";
+    let mcps = parse_agy_mcp_list(raw);
+    assert_eq!(mcps.len(), 2, "{mcps:?}");
+    assert_eq!(mcps[0].name, "blender");
+    assert_eq!(mcps[0].status, McpStatus::Unknown);
+    assert_eq!(mcps[1].name, "context7");
+    assert_eq!(mcps[1].status, McpStatus::Unknown);
+
+    assert!(parse_agy_mcp_list("Error: something went wrong\n").is_empty());
+    assert!(parse_agy_mcp_list("Warning: server config unreadable\n").is_empty());
+    assert!(parse_agy_mcp_list("Some random prose line with words\n").is_empty());
+}
+
+#[test]
+fn parse_agy_mcp_list_requires_header_and_warns_on_unparseable_output() {
+    use agent_lab::runtime::protocol::parse_agy_mcp_list_detailed;
+
+    let headerless = "blender          stdio  enabled  /home/ty/.local/bin/uvx blender-mcp\n";
+    let parsed_headerless = parse_agy_mcp_list_detailed(headerless);
+    assert!(parsed_headerless.mcps.is_empty());
+    assert!(parsed_headerless.unrecognized_output);
+    assert!(parsed_headerless.skipped_line_numbers.is_empty());
+    assert_eq!(parsed_headerless.line_count, 1);
+    assert!(parse_agy_mcp_list(headerless).is_empty());
+
+    let bad_row_in_table = "\
+NAME             TYPE   STATUS   COMMAND/URL
+blender          stdio  enabled  /home/ty/.local/bin/uvx blender-mcp
+Error: failed mid-table
+";
+    let parsed_bad_row = parse_agy_mcp_list_detailed(bad_row_in_table);
+    assert_eq!(parsed_bad_row.mcps.len(), 1);
+    assert_eq!(parsed_bad_row.skipped_line_numbers, vec![3]);
+    assert!(!parsed_bad_row.unrecognized_output);
+    assert_eq!(parse_agy_mcp_list(bad_row_in_table).len(), 1);
+
+    let parsed_no_mcp = parse_agy_mcp_list_detailed("No MCP servers configured.\n");
+    assert!(parsed_no_mcp.mcps.is_empty());
+    assert!(parsed_no_mcp.skipped_line_numbers.is_empty());
+    assert!(!parsed_no_mcp.unrecognized_output);
+}
+
+#[test]
+fn mixed_mcp_and_bash_denial_still_triggers_permission_block() {
+    use agent_lab::runtime::protocol::looks_like_permission_block;
+
+    assert!(looks_like_permission_block(
+        "Permission denied for mcp(context7/query-docs)\nPermission denied for Bash: rm -rf /tmp"
+    ));
+}

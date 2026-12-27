@@ -1,22 +1,38 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use eframe::egui::{self, RichText};
 
 use crate::model::{
-    AgentConfig, CapabilityCatalog, CapabilityProfile, CapabilityState, Provider, Selection,
+    AgentConfig, AgyCapabilityCatalog, CapabilityCatalog, CapabilityProfile, CapabilityState,
+    Provider, Selection,
 };
 use crate::ui::theme;
 
 const ITEM_LIST_HEIGHT: f32 = 150.0;
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct ProfileDialogState {
     pub selected_id: Option<String>,
     pub editing: Option<CapabilityProfile>,
     pub is_new_draft: bool,
     pub confirm_delete: bool,
     pub error: Option<String>,
+    pub active_provider: Provider,
     search: SectionSearch,
+}
+
+impl Default for ProfileDialogState {
+    fn default() -> Self {
+        Self {
+            selected_id: None,
+            editing: None,
+            is_new_draft: false,
+            confirm_delete: false,
+            error: None,
+            active_provider: Provider::Claude,
+            search: SectionSearch::default(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -33,10 +49,12 @@ impl ProfileDialogState {
     }
 
     fn edit(&mut self, draft: CapabilityProfile, is_new: bool) {
+        let active_provider = self.active_provider;
         *self = Self {
             selected_id: Some(draft.id.clone()),
             editing: Some(draft),
             is_new_draft: is_new,
+            active_provider,
             ..Self::default()
         };
     }
@@ -44,7 +62,7 @@ impl ProfileDialogState {
 
 #[derive(Debug, Clone)]
 pub enum ProfileDialogAction {
-    SaveProfile(CapabilityProfile),
+    SaveProfile(Box<CapabilityProfile>),
     DeleteProfile(String),
     Close,
 }
@@ -56,8 +74,7 @@ pub fn show_profile_picker(
     profile_id: &mut Option<String>,
     profiles: &[CapabilityProfile],
 ) -> bool {
-    let supported = provider == Provider::Claude;
-    let assigned = profile_id.as_deref().filter(|_| supported);
+    let assigned = profile_id.as_deref();
     let selected = profiles.iter().find(|p| assigned == Some(p.id.as_str()));
     let selected_text = match (assigned, selected) {
         (None, _) => "Full".to_string(),
@@ -67,32 +84,30 @@ pub fn show_profile_picker(
     let unreadable = selected.is_some_and(|p| p.unreadable);
     let mut open_manager = false;
     let picker = |ui: &mut egui::Ui| {
-        ui.add_enabled_ui(supported, |ui| {
-            egui::ComboBox::from_id_salt(id_salt)
-                .selected_text(selected_text)
-                .width(180.0)
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(profile_id, None, "Full")
-                        .on_hover_text("Loads every skill, plugin, sub-agent and MCP server");
-                    if !profiles.is_empty() {
-                        ui.separator();
-                    }
-                    for profile in profiles {
-                        ui.selectable_value(
-                            profile_id,
-                            Some(profile.id.clone()),
-                            profile_label(profile),
-                        );
-                    }
-                });
-            open_manager = ui
-                .small_button("Manage")
-                .on_hover_text("Create or change capability profiles")
-                .clicked();
-        });
-        if !supported {
+        egui::ComboBox::from_id_salt(id_salt)
+            .selected_text(selected_text)
+            .width(180.0)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(profile_id, None, "Full")
+                    .on_hover_text("Loads every skill, plugin, sub-agent and MCP server");
+                if !profiles.is_empty() {
+                    ui.separator();
+                }
+                for profile in profiles {
+                    ui.selectable_value(
+                        profile_id,
+                        Some(profile.id.clone()),
+                        profile_label(profile),
+                    );
+                }
+            });
+        open_manager = ui
+            .small_button("Manage")
+            .on_hover_text("Create or change capability profiles")
+            .clicked();
+        if provider == Provider::Agy {
             ui.label(
-                RichText::new("Claude only for now")
+                RichText::new("Checked with agy 1.6.4")
                     .size(11.0)
                     .color(theme::palette().text_muted),
             );
@@ -202,9 +217,10 @@ fn show_profile_editor(
     let Some(draft) = state.editing.as_mut() else {
         ui.label(
             RichText::new(
-                "A profile decides which skills, plugins, sub-agents and MCP servers a \
-                 Claude agent loads. Rules, CLAUDE.md, memory and the hooks in settings \
-                 files always load.",
+                "A profile decides which skills, plugins, sub-agents and MCP servers an \
+                 agent loads, separately for Claude Code and Antigravity (agy). Rules, \
+                 CLAUDE.md, AGENTS.md, GEMINI.md, memory and hooks in settings files \
+                 always load.",
             )
             .color(pal.text_muted),
         );
@@ -220,16 +236,37 @@ fn show_profile_editor(
         );
     });
     show_unreadable_warning(ui, draft, capabilities);
-    ui.add_space(6.0);
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.selectable_value(&mut state.active_provider, Provider::Claude, "Claude Code");
+        ui.selectable_value(
+            &mut state.active_provider,
+            Provider::Agy,
+            "Antigravity (agy)",
+        );
+        if state.active_provider == Provider::Agy {
+            ui.label(
+                RichText::new("Checked with agy 1.6.4")
+                    .size(11.0)
+                    .color(pal.text_muted),
+            );
+        }
+    });
+    ui.add_space(4.0);
 
     let footer_h = 74.0;
     egui::ScrollArea::vertical()
-        .id_salt(("profile_editor_scroll", &draft.id))
+        .id_salt(("profile_editor_scroll", &draft.id, state.active_provider))
         .max_height((ui.available_height() - footer_h).max(200.0))
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            ui.add_enabled_ui(!draft.unreadable, |ui| {
-                show_sections(ui, draft, &mut state.search, &capabilities.catalog);
+            ui.add_enabled_ui(!draft.unreadable, |ui| match state.active_provider {
+                Provider::Claude => {
+                    show_sections(ui, draft, &mut state.search, &capabilities.catalog);
+                }
+                Provider::Agy => {
+                    show_agy_sections(ui, draft, &mut state.search, &capabilities.agy_catalog);
+                }
             });
         });
 
@@ -297,7 +334,7 @@ fn show_editor_buttons(
             match validated(&draft, &capabilities.profiles) {
                 Ok(profile) => {
                     state.edit(profile.clone(), false);
-                    action = Some(ProfileDialogAction::SaveProfile(profile));
+                    action = Some(ProfileDialogAction::SaveProfile(Box::new(profile)));
                 }
                 Err(e) => state.error = Some(e),
             }
@@ -399,6 +436,278 @@ fn show_sections(
         plugins_of: Some(catalog),
     }
     .show(ui, &mut draft.plugins, &mut search.plugins);
+}
+
+fn show_agy_sections(
+    ui: &mut egui::Ui,
+    draft: &mut CapabilityProfile,
+    search: &mut SectionSearch,
+    catalog: &AgyCapabilityCatalog,
+) {
+    let pal = theme::palette();
+    let empty_rules = BTreeSet::new();
+    let standalone_skills = catalog.standalone_skills();
+    Section {
+        title: "Skills",
+        note: "A skill that is left out does not run, not even when you type its /name.",
+        known: &standalone_skills,
+        rules: &empty_rules,
+        plugins_of: None,
+    }
+    .show(ui, &mut draft.agy.skills, &mut search.skills);
+
+    ui.push_id("agy_subagents", |ui| {
+        ui.label(RichText::new("Sub-agents").strong());
+        ui.label(
+            RichText::new("Not limited for agy agents.")
+                .size(11.0)
+                .color(pal.text_muted),
+        );
+    });
+    ui.add_space(6.0);
+    ui.separator();
+
+    show_agy_mcp_section(
+        ui,
+        &mut draft.agy.mcp_servers,
+        &mut search.mcp_servers,
+        catalog,
+    );
+    show_agy_plugins_section(
+        ui,
+        &mut draft.agy.excluded_plugins,
+        &mut search.plugins,
+        catalog,
+    );
+}
+
+fn show_agy_mcp_section(
+    ui: &mut egui::Ui,
+    selection: &mut Selection,
+    search: &mut String,
+    catalog: &AgyCapabilityCatalog,
+) {
+    let pal = theme::palette();
+    let all_mcps: BTreeMap<String, Option<String>> = catalog.all_mcp_servers();
+    let known: BTreeSet<String> = all_mcps.keys().cloned().collect();
+    let has_plugin_mcps = all_mcps.values().any(Option::is_some);
+    let note = if has_plugin_mcps {
+        "Blocks calls. Does not save tokens. To save tokens, leave out the whole plugin. \
+         Browser Access controls the labbrowser server, not the profile."
+    } else {
+        "Blocks calls. Does not save tokens. Browser Access controls the labbrowser server, \
+         not the profile."
+    };
+    ui.push_id("agy_mcp_servers", |ui| {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("MCP servers").strong());
+            let all = matches!(selection, Selection::All);
+            if ui.radio(all, "All").clicked() {
+                *selection = Selection::All;
+            }
+            if ui.radio(!all, "Only selected").clicked() && all {
+                *selection = Selection::Only(known.clone());
+            }
+            if let Selection::Only(names) = selection {
+                let ticked = known.intersection(names).count();
+                ui.label(
+                    RichText::new(format!("{ticked} of {}", known.len())).color(pal.text_muted),
+                );
+            }
+        });
+        ui.label(RichText::new(note).size(11.0).color(pal.text_muted));
+        if let Selection::Only(names) = selection {
+            let query = search.trim().to_lowercase();
+            let rows: Vec<String> = known
+                .union(names)
+                .filter(|name| name.to_lowercase().contains(&query))
+                .cloned()
+                .collect();
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(search)
+                        .desired_width(180.0)
+                        .hint_text("Search"),
+                );
+                if ui.small_button("Select all").clicked() {
+                    names.extend(rows.iter().cloned());
+                }
+                if ui.small_button("Clear").clicked() {
+                    names.retain(|name| !rows.contains(name));
+                }
+            });
+            if rows.is_empty() {
+                let text = if known.is_empty() {
+                    "Nothing discovered yet. Names appear after a scan."
+                } else {
+                    "No match."
+                };
+                ui.label(RichText::new(text).color(pal.text_muted));
+            } else {
+                egui::ScrollArea::vertical()
+                    .id_salt("agy_mcp_items")
+                    .max_height(ITEM_LIST_HEIGHT)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        for name in &rows {
+                            let label = match all_mcps.get(name) {
+                                Some(Some(plugin)) => format!("{name} (plugin: {plugin})"),
+                                Some(None) => name.clone(),
+                                None => format!("{name} (not found)"),
+                            };
+                            let mut ticked = names.contains(name);
+                            if ui.checkbox(&mut ticked, label).changed() {
+                                if ticked {
+                                    names.insert(name.clone());
+                                } else {
+                                    names.remove(name);
+                                }
+                            }
+                        }
+                    });
+            }
+        }
+    });
+    ui.add_space(6.0);
+    ui.separator();
+}
+
+fn show_agy_plugins_section(
+    ui: &mut egui::Ui,
+    excluded: &mut BTreeSet<String>,
+    search: &mut String,
+    catalog: &AgyCapabilityCatalog,
+) {
+    let pal = theme::palette();
+    let known: BTreeSet<String> = catalog.plugins.keys().cloned().collect();
+    ui.push_id("agy_plugins", |ui| {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Plugins").strong());
+            let enabled_count = known.iter().filter(|name| !excluded.contains(*name)).count();
+            let summary = if excluded.is_empty() {
+                "All".to_string()
+            } else {
+                format!("{enabled_count} of {}", known.len())
+            };
+            ui.label(RichText::new(summary).color(pal.text_muted));
+        });
+        ui.label(
+            RichText::new(
+                "Left out as a whole, with its skills, hooks and rules. That includes safety hooks. \
+                 Plugins installed later stay selected until you untick them.",
+            )
+            .size(11.0)
+            .color(pal.text_muted),
+        );
+        let dropped_with_hooks_or_rules: Vec<&str> = catalog
+            .plugins
+            .iter()
+            .filter(|(name, info)| info.has_hooks_or_rules() && excluded.contains(*name))
+            .map(|(name, _)| name.as_str())
+            .collect();
+        if !dropped_with_hooks_or_rules.is_empty() {
+            ui.label(
+                RichText::new(format!(
+                    "Unticking plugins with hooks or rules stops them too: {}",
+                    dropped_with_hooks_or_rules.join(", ")
+                ))
+                .size(11.0)
+                .color(pal.color_warn),
+            );
+        }
+        let query = search.trim().to_lowercase();
+        let rows: Vec<String> = known
+            .union(excluded)
+            .filter(|name| name.to_lowercase().contains(&query))
+            .cloned()
+            .collect();
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(search)
+                    .desired_width(180.0)
+                    .hint_text("Search"),
+            );
+            if ui.small_button("Select all").clicked() {
+                excluded.retain(|name| !rows.contains(name));
+            }
+            if ui.small_button("Clear").clicked() {
+                excluded.extend(rows.iter().cloned());
+            }
+        });
+        if rows.is_empty() {
+            let text = if known.is_empty() {
+                "Nothing discovered yet. Names appear after a scan."
+            } else {
+                "No match."
+            };
+            ui.label(RichText::new(text).color(pal.text_muted));
+        } else {
+            egui::ScrollArea::vertical()
+                .id_salt("agy_plugin_items")
+                .max_height(ITEM_LIST_HEIGHT)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    for name in &rows {
+                        let label = match catalog.plugins.get(name) {
+                            Some(info) if !info.hooks.is_empty() && !info.rules.is_empty() => {
+                                format!("{name} (hooks, rules)")
+                            }
+                            Some(info) if !info.hooks.is_empty() => {
+                                format!("{name} (hooks)")
+                            }
+                            Some(info) if !info.rules.is_empty() => {
+                                format!("{name} (rules)")
+                            }
+                            Some(_) => name.clone(),
+                            None => format!("{name} (not found)"),
+                        };
+                        let mut ticked = !excluded.contains(name);
+                        if ui.checkbox(&mut ticked, label).changed() {
+                            if ticked {
+                                excluded.remove(name);
+                            } else {
+                                excluded.insert(name.clone());
+                            }
+                        }
+                        if let Some(info) = catalog.plugins.get(name) {
+                            show_agy_plugin_details(ui, name, info);
+                        }
+                    }
+                });
+        }
+    });
+    ui.add_space(6.0);
+    ui.separator();
+}
+
+fn show_agy_plugin_details(ui: &mut egui::Ui, plugin: &str, info: &crate::model::AgyPluginInfo) {
+    let mut parts = Vec::new();
+    if !info.skills.is_empty() {
+        let items: Vec<&str> = info.skills.iter().map(String::as_str).collect();
+        parts.push(format!("Skills: {}", items.join(", ")));
+    }
+    if !info.mcp_servers.is_empty() {
+        let items: Vec<&str> = info.mcp_servers.iter().map(String::as_str).collect();
+        parts.push(format!("MCP: {}", items.join(", ")));
+    }
+    if !info.hooks.is_empty() {
+        let items: Vec<&str> = info.hooks.iter().map(String::as_str).collect();
+        parts.push(format!("Hooks: {}", items.join(", ")));
+    }
+    if !info.rules.is_empty() {
+        let items: Vec<&str> = info.rules.iter().map(String::as_str).collect();
+        parts.push(format!("Rules: {}", items.join(", ")));
+    }
+    if parts.is_empty() {
+        return;
+    }
+    ui.indent(plugin, |ui| {
+        ui.label(
+            RichText::new(parts.join(" · "))
+                .size(11.0)
+                .color(theme::palette().text_muted),
+        );
+    });
 }
 
 struct Section<'a> {

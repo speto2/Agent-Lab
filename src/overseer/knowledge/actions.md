@@ -18,8 +18,13 @@ are `"Researcher"`, `"Engineer"`, `"Reviewer"`, `"Architect"`, `"Debugger"`,
 listed in the snapshot). Built-in `personality` presets are `"Strict"`,
 `"Analytical"`, `"Creative"`, `"Pragmatic"`, `"Concise"`, `"Mentor"`,
 `"Skeptical"`, `"Proactive"` (plus any custom personalities listed in the
-snapshot). `profile` limits what a `claude` agent loads: a name from `Profiles`
-in the snapshot, or `""` for everything. `session` on `SendTask` is `"fresh"`
+snapshot). `profile` limits what an agent loads: a name from `Profiles`
+in the snapshot, or `""` for everything (Full). On `claude`, it limits skills,
+plugins, sub-agents and MCP servers (takes effect on a fresh session). On `agy`,
+it excludes plugins (with their skills, hooks, rules and MCP servers) and
+standalone skills, and blocks calls to denied MCP servers without saving tokens;
+sub-agents are not limited, and changes apply on the next turn including resumed
+sessions. `session` on `SendTask` is `"fresh"`
 (starts a worker without its old conversation; rejected for Lab Overseers) or
 `"continue"` (keeps the conversation even past the idle limit); omitting it
 uses the idle-reset rule. Optional fields can be left out.

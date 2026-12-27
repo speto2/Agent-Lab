@@ -1,4 +1,6 @@
+use std::collections::BTreeMap;
 use std::ffi::OsString;
+use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use tokio::process::Command;
@@ -6,15 +8,55 @@ use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 
 use crate::model::{
-    AgyQuotaSnapshot, BrowserAccess, DiscoveredMcp, McpStatus, ModelOption, PermissionMode,
-    Provider,
+    is_valid_agy_mcp_server_name, AgyPluginInfo, AgyQuotaSnapshot, BrowserAccess, CapabilityLimits,
+    DiscoveredMcp, McpStatus, ModelOption, PermissionMode, Provider, BROWSER_MCP_NAME,
 };
-use crate::runtime::browser::{AGY_DENY_BROWSER_SETTINGS, BROWSER_ATTACH_PROMPT_HINT};
+use crate::runtime::browser::BROWSER_ATTACH_PROMPT_HINT;
+use crate::runtime::capabilities::{
+    default_agy_profile_root, parse_agy_plugin_list_json, prepare_agy_profile_dir,
+    remove_agy_profile_dir,
+};
 use crate::runtime::protocol::{
     parse_agy_mcp_list, parse_agy_models_output, parse_agy_usage_json, run_discovery_command,
     RuntimeEvent, TurnOutcome, TurnRequest, DISCOVERY_TIMEOUT,
 };
 use crate::runtime::turn::run_cli_turn;
+
+pub fn agy_permission_denies(
+    browser_access: BrowserAccess,
+    limits: Option<&CapabilityLimits>,
+) -> Vec<String> {
+    let mut denies = Vec::new();
+    if browser_access == BrowserAccess::Off {
+        denies.push(format!("mcp({BROWSER_MCP_NAME}/*)"));
+    }
+    if let Some(limits) = limits {
+        for server in &limits.mcp_servers {
+            if server == BROWSER_MCP_NAME {
+                continue;
+            }
+            if !is_valid_agy_mcp_server_name(server) {
+                tracing::warn!(
+                    server = %server,
+                    "Skipping invalid agy MCP server name in deny list; server stays loaded"
+                );
+                continue;
+            }
+            let rule = format!("mcp({server}/*)");
+            if !denies.contains(&rule) {
+                denies.push(rule);
+            }
+        }
+    }
+    denies
+}
+
+pub fn agy_settings_json(denies: &[String]) -> Option<String> {
+    if denies.is_empty() {
+        return None;
+    }
+    Some(serde_json::json!({ "permissions": { "deny": denies } }).to_string())
+}
 
 /// Builds the `agy` argument list for one turn (everything after the program name).
 pub fn build_agy_args(req: &TurnRequest) -> Vec<OsString> {
@@ -134,14 +176,22 @@ fn agy_session_flags(req: &TurnRequest) -> Vec<OsString> {
     };
     args.extend(mode_args.iter().map(OsString::from));
 
-    for dir in req.extra_dirs_dedup() {
+    let extra_dirs = req.extra_dirs_dedup();
+    for dir in &extra_dirs {
         args.push("--add-dir".into());
         args.push(dir.into());
     }
+    if let Some(ref profile_dir) = req.agy_profile_dir {
+        if !extra_dirs.contains(profile_dir) {
+            args.push("--add-dir".into());
+            args.push(profile_dir.into());
+        }
+    }
 
-    if req.agent.browser_access == BrowserAccess::Off {
+    let denies = agy_permission_denies(req.agent.browser_access, req.capability_limits.as_ref());
+    if let Some(settings) = agy_settings_json(&denies) {
         args.push("--settings".into());
-        args.push(AGY_DENY_BROWSER_SETTINGS.into());
+        args.push(settings.into());
     }
 
     args
@@ -155,13 +205,74 @@ pub async fn run_agy_turn(
     run_agy_turn_with(req, event_tx, cancel_rx, None).await
 }
 
+pub fn prepare_agy_turn_profile(
+    req: &mut TurnRequest,
+    root: &Path,
+    event_tx: &mpsc::UnboundedSender<RuntimeEvent>,
+) {
+    if req.agy_profile_dir.is_some() {
+        return;
+    }
+    let Some(ref limits) = req.capability_limits else {
+        remove_agy_profile_dir(root, req.agent.id);
+        return;
+    };
+    match prepare_agy_profile_dir(root, req.agent.id, limits) {
+        Ok(dir) => req.agy_profile_dir = dir,
+        Err(err) => {
+            tracing::warn!(
+                agent_id = %req.agent.id,
+                "Failed to prepare agy profile folder; starting with all plugins and skills: {err}"
+            );
+            let _ = event_tx.send(RuntimeEvent::TurnWarning {
+                agent_id: req.agent.id,
+                message: format!(
+                    "Could not write agy profile folder ({err}); starting with all plugins \
+                     and skills loaded. MCP denies still apply."
+                ),
+            });
+        }
+    }
+}
+
 pub(crate) async fn run_agy_turn_with(
     req: TurnRequest,
     event_tx: mpsc::UnboundedSender<RuntimeEvent>,
     cancel_rx: oneshot::Receiver<()>,
     cli_started: Option<Arc<AtomicBool>>,
 ) -> Result<TurnOutcome, String> {
-    let mut cmd = Command::new("agy");
+    let root = default_agy_profile_root();
+    run_agy_turn_with_root(req, &root, event_tx, cancel_rx, cli_started).await
+}
+
+pub async fn run_agy_turn_with_root(
+    req: TurnRequest,
+    profile_root: &Path,
+    event_tx: mpsc::UnboundedSender<RuntimeEvent>,
+    cancel_rx: oneshot::Receiver<()>,
+    cli_started: Option<Arc<AtomicBool>>,
+) -> Result<TurnOutcome, String> {
+    run_agy_turn_with_program(
+        req,
+        Path::new("agy"),
+        profile_root,
+        event_tx,
+        cancel_rx,
+        cli_started,
+    )
+    .await
+}
+
+pub async fn run_agy_turn_with_program(
+    mut req: TurnRequest,
+    program: &Path,
+    profile_root: &Path,
+    event_tx: mpsc::UnboundedSender<RuntimeEvent>,
+    cancel_rx: oneshot::Receiver<()>,
+    cli_started: Option<Arc<AtomicBool>>,
+) -> Result<TurnOutcome, String> {
+    prepare_agy_turn_profile(&mut req, profile_root, &event_tx);
+    let mut cmd = Command::new(program);
     cmd.args(build_agy_args(&req));
     run_cli_turn(
         Provider::Agy,
@@ -172,6 +283,26 @@ pub(crate) async fn run_agy_turn_with(
         cli_started.as_deref(),
     )
     .await
+}
+
+pub async fn fetch_agy_plugins() -> BTreeMap<String, AgyPluginInfo> {
+    let Some(out) =
+        run_discovery_command("agy", &["plugin", "list", "--json"], DISCOVERY_TIMEOUT).await
+    else {
+        tracing::warn!("Failed to run `agy plugin list --json`; agy plugins may be incomplete");
+        return BTreeMap::new();
+    };
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        tracing::warn!(
+            status = %out.status,
+            stderr = %stderr.trim(),
+            "`agy plugin list --json` failed; agy plugins may be incomplete"
+        );
+        return BTreeMap::new();
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    parse_agy_plugin_list_json(&stdout)
 }
 
 pub async fn fetch_agy_usage() -> Option<AgyQuotaSnapshot> {

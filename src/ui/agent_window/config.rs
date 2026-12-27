@@ -466,15 +466,16 @@ fn show_profile_notes(
     busy: bool,
     actions: &mut Vec<AgentWindowAction>,
 ) {
-    if draft.provider != Provider::Claude {
-        return;
-    }
     let pal = theme::palette();
     let note_size = theme::typography().scaled_ui(11.0);
     let unsaved = agent.capability_profile_id != draft.capability_profile_id;
     let has_profile = agent.capability_profile_id.is_some() || unsaved;
     let has_session = agent.session_id.as_deref().is_some_and(|s| !s.is_empty());
-    if has_profile && has_session && agent.provider == Provider::Claude {
+    if draft.provider == Provider::Claude
+        && has_profile
+        && has_session
+        && agent.provider == Provider::Claude
+    {
         ui.add_space(4.0);
         ui.label(
             RichText::new(
@@ -504,7 +505,12 @@ fn show_profile_notes(
     let Some(profile) = profile else {
         return;
     };
-    let missing = profile.left_out_mentions(&capabilities.catalog, &draft.system_prompt);
+    let missing = match draft.provider {
+        Provider::Claude => profile.left_out_mentions(&capabilities.catalog, &draft.system_prompt),
+        Provider::Agy => {
+            profile.agy_left_out_mentions(&capabilities.agy_catalog, &draft.system_prompt)
+        }
+    };
     if !missing.is_empty() {
         let names: Vec<&str> = missing.iter().map(String::as_str).collect();
         ui.add_space(4.0);
