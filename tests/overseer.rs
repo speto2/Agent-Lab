@@ -2268,13 +2268,29 @@ fn lab_overseer_create_workflow_enforces_depth_rate_cap_and_min_schedule() {
         "cron < {MIN_LO_WORKFLOW_INTERVAL_MINS}m must be rejected: {o:?}"
     );
 
+    for (name, expr) in [
+        ("LateShortGapCron", "0,59 1,3,5,7,8,9,10,11 * * *"),
+        ("FutureYearEveryMin", "0 * * * 2 * 2027"),
+        ("LeapDayEveryMin", "* * 29 2 *"),
+        ("MidnightWrapShortGap", "5,55 0,23 * * *"),
+    ] {
+        let json = format!(
+            r#"{{"action":"CreateWorkflow","name":"{name}","trigger":{{"type":"cron","expression":"{expr}"}},"steps":[{{"agent":"Builder","prompt":"x"}}],"enabled":true}}"#
+        );
+        let (o, _) = fx.run(lo, &json);
+        assert!(
+            rejected(&o),
+            "cron {expr:?} ({name}) must be rejected: {o:?}"
+        );
+    }
+
     let (o, _) = fx.run(
         lo,
-        r#"{"action":"CreateWorkflow","name":"LateShortGapCron","trigger":{"type":"cron","expression":"0,59 1,3,5,7,8,9,10,11 * * *"},"steps":[{"agent":"Builder","prompt":"x"}],"enabled":true}"#,
+        r#"{"action":"CreateWorkflow","name":"NeverFiresEnabled","trigger":{"type":"cron","expression":"0 0 31 2 *"},"steps":[{"agent":"Builder","prompt":"x"}],"enabled":true}"#,
     );
     assert!(
-        rejected(&o),
-        "cron with later 1-minute gap must be rejected: {o:?}"
+        matches!(&o, ActionOutcome::Rejected(msg) if msg.contains("never fires")),
+        "enabled never-firing cron must be rejected with reason: {o:?}"
     );
 
     fx.guard.set_origin(
@@ -2378,6 +2394,15 @@ fn lab_overseer_create_workflow_enforces_depth_rate_cap_and_min_schedule() {
         .find(|w| w.name == "EoFast")
         .expect("EoFast persisted");
     assert_eq!(eo_wf.origin_depth, 0);
+
+    let (o, _) = fx.run(
+        eo,
+        r#"{"action":"CreateWorkflow","name":"EoNeverFires","lab":"Backend","trigger":{"type":"cron","expression":"0 0 31 2 *"},"steps":[{"agent":"Builder","prompt":"x"}],"enabled":true}"#,
+    );
+    assert!(
+        matches!(o, ActionOutcome::Applied(_)),
+        "EO never-firing cron stays unchanged: {o:?}"
+    );
 }
 
 #[test]

@@ -921,8 +921,9 @@ fn run(
                 TriggerSpec::Interval { minutes } => WorkflowTrigger::Interval { minutes },
                 TriggerSpec::Cron { expression } => WorkflowTrigger::Cron { expression },
             };
+            wf.enabled = enabled.unwrap_or(false);
             if actor.kind == AgentKind::LabOverseer {
-                validate_lo_workflow_schedule(&wf.trigger)?;
+                validate_lo_workflow_schedule(&wf.trigger, wf.enabled)?;
             }
             if steps.is_empty() {
                 return Err("a workflow needs at least one step".to_string());
@@ -945,7 +946,6 @@ fn run(
                 wf.steps
                     .push(WorkflowStep::new(i, agent.id, step.prompt.clone()));
             }
-            wf.enabled = enabled.unwrap_or(false);
             let wf = crate::ui::workflow_panel::prepare_for_save(&wf)?;
             db(world.store.upsert_workflow(&wf))?;
             if actor.kind == AgentKind::LabOverseer {
@@ -1172,7 +1172,7 @@ fn run(
     }
 }
 
-fn validate_lo_workflow_schedule(trigger: &WorkflowTrigger) -> Result<(), String> {
+fn validate_lo_workflow_schedule(trigger: &WorkflowTrigger, enabled: bool) -> Result<(), String> {
     match trigger {
         WorkflowTrigger::Manual => Ok(()),
         WorkflowTrigger::Interval { minutes } => {
@@ -1185,25 +1185,49 @@ fn validate_lo_workflow_schedule(trigger: &WorkflowTrigger) -> Result<(), String
             }
         }
         WorkflowTrigger::Cron { expression } => {
+            use cron::TimeUnitSpec;
+
             let schedule = crate::runtime::scheduler::parse_cron_schedule(expression)?;
-            let min_gap = chrono::Duration::minutes(MIN_LO_WORKFLOW_INTERVAL_MINS as i64);
-            let start = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
-                .expect("valid fixed UTC start")
-                .with_timezone(&chrono::Utc);
-            let end = start + chrono::Duration::days(366);
-            let mut prev: Option<chrono::DateTime<chrono::Utc>> = None;
-            for next in schedule.after(&start) {
-                if let Some(p) = prev {
-                    if next - p < min_gap {
-                        return Err(format!(
-                            "Lab Overseer cron workflows must have at least {MIN_LO_WORKFLOW_INTERVAL_MINS} minutes between runs"
-                        ));
+            let min_gap_secs = MIN_LO_WORKFLOW_INTERVAL_MINS * 60;
+            let mut first: Option<u32> = None;
+            let mut prev: Option<u32> = None;
+            for h in schedule.hours().iter() {
+                for m in schedule.minutes().iter() {
+                    for s in schedule.seconds().iter() {
+                        let t = h * 3600 + m * 60 + s;
+                        if let Some(p) = prev {
+                            if t.saturating_sub(p) < min_gap_secs {
+                                return Err(format!(
+                                    "Lab Overseer cron workflows must have at least {MIN_LO_WORKFLOW_INTERVAL_MINS} minutes between time-of-day runs"
+                                ));
+                            }
+                        } else {
+                            first = Some(t);
+                        }
+                        prev = Some(t);
                     }
                 }
-                if next > end {
-                    break;
-                }
-                prev = Some(next);
+            }
+            let (Some(first_t), Some(last_t)) = (first, prev) else {
+                return Err(
+                    "Lab Overseer cron workflow has no valid time of day (schedule never fires)"
+                        .to_string(),
+                );
+            };
+            let wrap_gap = (86_400 - last_t) + first_t;
+            if wrap_gap < min_gap_secs {
+                return Err(format!(
+                    "Lab Overseer cron workflows must have at least {MIN_LO_WORKFLOW_INTERVAL_MINS} minutes between time-of-day runs (including across midnight)"
+                ));
+            }
+            if enabled
+                && crate::runtime::scheduler::compute_next_run(trigger, chrono::Utc::now())?
+                    .is_none()
+            {
+                return Err(
+                    "Lab Overseer enabled cron workflow has no future run time (schedule never fires)"
+                        .to_string(),
+                );
             }
             Ok(())
         }

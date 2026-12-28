@@ -244,6 +244,12 @@ pub fn merge_saved_agent(
     updated
 }
 
+pub fn merge_saved_workflow(existing: &Workflow, mut updated: Workflow) -> Workflow {
+    updated.last_run_at = existing.last_run_at;
+    updated.origin_depth = existing.origin_depth;
+    updated
+}
+
 /// Applies a Lab saved in the Lab dialog on top of the live Lab.
 ///
 /// The dialog is non-modal and edits a snapshot: canvas geometry and
@@ -1587,7 +1593,7 @@ impl eframe::App for AgentLabApp {
                         // The editor works on a snapshot; run bookkeeping is owned
                         // by the scheduler, so do not overwrite it with stale data.
                         if let Some(existing) = self.workflows.iter().find(|w| w.id == wf.id) {
-                            wf.last_run_at = existing.last_run_at;
+                            wf = merge_saved_workflow(existing, wf);
                         }
                         log_db("save workflow", self.store.upsert_workflow(&wf));
                         if let Some(existing) = self.workflows.iter_mut().find(|w| w.id == wf.id) {

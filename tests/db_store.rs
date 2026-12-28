@@ -1754,7 +1754,9 @@ fn workflow_origin_depth_persists_and_migrates_legacy_db_with_default_zero() {
     assert_eq!(loaded[0].origin_depth, 0);
 
     let mut wf = Workflow::new("LoCreated");
+    store.upsert_workflow(&wf).unwrap();
     wf.origin_depth = 4;
+    wf.name = "LoUpdated".to_string();
     store.upsert_workflow(&wf).unwrap();
     let reloaded = store
         .load_all_workflows()
@@ -1762,7 +1764,22 @@ fn workflow_origin_depth_persists_and_migrates_legacy_db_with_default_zero() {
         .into_iter()
         .find(|w| w.id == wf.id)
         .unwrap();
+    assert_eq!(reloaded.name, "LoUpdated");
     assert_eq!(reloaded.origin_depth, 4);
+
+    let mut stale_draft = reloaded.clone();
+    stale_draft.name = "EditedInUi".to_string();
+    stale_draft.origin_depth = 0;
+    let merged = agent_lab::app::merge_saved_workflow(&reloaded, stale_draft);
+    store.upsert_workflow(&merged).unwrap();
+    let after_edit = store
+        .load_all_workflows()
+        .unwrap()
+        .into_iter()
+        .find(|w| w.id == wf.id)
+        .unwrap();
+    assert_eq!(after_edit.name, "EditedInUi");
+    assert_eq!(after_edit.origin_depth, 4);
 
     drop(store);
     let _ = std::fs::remove_dir_all(&dir);
