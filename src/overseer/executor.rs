@@ -25,6 +25,8 @@ use crate::ui::theme::ThemeConfig;
 const MAX_REPORT_CHARS: usize = 2000;
 /// Packet labels show the start of the task.
 const PACKET_LABEL_CHARS: usize = 24;
+pub const MAX_WORKFLOWS_PER_LAB: usize = 20;
+pub const MIN_LO_WORKFLOW_INTERVAL_MINS: u32 = 15;
 
 /// Mutable view of the app state the executor works on.
 pub struct OverseerWorld<'a> {
@@ -875,6 +877,26 @@ fn run(
             steps,
             enabled,
         } => {
+            if actor.kind == AgentKind::LabOverseer {
+                let depth = guard.depth(actor.id).saturating_add(1);
+                let max_depth = guard.max_depth();
+                if depth > max_depth {
+                    return Err(format!("dispatch chain too deep (max {max_depth})"));
+                }
+                if !guard.can_send(actor.id, now) {
+                    return Err("rate limit reached (tasks per minute); wait".to_string());
+                }
+                let lab_wf_count = world
+                    .workflows
+                    .iter()
+                    .filter(|w| w.lab_id == Some(actor.lab_id))
+                    .count();
+                if lab_wf_count >= MAX_WORKFLOWS_PER_LAB {
+                    return Err(format!(
+                        "this Lab already has the maximum of {MAX_WORKFLOWS_PER_LAB} workflows"
+                    ));
+                }
+            }
             let mut wf = Workflow::new(non_empty(name, "name")?);
             if actor.kind == AgentKind::LabOverseer {
                 if let Some(l) = lab {
@@ -895,6 +917,9 @@ fn run(
                 TriggerSpec::Interval { minutes } => WorkflowTrigger::Interval { minutes },
                 TriggerSpec::Cron { expression } => WorkflowTrigger::Cron { expression },
             };
+            if actor.kind == AgentKind::LabOverseer {
+                validate_lo_workflow_schedule(&wf.trigger)?;
+            }
             if steps.is_empty() {
                 return Err("a workflow needs at least one step".to_string());
             }
@@ -919,6 +944,9 @@ fn run(
             wf.enabled = enabled.unwrap_or(false);
             let wf = crate::ui::workflow_panel::prepare_for_save(&wf)?;
             db(world.store.upsert_workflow(&wf))?;
+            if actor.kind == AgentKind::LabOverseer {
+                guard.record_send(actor.id, now);
+            }
             let msg = format!("created workflow \"{}\"", wf.name);
             world.workflows.push(wf);
             Ok(Step::Applied(msg, Vec::new()))
@@ -1136,6 +1164,42 @@ fn run(
                     },
                 ],
             ))
+        }
+    }
+}
+
+fn validate_lo_workflow_schedule(trigger: &WorkflowTrigger) -> Result<(), String> {
+    match trigger {
+        WorkflowTrigger::Manual => Ok(()),
+        WorkflowTrigger::Interval { minutes } => {
+            if *minutes < MIN_LO_WORKFLOW_INTERVAL_MINS {
+                Err(format!(
+                    "Lab Overseer scheduled workflows must have at least {MIN_LO_WORKFLOW_INTERVAL_MINS} minutes between runs (got {minutes}m)"
+                ))
+            } else {
+                Ok(())
+            }
+        }
+        WorkflowTrigger::Cron { .. } => {
+            let min_gap = chrono::Duration::minutes(MIN_LO_WORKFLOW_INTERVAL_MINS as i64);
+            let mut cursor = chrono::Utc::now();
+            let mut prev: Option<chrono::DateTime<chrono::Utc>> = None;
+            for _ in 0..5 {
+                let Some(next) = crate::runtime::scheduler::compute_next_run(trigger, cursor)?
+                else {
+                    break;
+                };
+                if let Some(p) = prev {
+                    if next - p < min_gap {
+                        return Err(format!(
+                            "Lab Overseer cron workflows must have at least {MIN_LO_WORKFLOW_INTERVAL_MINS} minutes between runs"
+                        ));
+                    }
+                }
+                prev = Some(next);
+                cursor = next;
+            }
+            Ok(())
         }
     }
 }

@@ -2238,3 +2238,148 @@ async fn workflow_step_execution_propagates_origin_depth_to_events() {
     }
     assert_eq!(depths, vec![4, 4]);
 }
+
+#[test]
+fn lab_overseer_create_workflow_enforces_depth_rate_cap_and_min_schedule() {
+    use agent_lab::overseer::executor::{MAX_WORKFLOWS_PER_LAB, MIN_LO_WORKFLOW_INTERVAL_MINS};
+    use agent_lab::overseer::guard::{TaskOrigin, MAX_TASKS_PER_MINUTE};
+
+    let mut fx = Fx::new();
+    let eo = fx.eo();
+    let lo = fx.lo("Backend");
+    let backend_id = fx.labs.iter().find(|l| l.name == "Backend").unwrap().id;
+    let builder_id = fx.agents.iter().find(|a| a.name == "Builder").unwrap().id;
+
+    let (o, _) = fx.run(
+        lo,
+        r#"{"action":"CreateWorkflow","name":"TooFastInterval","trigger":{"type":"interval","minutes":5},"steps":[{"agent":"Builder","prompt":"x"}],"enabled":true}"#,
+    );
+    assert!(
+        rejected(&o),
+        "interval < {MIN_LO_WORKFLOW_INTERVAL_MINS}m must be rejected: {o:?}"
+    );
+
+    let (o, _) = fx.run(
+        lo,
+        r#"{"action":"CreateWorkflow","name":"TooFastCron","trigger":{"type":"cron","expression":"*/5 * * * *"},"steps":[{"agent":"Builder","prompt":"x"}],"enabled":true}"#,
+    );
+    assert!(
+        rejected(&o),
+        "cron < {MIN_LO_WORKFLOW_INTERVAL_MINS}m must be rejected: {o:?}"
+    );
+
+    let (o, _) = fx.run(
+        lo,
+        r#"{"action":"CreateWorkflow","name":"ValidCron","trigger":{"type":"cron","expression":"0 */2 * * *"},"steps":[{"agent":"Builder","prompt":"x"}],"enabled":true}"#,
+    );
+    assert!(
+        matches!(o, ActionOutcome::Applied(_)),
+        "2h cron should pass: {o:?}"
+    );
+
+    let max_d = fx.guard.max_depth();
+    fx.guard.set_origin(
+        lo,
+        TaskOrigin {
+            sender: None,
+            depth: max_d,
+        },
+    );
+    let (o, _) = fx.run(
+        lo,
+        r#"{"action":"CreateWorkflow","name":"AtMaxDepth","steps":[{"agent":"Builder","prompt":"x"}]}"#,
+    );
+    assert!(
+        rejected(&o),
+        "CreateWorkflow at max depth must be rejected: {o:?}"
+    );
+
+    fx.guard.set_origin(
+        lo,
+        TaskOrigin {
+            sender: None,
+            depth: 0,
+        },
+    );
+    let mut created_in_burst = 0usize;
+    let mut rate_hit = false;
+    for i in 0..=MAX_TASKS_PER_MINUTE {
+        let json = format!(
+            r#"{{"action":"CreateWorkflow","name":"Burst{i}","steps":[{{"agent":"Builder","prompt":"x"}}]}}"#
+        );
+        let (o, _) = fx.run(lo, &json);
+        if matches!(o, ActionOutcome::Applied(_)) {
+            created_in_burst += 1;
+        } else {
+            rate_hit = true;
+            break;
+        }
+    }
+    assert!(created_in_burst < MAX_TASKS_PER_MINUTE && rate_hit);
+
+    fx.guard = agent_lab::overseer::guard::DispatchGuard::default();
+    while fx
+        .workflows
+        .iter()
+        .filter(|w| w.lab_id == Some(backend_id))
+        .count()
+        < MAX_WORKFLOWS_PER_LAB
+    {
+        let mut wf = Workflow::new(format!("Fill{}", fx.workflows.len()));
+        wf.lab_id = Some(backend_id);
+        wf.steps
+            .push(agent_lab::model::WorkflowStep::new(0, builder_id, "x"));
+        fx.store.upsert_workflow(&wf).unwrap();
+        fx.workflows.push(wf);
+    }
+    let (o, _) = fx.run(
+        lo,
+        r#"{"action":"CreateWorkflow","name":"OverCap","steps":[{"agent":"Builder","prompt":"x"}]}"#,
+    );
+    assert!(rejected(&o), "per-lab cap must reject: {o:?}");
+
+    let (o, _) = fx.run(
+        eo,
+        r#"{"action":"CreateWorkflow","name":"EoFast","lab":"Backend","trigger":{"type":"interval","minutes":1},"steps":[{"agent":"Builder","prompt":"x"}],"enabled":true}"#,
+    );
+    assert!(
+        matches!(o, ActionOutcome::Applied(_)),
+        "EO must remain unrestricted: {o:?}"
+    );
+}
+
+#[test]
+fn runtime_manager_trigger_workflow_command_propagates_origin_depth() {
+    use agent_lab::model::WorkflowStep;
+    use agent_lab::runtime::{spawn_runtime, RuntimeCommand, RuntimeEvent};
+    use std::time::Duration;
+
+    let fx = Fx::new();
+    let backend_id = fx.labs.iter().find(|l| l.name == "Backend").unwrap().id;
+    let builder_id = fx.agents.iter().find(|a| a.name == "Builder").unwrap().id;
+    let mut wf = Workflow::new("ManagerDepthFlow");
+    wf.lab_id = Some(backend_id);
+    wf.steps.push(WorkflowStep::new(0, builder_id, "hi"));
+    fx.store.upsert_workflow(&wf).unwrap();
+
+    let mut handle = spawn_runtime(fx.store.clone(), false);
+    handle.send(RuntimeCommand::TriggerWorkflow {
+        workflow_id: wf.id,
+        initial_input: String::new(),
+        trigger_source: "Overseer".to_string(),
+        origin_depth: 6,
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut seen_depth = None;
+    while Instant::now() < deadline {
+        if let Some(RuntimeEvent::WorkflowTriggeredMessage { origin_depth, .. }) =
+            handle.try_recv_event()
+        {
+            seen_depth = Some(origin_depth);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(seen_depth, Some(6));
+}

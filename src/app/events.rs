@@ -711,3 +711,60 @@ impl AgentLabApp {
         self.messages.entry(agent_id).or_default().push(msg);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::time::Instant;
+
+    use crate::app::AgentLabApp;
+    use crate::db::Store;
+    use crate::model::{AgentConfig, AgentKind, Lab, Provider};
+    use crate::overseer::watch::{Readiness, AUTO_WATCH_DEBOUNCE};
+    use crate::runtime::{RuntimeEvent, RuntimeHandle, TurnId};
+
+    #[test]
+    fn workflow_triggered_message_sets_dispatch_guard_depth_and_propagates_on_failure() {
+        let store = Store::open_in_memory().unwrap();
+        let lab = Lab::new("Backend", PathBuf::from("/tmp/backend"), [0.0, 0.0]);
+        let mut lo = AgentConfig::new(lab.id, "Backend LO", "Coordinator", Provider::Claude);
+        lo.kind = AgentKind::LabOverseer;
+        let worker = AgentConfig::new(lab.id, "Builder", "Engineer", Provider::Claude);
+        store.upsert_lab(&lab).unwrap();
+        store.upsert_agent(&lo).unwrap();
+        store.upsert_agent(&worker).unwrap();
+        store.set_auto_watch_default(true).unwrap();
+
+        let (runtime, event_tx) = RuntimeHandle::for_test();
+        let mut app = AgentLabApp::new(store, runtime, false, PathBuf::from("/tmp/overseer-ev"));
+        let turn_id = TurnId::fresh();
+
+        event_tx
+            .send(RuntimeEvent::WorkflowTriggeredMessage {
+                agent_id: worker.id,
+                turn_id,
+                prompt: "run checks".to_string(),
+                workflow_name: "CheckFlow".to_string(),
+                origin_depth: 5,
+            })
+            .unwrap();
+        app.drain_runtime_events();
+        assert_eq!(app.dispatch_guard.depth(worker.id), 5);
+
+        event_tx
+            .send(RuntimeEvent::TurnFailed {
+                agent_id: worker.id,
+                turn_id,
+                error: "process crashed".to_string(),
+                cli_started: true,
+            })
+            .unwrap();
+        app.drain_runtime_events();
+        let due = app.auto_watch.take_due(
+            Instant::now() + AUTO_WATCH_DEBOUNCE + std::time::Duration::from_secs(1),
+            |_| Readiness::Ready,
+        );
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].depth, 5);
+    }
+}

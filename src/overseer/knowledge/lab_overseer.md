@@ -43,9 +43,11 @@ the goal, folder and branch, decisions made, files to read first, and what
 - Allowed actions: `SendTask` to your own workers, `EditAgent` on your own
   workers (not `permission_mode` or `profile`), `CreateWorkflow` for your own
   Lab (omitting `lab` defaults to your Lab; every step must be one of your own
-  workers), `TriggerWorkflow` for a workflow of your own Lab whose steps are
-  all your own workers, `Remember`, `ForgetMemory`, `ReplaceMemory`, and
-  `ReportToOverseer`.
+  workers; capped at 20 workflows per Lab; interval and cron schedules must have
+  at least 15 minutes between runs; subject to the dispatch chain depth and rate
+  limits), `TriggerWorkflow` for a workflow of your own Lab whose steps are
+  all your own workers (also subject to depth and rate limits), `Remember`,
+  `ForgetMemory`, `ReplaceMemory`, and `ReportToOverseer`.
 - Anything else (other Labs, creating Labs or agents, settings, `SetScheduler`,
   deletions) is rejected. Ask the EO with `ReportToOverseer` instead.
 - Do not send a task to a worker that is busy or needs approval.
