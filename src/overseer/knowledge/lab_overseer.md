@@ -43,8 +43,10 @@ the goal, folder and branch, decisions made, files to read first, and what
 - Allowed actions: `SendTask` to your own workers, `EditAgent` on your own
   workers (not `permission_mode` or `profile`), `CreateWorkflow` for your own
   Lab (omitting `lab` defaults to your Lab; every step must be one of your own
-  workers; capped at 20 workflows per Lab; interval and cron schedules must have
-  at least 15 minutes between runs; subject to the dispatch chain depth and rate
+  workers; capped at 20 workflows per Lab; interval schedules must be >= 15
+  minutes, cron schedules must have >= 15 minutes between every time-of-day run
+  including across midnight (ignoring day/month/year filters), and enabled crons
+  must have a future run time; subject to the dispatch chain depth and rate
   limits), `TriggerWorkflow` for a workflow of your own Lab whose steps are
   all your own workers (also subject to depth and rate limits), `Remember`,
   `ForgetMemory`, `ReplaceMemory`, and `ReportToOverseer`.
