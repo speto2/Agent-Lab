@@ -12,7 +12,7 @@ use agent_lab::ui::canvas::{
     ResizeEdge,
 };
 use agent_lab::ui::settings_panel::{show_settings_panel, SettingsPanelState, SettingsTab};
-use agent_lab::ui::sidebar::show_sidebar;
+use agent_lab::ui::sidebar::{show_sidebar, SidebarSection, SidebarState, SIDEBAR_STATE_KEY};
 use agent_lab::ui::theme::{
     self, AppSettings, ThemeConfig, UiDensity, APP_SETTINGS_KEY, THEME_SETTINGS_KEY,
 };
@@ -310,7 +310,15 @@ fn theme_config_persists_in_sqlite_and_renders_canvas_sidebar_and_dialog() {
                 &[],
                 0,
             );
-            let _ = show_sidebar(ctx, &labs, &agents, &statuses, &[], &[]);
+            let _ = show_sidebar(
+                ctx,
+                &labs,
+                &agents,
+                &statuses,
+                &[],
+                &[],
+                &SidebarState::default(),
+            );
             let _ = show_settings_panel(
                 ctx,
                 &mut panel_state,
@@ -4867,7 +4875,13 @@ fn assert_window_resizes_cleanly(
         settled = drag_window_pointer(ctx, win_id, &mut time, title_pt, target, 4, render);
     }
 
-    let cases: [(&str, fn(egui::Rect) -> egui::Pos2, egui::Vec2, [bool; 4]); 12] = [
+    type ResizeDragCase = (
+        &'static str,
+        fn(egui::Rect) -> egui::Pos2,
+        egui::Vec2,
+        [bool; 4],
+    );
+    let cases: [ResizeDragCase; 12] = [
         (
             "left_edge_widen",
             |r| egui::pos2(r.left(), r.center().y),
@@ -5311,7 +5325,13 @@ fn other_resizable_windows_and_canvas_lab_cards_resize_cleanly() {
 
         let mut cur = step_canvas(vec![]);
 
-        let canvas_cases: [(&str, fn(egui::Rect) -> egui::Pos2, egui::Vec2, [bool; 4]); 8] = [
+        type CanvasResizeCase = (
+            &'static str,
+            fn(egui::Rect) -> egui::Pos2,
+            egui::Vec2,
+            [bool; 4],
+        );
+        let canvas_cases: [CanvasResizeCase; 8] = [
             (
                 "W",
                 |r| egui::pos2(r.left() + 2.0, r.center().y),
@@ -5412,5 +5432,143 @@ fn other_resizable_windows_and_canvas_lab_cards_resize_cleanly() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn sidebar_sections_and_labs_fold_reorder_and_persist() {
+    let _theme = theme_guard();
+    use agent_lab::model::{RunStatus, Workflow, WorkflowRun};
+
+    let lab_a = Lab::new("AlphaLab", PathBuf::from("/tmp/alpha"), [100.0, 200.0]);
+    let lab_b = Lab::new("BetaLab", PathBuf::from("/tmp/beta"), [600.0, 200.0]);
+    let lab_c = Lab::new("GammaLab", PathBuf::from("/tmp/gamma"), [1100.0, 200.0]);
+    let orig_pos_a = lab_a.canvas_pos;
+    let orig_pos_b = lab_b.canvas_pos;
+
+    let agent_a = AgentConfig::new(lab_a.id, "AlphaWorker", "Engineer", Provider::Claude);
+    let agent_b = AgentConfig::new(lab_b.id, "BetaWorker", "Researcher", Provider::Agy);
+    let mut statuses = HashMap::new();
+    statuses.insert(agent_a.id, AgentStatus::Error("build failed".to_string()));
+    statuses.insert(agent_b.id, AgentStatus::Idle);
+
+    let mut wf_a = Workflow::new("AlphaFlow");
+    wf_a.lab_id = Some(lab_a.id);
+    let wf_unassigned = Workflow::new("GlobalFlow");
+
+    let run = WorkflowRun {
+        id: uuid::Uuid::new_v4(),
+        workflow_id: wf_a.id,
+        workflow_name: "AlphaFlow".to_string(),
+        trigger_source: "Manual".to_string(),
+        initial_input: String::new(),
+        status: RunStatus::Succeeded,
+        step_runs: Vec::new(),
+        started_at: Utc::now(),
+        finished_at: Some(Utc::now()),
+    };
+
+    let labs = vec![lab_a.clone(), lab_b.clone()];
+    let agents = vec![agent_a.clone(), agent_b.clone()];
+    let workflows = vec![wf_a.clone(), wf_unassigned.clone()];
+    let runs = vec![run];
+
+    let render_sidebar_texts =
+        |labs: &[Lab], runs: &[WorkflowRun], state: &SidebarState| -> Vec<(String, egui::Pos2)> {
+            let ctx = egui::Context::default();
+            theme::apply_all(&ctx, &ThemeConfig::default(), &AppSettings::default());
+            let mut show = |ctx: &egui::Context| {
+                let _ = show_sidebar(ctx, labs, &agents, &statuses, &workflows, runs, state);
+            };
+            placed_texts(&ctx, Vec::new(), &mut show);
+            placed_texts(&ctx, Vec::new(), &mut show)
+        };
+
+    let mut state = SidebarState::default();
+    assert_eq!(
+        state.section_order,
+        vec![
+            SidebarSection::RecentRuns,
+            SidebarSection::Workflows,
+            SidebarSection::LabsAndAgents,
+        ]
+    );
+
+    let with_runs = render_sidebar_texts(&labs, &runs, &state);
+    let y_of = |items: &[(String, egui::Pos2)], needle: &str| -> Option<f32> {
+        items.iter().find(|(t, _)| t == needle).map(|(_, p)| p.y)
+    };
+    let y_runs = y_of(&with_runs, "RECENT RUNS").expect("RECENT RUNS shown");
+    let y_wfs = y_of(&with_runs, "WORKFLOWS").expect("WORKFLOWS shown");
+    let y_labs = y_of(&with_runs, "LABS & AGENTS").expect("LABS & AGENTS shown");
+    assert!(y_runs < y_wfs && y_wfs < y_labs);
+
+    let without_runs = render_sidebar_texts(&labs, &[], &state);
+    assert!(y_of(&without_runs, "RECENT RUNS").is_none());
+    assert!(
+        y_of(&without_runs, "WORKFLOWS").unwrap() < y_of(&without_runs, "LABS & AGENTS").unwrap()
+    );
+
+    assert!(state.move_section(SidebarSection::LabsAndAgents, -1, false));
+    let moved_no_runs = render_sidebar_texts(&labs, &[], &state);
+    assert!(
+        y_of(&moved_no_runs, "LABS & AGENTS").unwrap() < y_of(&moved_no_runs, "WORKFLOWS").unwrap()
+    );
+
+    assert!(state.move_lab(&labs, lab_b.id, -1));
+    let reordered = render_sidebar_texts(&labs, &[], &state);
+    assert!(y_of(&reordered, "BetaLab").unwrap() < y_of(&reordered, "AlphaLab").unwrap());
+    assert_eq!(labs[0].canvas_pos, orig_pos_a);
+    assert_eq!(labs[1].canvas_pos, orig_pos_b);
+
+    state.toggle_lab_folded(lab_a.id);
+    let folded = render_sidebar_texts(&labs, &[], &state);
+    assert!(y_of(&folded, "AlphaLab").is_some());
+    assert!(y_of(&folded, "AlphaWorker").is_none());
+    assert!(y_of(&folded, "AlphaFlow").is_none());
+    assert!(y_of(&folded, "!1").is_some());
+    assert!(y_of(&folded, "BetaWorker").is_some());
+
+    let labs_with_new = vec![lab_a.clone(), lab_b.clone(), lab_c.clone()];
+    let ordered_ids: Vec<uuid::Uuid> = state
+        .ordered_labs(&labs_with_new)
+        .iter()
+        .map(|l| l.id)
+        .collect();
+    assert_eq!(ordered_ids, vec![lab_b.id, lab_a.id, lab_c.id]);
+
+    let store = Store::open_in_memory().unwrap();
+    let json = state.to_stored_json().unwrap();
+    store.set_setting(SIDEBAR_STATE_KEY, &json).unwrap();
+    let loaded =
+        SidebarState::from_stored_json(store.get_setting(SIDEBAR_STATE_KEY).unwrap().as_deref());
+    assert_eq!(loaded, state);
+
+    let mut pruned = loaded;
+    assert!(pruned.forget_lab(lab_a.id));
+    assert!(!pruned.is_lab_folded(lab_a.id));
+    let remaining = vec![lab_b.clone(), lab_c.clone()];
+    let remaining_ids: Vec<uuid::Uuid> = pruned
+        .ordered_labs(&remaining)
+        .iter()
+        .map(|l| l.id)
+        .collect();
+    assert_eq!(remaining_ids, vec![lab_b.id, lab_c.id]);
+
+    for bad in [
+        "",
+        "not json",
+        "{}",
+        r#"{"section_order":["bogus"]}"#,
+        r#"{"section_order":["workflows","workflows"]}"#,
+        r#"{"old_key":123}"#,
+    ] {
+        let fallback = SidebarState::from_stored_json(Some(bad));
+        assert_eq!(fallback.section_order.len(), 3, "bad={bad}");
+        assert!(fallback.section_order.contains(&SidebarSection::RecentRuns));
+        assert!(fallback.section_order.contains(&SidebarSection::Workflows));
+        assert!(fallback
+            .section_order
+            .contains(&SidebarSection::LabsAndAgents));
     }
 }

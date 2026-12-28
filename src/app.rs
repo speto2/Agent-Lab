@@ -38,7 +38,7 @@ use crate::ui::lab_dialog::{
 use crate::ui::persona_dialog::{show_persona_dialog, PersonaDialogAction, PersonaDialogState};
 use crate::ui::profile_dialog::ProfileDialogState;
 use crate::ui::settings_panel::{show_settings_panel, SettingsPanelAction, SettingsPanelState};
-use crate::ui::sidebar::{show_sidebar, SidebarAction};
+use crate::ui::sidebar::{show_sidebar, SidebarAction, SidebarState, SIDEBAR_STATE_KEY};
 use crate::ui::theme::{self, AppSettings, ThemeConfig};
 use crate::ui::top_bar::{show_top_bar, TopBarAction};
 use crate::ui::workflow_panel::{
@@ -327,6 +327,7 @@ pub struct AgentLabApp {
 
     // UI chrome state
     sidebar_open: bool,
+    sidebar_state: SidebarState,
     workflows_open: bool,
     settings_open: bool,
     settings_panel_state: SettingsPanelState,
@@ -469,6 +470,14 @@ impl AgentLabApp {
             .and_then(|raw| serde_json::from_str::<AppSettings>(&raw).ok())
             .unwrap_or_default();
         let sidebar_open = app_settings.sidebar_open_on_startup;
+        let mut sidebar_state = SidebarState::from_stored_json(
+            store
+                .get_setting(SIDEBAR_STATE_KEY)
+                .ok()
+                .flatten()
+                .as_deref(),
+        );
+        sidebar_state.reconcile_labs(&labs);
         runtime.send(RuntimeCommand::SetSessionPolicy(
             app_settings.session_policy(),
         ));
@@ -506,6 +515,7 @@ impl AgentLabApp {
             last_frame: Instant::now(),
             initial_fit_done: false,
             sidebar_open,
+            sidebar_state,
             workflows_open: false,
             settings_open: false,
             settings_panel_state: SettingsPanelState::default(),
@@ -706,6 +716,17 @@ impl AgentLabApp {
         }
     }
 
+    fn persist_sidebar_state(&self) {
+        match self.sidebar_state.to_stored_json() {
+            Ok(raw) => {
+                if let Err(e) = self.store.set_setting(SIDEBAR_STATE_KEY, &raw) {
+                    tracing::error!("Failed to persist sidebar state: {e}");
+                }
+            }
+            Err(e) => tracing::error!("Failed to serialize sidebar state: {e}"),
+        }
+    }
+
     /// Drops a deleted Lab from memory: its agents, links, git status, and
     /// references held by workflows and open dialogs. The caller deletes the row.
     fn forget_lab(&mut self, lab_id: Uuid) {
@@ -723,6 +744,9 @@ impl AgentLabApp {
         }
         self.auto_watch.forget_lab(lab_id);
         self.labs.retain(|l| l.id != lab_id);
+        if self.sidebar_state.forget_lab(lab_id) {
+            self.persist_sidebar_state();
+        }
         for wf in self.workflows.iter_mut() {
             if wf.lab_id == Some(lab_id) {
                 wf.lab_id = None;
@@ -904,6 +928,7 @@ impl eframe::App for AgentLabApp {
                 &self.statuses,
                 &self.workflows,
                 &self.runs,
+                &self.sidebar_state,
             );
             for act in side_actions {
                 match act {
@@ -940,6 +965,36 @@ impl eframe::App for AgentLabApp {
                     }
                     SidebarAction::OpenWorkflowPanel => {
                         self.workflows_open = true;
+                    }
+                    SidebarAction::ToggleLabFolded(lab_id) => {
+                        self.sidebar_state.toggle_lab_folded(lab_id);
+                        self.persist_sidebar_state();
+                    }
+                    SidebarAction::MoveLabUp(lab_id) => {
+                        if self.sidebar_state.move_lab(&self.labs, lab_id, -1) {
+                            self.persist_sidebar_state();
+                        }
+                    }
+                    SidebarAction::MoveLabDown(lab_id) => {
+                        if self.sidebar_state.move_lab(&self.labs, lab_id, 1) {
+                            self.persist_sidebar_state();
+                        }
+                    }
+                    SidebarAction::MoveSectionUp(section) => {
+                        if self
+                            .sidebar_state
+                            .move_section(section, -1, !self.runs.is_empty())
+                        {
+                            self.persist_sidebar_state();
+                        }
+                    }
+                    SidebarAction::MoveSectionDown(section) => {
+                        if self
+                            .sidebar_state
+                            .move_section(section, 1, !self.runs.is_empty())
+                        {
+                            self.persist_sidebar_state();
+                        }
                     }
                 }
             }
