@@ -5647,23 +5647,99 @@ fn assert_window_clamps_without_pushing_opposite_edge(
         let before = step_window_frame(ctx, win_id, &mut time, vec![], render);
         let from = anchor_fn(before);
         let to = from + delta;
-        let after = drag_window_pointer(ctx, win_id, &mut time, from, to, 8, render);
+        let _ = step_window_frame(
+            ctx,
+            win_id,
+            &mut time,
+            vec![egui::Event::PointerMoved(from)],
+            render,
+        );
+        let _ = step_window_frame(
+            ctx,
+            win_id,
+            &mut time,
+            vec![egui::Event::PointerButton {
+                pos: from,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            render,
+        );
+        let steps = 8usize;
+        for step in 1..=steps {
+            let t = step as f32 / steps as f32;
+            let p = egui::pos2(from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t);
+            let mid = step_window_frame(
+                ctx,
+                win_id,
+                &mut time,
+                vec![egui::Event::PointerMoved(p)],
+                render,
+            );
+            if check_right {
+                let dr = (mid.right() - before.right()).abs();
+                assert!(
+                    dr <= 2.5,
+                    "{label} [{name}] mid-drag step {step}: right edge drifted by {dr:.1} (before={before:?}, mid={mid:?})"
+                );
+            }
+            if check_bottom {
+                let db = (mid.bottom() - before.bottom()).abs();
+                assert!(
+                    db <= 2.5,
+                    "{label} [{name}] mid-drag step {step}: bottom edge drifted by {db:.1} (before={before:?}, mid={mid:?})"
+                );
+            }
+        }
+        let after = step_window_frame(
+            ctx,
+            win_id,
+            &mut time,
+            vec![egui::Event::PointerButton {
+                pos: to,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            render,
+        );
         let settled_after = step_window_frame(ctx, win_id, &mut time, vec![], render);
         if check_right {
             let dr = (settled_after.right() - before.right()).abs();
             assert!(
                 dr <= 2.5,
-                "{label} [{name}]: right edge drifted by {dr:.1} when dragged past min (before={before:?}, after={after:?}, settled={settled_after:?})"
+                "{label} [{name}]: right edge drifted by {dr:.1} after release (before={before:?}, after={after:?}, settled={settled_after:?})"
             );
         }
         if check_bottom {
             let db = (settled_after.bottom() - before.bottom()).abs();
             assert!(
                 db <= 2.5,
-                "{label} [{name}]: bottom edge drifted by {db:.1} when dragged past min (before={before:?}, after={after:?}, settled={settled_after:?})"
+                "{label} [{name}]: bottom edge drifted by {db:.1} after release (before={before:?}, after={after:?}, settled={settled_after:?})"
             );
         }
     }
+
+    let before_move = step_window_frame(ctx, win_id, &mut time, vec![], render);
+    let title_grab = egui::pos2(before_move.center().x, before_move.top() + 5.5);
+    let move_delta = egui::vec2(60.0, 55.0);
+    let after_move = drag_window_pointer(
+        ctx,
+        win_id,
+        &mut time,
+        title_grab,
+        title_grab + move_delta,
+        5,
+        render,
+    );
+    assert!(
+        (after_move.left() - (before_move.left() + move_delta.x)).abs() <= 4.0
+            && (after_move.top() - (before_move.top() + move_delta.y)).abs() <= 4.0,
+        "{label} [title_bar_drag_at_5_5px]: expected window to move by {move_delta:?}, moved by ({:.1}, {:.1}) (before={before_move:?}, after={after_move:?})",
+        after_move.left() - before_move.left(),
+        after_move.top() - before_move.top(),
+    );
 }
 
 #[test]
@@ -5848,7 +5924,7 @@ fn resizable_windows_anchor_opposite_edge_when_dragged_past_minimum() {
 #[test]
 fn resizable_windows_fit_800x500_viewport() {
     let _theme = theme_guard();
-    use agent_lab::model::{CapabilityState, PresetKind, Workflow};
+    use agent_lab::model::{AgentKind, BrowserAccess, CapabilityState, PresetKind, Workflow};
     use agent_lab::ui::image_picker::{show_image_picker, ImagePickerState};
     use agent_lab::ui::lab_dialog::{
         show_add_agent_dialog, show_connect_labs_dialog, show_lab_dialog, AddAgentDialogState,
@@ -5862,7 +5938,9 @@ fn resizable_windows_fit_800x500_viewport() {
 
     let lab1 = Lab::new("Alpha", PathBuf::from("/tmp/alpha"), [40.0, 40.0]);
     let lab2 = Lab::new("Beta", PathBuf::from("/tmp/beta"), [400.0, 40.0]);
-    let agent = AgentConfig::new(lab1.id, "Nova", "Engineer", Provider::Claude);
+    let mut agent = AgentConfig::new(lab1.id, "Nova", "Engineer", Provider::Claude);
+    agent.kind = AgentKind::LabOverseer;
+    agent.browser_access = BrowserAccess::Attach;
     let labs = vec![lab1.clone(), lab2];
     let agents = vec![agent.clone()];
     let stats = AgentUsageStats::empty(agent.id);
@@ -5891,31 +5969,45 @@ fn resizable_windows_fit_800x500_viewport() {
         );
     };
 
-    let mut ws = AgentWindowState::default();
-    check_fit(
-        "AgentWindow",
-        egui::Id::new(("agent_win", agent.id)),
-        &mut |ctx| {
-            let _ = show_agent_window(
-                ctx,
-                &agent,
-                &labs,
-                &AgentStatus::Idle,
-                &[],
-                &[],
-                &stats,
-                None,
-                &[],
-                None,
-                &mut ws,
-                None,
-                &[],
-                &[],
-                &[],
-                &[],
-            );
-        },
-    );
+    for tab in [
+        AgentTab::Chat,
+        AgentTab::Terminal,
+        AgentTab::Browser,
+        AgentTab::Status,
+        AgentTab::Usage,
+        AgentTab::Config,
+        AgentTab::Actions,
+        AgentTab::Memory,
+    ] {
+        let mut ws = AgentWindowState {
+            active_tab: tab,
+            ..Default::default()
+        };
+        check_fit(
+            &format!("AgentWindow({tab:?})"),
+            egui::Id::new(("agent_win", agent.id)),
+            &mut |ctx| {
+                let _ = show_agent_window(
+                    ctx,
+                    &agent,
+                    &labs,
+                    &AgentStatus::Idle,
+                    &[],
+                    &[],
+                    &stats,
+                    None,
+                    &[],
+                    None,
+                    &mut ws,
+                    None,
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                );
+            },
+        );
+    }
 
     let mut wf_state = WorkflowPanelState {
         tab: WorkflowPanelTab::History,
@@ -6072,7 +6164,13 @@ fn sidebar_uses_only_available_font_glyphs_and_never_overlaps_long_lab_names() {
         }
 
         let mut text_rects: Vec<(String, egui::Rect)> = Vec::new();
-        fn visit(shape: &egui::Shape, ctx: &egui::Context, out: &mut Vec<(String, egui::Rect)>) {
+        let mut visible_icon_strokes: usize = 0;
+        fn visit(
+            shape: &egui::Shape,
+            ctx: &egui::Context,
+            out: &mut Vec<(String, egui::Rect)>,
+            icon_strokes: &mut usize,
+        ) {
             match shape {
                 egui::Shape::Text(ts) => {
                     let text = ts.galley.text().to_string();
@@ -6096,17 +6194,29 @@ fn sidebar_uses_only_available_font_glyphs_and_never_overlaps_long_lab_names() {
                     let rect = ts.galley.rect.translate(ts.pos.to_vec2());
                     out.push((text, rect));
                 }
+                egui::Shape::LineSegment { points, stroke } => {
+                    if stroke.width > 0.0
+                        && stroke.color.a() > 0
+                        && points[0].distance(points[1]) > 1.0
+                    {
+                        *icon_strokes += 1;
+                    }
+                }
                 egui::Shape::Vec(v) => {
                     for s in v {
-                        visit(s, ctx, out);
+                        visit(s, ctx, out, icon_strokes);
                     }
                 }
                 _ => {}
             }
         }
         for cs in &last_shapes {
-            visit(&cs.shape, &ctx, &mut text_rects);
+            visit(&cs.shape, &ctx, &mut text_rects, &mut visible_icon_strokes);
         }
+        assert!(
+            visible_icon_strokes >= 24,
+            "width={width}: expected at least 24 visible painted chevron strokes in sidebar, got {visible_icon_strokes}"
+        );
 
         let name_rect = text_rects
             .iter()

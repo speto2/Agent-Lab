@@ -172,168 +172,155 @@ pub fn show_image_picker(
     let mut cancelled = false;
     let mut imported: Option<AvatarImage> = None;
 
-    let win_resp = crate::ui::window_resize::anchor_window(
+    crate::ui::window_resize::show_resizable_window(
         ctx,
         id,
-        egui::Window::new("Choose Avatar Image")
-            .id(id)
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(true)
-            .default_size(crate::ui::window_resize::fit_default_size(
-                ctx,
-                [480.0, 400.0],
-                [280.0, 220.0],
-            ))
-            .min_width(280.0)
-            .min_height(220.0),
-    )
-    .show(ctx, |ui| {
-        ui.set_min_size(ui.available_size());
-        ui.horizontal(|ui| {
-            if ui.button("Home").clicked() {
-                picker.current_dir = home_dir();
-                picker.error = None;
-            }
-            if ui.button("Up ..").clicked() {
-                if let Some(parent) = picker.current_dir.parent() {
-                    picker.current_dir = parent.to_path_buf();
+        "Choose Avatar Image",
+        &mut open,
+        false,
+        [480.0, 400.0],
+        [280.0, 220.0],
+        |ui| {
+            ui.horizontal(|ui| {
+                if ui.button("Home").clicked() {
+                    picker.current_dir = home_dir();
                     picker.error = None;
                 }
-            }
-            let dir_display = picker.current_dir.display().to_string();
-            ui.add(
-                egui::Label::new(
-                    RichText::new(&dir_display)
-                        .monospace()
-                        .size(typo.scaled_mono(11.0))
-                        .color(pal.text_secondary),
+                if ui.button("Up ..").clicked() {
+                    if let Some(parent) = picker.current_dir.parent() {
+                        picker.current_dir = parent.to_path_buf();
+                        picker.error = None;
+                    }
+                }
+                let dir_display = picker.current_dir.display().to_string();
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&dir_display)
+                            .monospace()
+                            .size(typo.scaled_mono(11.0))
+                            .color(pal.text_secondary),
+                    )
+                    .truncate(),
                 )
-                .truncate(),
-            )
-            .on_hover_text(dir_display);
-        });
-
-        ui.add_space(4.0);
-        let mut try_open_path: Option<PathBuf> = None;
-        ui.horizontal(|ui| {
-            ui.label("Path:");
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let open_clicked = ui.button("Open").clicked();
-                let resp = ui.add_sized(
-                    [ui.available_width().max(1.0), ui.spacing().interact_size.y],
-                    egui::TextEdit::singleline(&mut picker.path_input)
-                        .hint_text("Path to PNG or JPEG image...")
-                        .desired_width(f32::INFINITY),
-                );
-                let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                if (open_clicked || enter) && !picker.path_input.trim().is_empty() {
-                    let raw = PathBuf::from(picker.path_input.trim());
-                    let resolved = if raw.is_absolute() {
-                        raw
-                    } else {
-                        picker.current_dir.join(raw)
-                    };
-                    try_open_path = Some(resolved);
-                }
+                .on_hover_text(dir_display);
             });
-        });
 
-        ui.separator();
-
-        if let Some(path) = try_open_path.take() {
-            imported = try_import_path(&path, &mut picker);
-        }
-
-        egui::TopBottomPanel::bottom(id.with("footer"))
-            .frame(egui::Frame::NONE)
-            .show_separator_line(false)
-            .show_inside(ui, |ui| {
-                if let Some(ref err) = picker.error {
-                    ui.add_space(4.0);
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(err)
-                                .size(typo.scaled_ui(11.5))
-                                .color(pal.color_error),
-                        )
-                        .wrap(),
+            ui.add_space(4.0);
+            let mut try_open_path: Option<PathBuf> = None;
+            ui.horizontal(|ui| {
+                ui.label("Path:");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let open_clicked = ui.button("Open").clicked();
+                    let resp = ui.add_sized(
+                        [ui.available_width().max(1.0), ui.spacing().interact_size.y],
+                        egui::TextEdit::singleline(&mut picker.path_input)
+                            .hint_text("Path to PNG or JPEG image...")
+                            .desired_width(f32::INFINITY),
                     );
-                }
-
-                ui.separator();
-                ui.horizontal(|ui| {
-                    if ui.button("Cancel").clicked() {
-                        cancelled = true;
+                    let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if (open_clicked || enter) && !picker.path_input.trim().is_empty() {
+                        let raw = PathBuf::from(picker.path_input.trim());
+                        let resolved = if raw.is_absolute() {
+                            raw
+                        } else {
+                            picker.current_dir.join(raw)
+                        };
+                        try_open_path = Some(resolved);
                     }
                 });
             });
 
-        let listing_snapshot = picker.current_listing().clone();
-        egui::CentralPanel::default()
-            .frame(egui::Frame::NONE)
-            .show_inside(ui, |ui| {
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        ui.set_max_width(ui.available_width());
-                        match listing_snapshot {
-                            Err(err) => {
-                                ui.add(
-                                    egui::Label::new(RichText::new(err).color(pal.color_error))
-                                        .wrap(),
-                                );
-                            }
-                            Ok(listing) => {
-                                if listing.dirs.is_empty() && listing.files.is_empty() {
-                                    ui.label(
-                                        RichText::new("(No folders or PNG/JPEG images)")
-                                            .color(pal.text_muted),
-                                    );
-                                }
-                                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-                                for dir in listing.dirs {
-                                    let name = dir
-                                        .file_name()
-                                        .map(|n| n.to_string_lossy().to_string())
-                                        .unwrap_or_else(|| dir.display().to_string());
-                                    if ui
-                                        .selectable_label(false, format!("[DIR] {name}"))
-                                        .clicked()
-                                    {
-                                        picker.current_dir = dir;
-                                        picker.error = None;
-                                    }
-                                }
-                                for file in listing.files {
-                                    let name = file
-                                        .file_name()
-                                        .map(|n| n.to_string_lossy().to_string())
-                                        .unwrap_or_else(|| file.display().to_string());
-                                    if ui
-                                        .selectable_label(false, format!("[IMG] {name}"))
-                                        .clicked()
-                                    {
-                                        picker.path_input = file.display().to_string();
-                                        try_open_path = Some(file);
-                                    }
-                                }
-                            }
+            ui.separator();
+
+            if let Some(path) = try_open_path.take() {
+                imported = try_import_path(&path, &mut picker);
+            }
+
+            egui::TopBottomPanel::bottom(id.with("footer"))
+                .frame(egui::Frame::NONE)
+                .show_separator_line(false)
+                .show_inside(ui, |ui| {
+                    if let Some(ref err) = picker.error {
+                        ui.add_space(4.0);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(err)
+                                    .size(typo.scaled_ui(11.5))
+                                    .color(pal.color_error),
+                            )
+                            .wrap(),
+                        );
+                    }
+
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui.button("Cancel").clicked() {
+                            cancelled = true;
                         }
                     });
-            });
+                });
 
-        if let Some(path) = try_open_path {
-            imported = try_import_path(&path, &mut picker);
-            if imported.is_none() {
-                ctx.request_repaint();
+            let listing_snapshot = picker.current_listing().clone();
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show_inside(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.set_max_width(ui.available_width());
+                            match listing_snapshot {
+                                Err(err) => {
+                                    ui.add(
+                                        egui::Label::new(RichText::new(err).color(pal.color_error))
+                                            .wrap(),
+                                    );
+                                }
+                                Ok(listing) => {
+                                    if listing.dirs.is_empty() && listing.files.is_empty() {
+                                        ui.label(
+                                            RichText::new("(No folders or PNG/JPEG images)")
+                                                .color(pal.text_muted),
+                                        );
+                                    }
+                                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                                    for dir in listing.dirs {
+                                        let name = dir
+                                            .file_name()
+                                            .map(|n| n.to_string_lossy().to_string())
+                                            .unwrap_or_else(|| dir.display().to_string());
+                                        if ui
+                                            .selectable_label(false, format!("[DIR] {name}"))
+                                            .clicked()
+                                        {
+                                            picker.current_dir = dir;
+                                            picker.error = None;
+                                        }
+                                    }
+                                    for file in listing.files {
+                                        let name = file
+                                            .file_name()
+                                            .map(|n| n.to_string_lossy().to_string())
+                                            .unwrap_or_else(|| file.display().to_string());
+                                        if ui
+                                            .selectable_label(false, format!("[IMG] {name}"))
+                                            .clicked()
+                                        {
+                                            picker.path_input = file.display().to_string();
+                                            try_open_path = Some(file);
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                });
+
+            if let Some(path) = try_open_path {
+                imported = try_import_path(&path, &mut picker);
+                if imported.is_none() {
+                    ctx.request_repaint();
+                }
             }
-        }
-    });
-    crate::ui::window_resize::end_anchored_resize(
-        ctx,
-        id,
-        win_resp.as_ref().map(|r| r.response.rect),
+        },
     );
 
     if imported.is_some() {

@@ -92,6 +92,7 @@ pub(super) fn show_config_tab(
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     match agent.kind {
+                        // The Environment Overseer cannot be deleted.
                         AgentKind::EnvOverseer => {}
                         AgentKind::LabOverseer => {
                             if ui

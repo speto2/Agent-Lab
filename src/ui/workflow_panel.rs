@@ -77,60 +77,48 @@ pub fn show_workflow_panel(
     let mut open = true;
 
     let win_id = egui::Id::new("workflow_panel_win");
-    let win_resp = crate::ui::window_resize::anchor_window(
+    crate::ui::window_resize::show_resizable_window(
         ctx,
         win_id,
-        egui::Window::new("Workflows & Automation")
-            .id(win_id)
-            .open(&mut open)
-            .default_size(crate::ui::window_resize::fit_default_size(
-                ctx,
-                [740.0, 440.0],
-                [560.0, 340.0],
-            ))
-            .min_width(560.0)
-            .min_height(340.0)
-            .resizable(true),
-    )
-    .show(ctx, |ui| {
-        ui.set_min_size(ui.available_size());
-        ui.horizontal(|ui| {
-            ui.selectable_value(&mut state.tab, WorkflowPanelTab::Editor, "Workflow Builder");
-            ui.selectable_value(
-                &mut state.tab,
-                WorkflowPanelTab::History,
-                format!("Run History ({})", runs.len()),
-            );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("+ New Workflow").clicked() {
-                    let mut wf = Workflow::new("New Workflow");
-                    if let Some(first_agent) = agents.first() {
-                        wf.steps.push(WorkflowStep::new(
-                            1,
-                            first_agent.id,
-                            "Inspect the current workspace and summarize key findings.",
-                        ));
+        "Workflows & Automation",
+        &mut open,
+        true,
+        [740.0, 440.0],
+        [560.0, 340.0],
+        |ui| {
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut state.tab, WorkflowPanelTab::Editor, "Workflow Builder");
+                ui.selectable_value(
+                    &mut state.tab,
+                    WorkflowPanelTab::History,
+                    format!("Run History ({})", runs.len()),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("+ New Workflow").clicked() {
+                        let mut wf = Workflow::new("New Workflow");
+                        if let Some(first_agent) = agents.first() {
+                            wf.steps.push(WorkflowStep::new(
+                                1,
+                                first_agent.id,
+                                "Inspect the current workspace and summarize key findings.",
+                            ));
+                        }
+                        state.select_workflow(&wf);
+                        state.tab = WorkflowPanelTab::Editor;
                     }
-                    state.select_workflow(&wf);
-                    state.tab = WorkflowPanelTab::Editor;
-                }
+                });
             });
-        });
-        ui.separator();
+            ui.separator();
 
-        match state.tab {
-            WorkflowPanelTab::Editor => {
-                show_editor_view(ui, state, workflows, labs, agents, &mut actions);
+            match state.tab {
+                WorkflowPanelTab::Editor => {
+                    show_editor_view(ui, state, workflows, labs, agents, &mut actions);
+                }
+                WorkflowPanelTab::History => {
+                    show_history_view(ui, runs, agents, labs, &mut actions);
+                }
             }
-            WorkflowPanelTab::History => {
-                show_history_view(ui, runs, agents, labs, &mut actions);
-            }
-        }
-    });
-    crate::ui::window_resize::end_anchored_resize(
-        ctx,
-        win_id,
-        win_resp.as_ref().map(|r| r.response.rect),
+        },
     );
 
     if !open {

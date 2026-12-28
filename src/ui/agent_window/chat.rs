@@ -172,6 +172,8 @@ pub(super) fn show_chat_tab(
         ui.ctx().request_repaint();
     }
 
+    // Gate on `show_jump_bar` (matching `jump_bar_h` reserved above) so appearing
+    // never overflows `available_height()` on its first frame.
     if show_jump_bar {
         ui.add_space(2.0);
         ui.horizontal(|ui| {
