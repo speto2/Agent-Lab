@@ -226,14 +226,23 @@ pub fn show_persona_dialog(
     let mut open = true;
     let pal = theme::palette();
 
-    egui::Window::new("Roles & Personalities")
-        .id(egui::Id::new("persona_manager_dialog"))
-        .open(&mut open)
-        .collapsible(false)
-        .resizable(true)
-        .default_size([660.0, 470.0])
-        .min_size([520.0, 380.0])
-        .show(ctx, |ui| {
+    let win_id = egui::Id::new("persona_manager_dialog");
+    let win_resp = crate::ui::window_resize::anchor_window(
+        ctx,
+        win_id,
+        egui::Window::new("Roles & Personalities")
+            .id(win_id)
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_size(crate::ui::window_resize::fit_default_size(
+                ctx,
+                [660.0, 440.0],
+                [480.0, 340.0],
+            ))
+            .min_size([480.0, 340.0]),
+    )
+    .show(ctx, |ui| {
             ui.set_min_size(ui.available_size());
             // Top tab strip + New button
             ui.horizontal(|ui| {
@@ -522,6 +531,11 @@ pub fn show_persona_dialog(
                 });
             });
         });
+    crate::ui::window_resize::end_anchored_resize(
+        ctx,
+        win_id,
+        win_resp.as_ref().map(|r| r.response.rect),
+    );
 
     if !open && action.is_none() {
         action = Some(PersonaDialogAction::Close);

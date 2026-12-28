@@ -147,14 +147,23 @@ pub fn show_lab_dialog(
         "Edit Lab"
     };
 
-    egui::Window::new(title)
-        .id(egui::Id::new("lab_dialog_win"))
-        .open(&mut open)
-        .collapsible(false)
-        .resizable(true)
-        .default_size([500.0, 480.0])
-        .min_size([360.0, 300.0])
-        .show(ctx, |ui| {
+    let lab_win_id = egui::Id::new("lab_dialog_win");
+    let lab_win_resp = crate::ui::window_resize::anchor_window(
+        ctx,
+        lab_win_id,
+        egui::Window::new(title)
+            .id(lab_win_id)
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_size(crate::ui::window_resize::fit_default_size(
+                ctx,
+                [500.0, 440.0],
+                [360.0, 280.0],
+            ))
+            .min_size([360.0, 280.0]),
+    )
+    .show(ctx, |ui| {
             ui.set_min_size(ui.available_size());
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
@@ -443,6 +452,11 @@ pub fn show_lab_dialog(
                 });
             });
         });
+    crate::ui::window_resize::end_anchored_resize(
+        ctx,
+        lab_win_id,
+        lab_win_resp.as_ref().map(|r| r.response.rect),
+    );
 
     // Built-in directory browser modal
     if let Some(mut picker) = state.folder_picker.take() {
@@ -450,77 +464,91 @@ pub fn show_lab_dialog(
         let mut picker_cancelled = false;
         let mut selected_dir: Option<PathBuf> = None;
 
-        egui::Window::new("Select Directory")
-            .id(egui::Id::new("folder_picker_modal"))
-            .open(&mut picker_open)
-            .collapsible(false)
-            .default_size([440.0, 380.0])
-            .min_size([300.0, 240.0])
-            .show(ctx, |ui| {
-                ui.set_min_size(ui.available_size());
-                ui.horizontal(|ui| {
-                    if ui.button("Home").clicked() {
-                        picker.current_dir = home_dir();
+        let fp_win_id = egui::Id::new("folder_picker_modal");
+        let fp_win_resp = crate::ui::window_resize::anchor_window(
+            ctx,
+            fp_win_id,
+            egui::Window::new("Select Directory")
+                .id(fp_win_id)
+                .open(&mut picker_open)
+                .collapsible(false)
+                .default_size(crate::ui::window_resize::fit_default_size(
+                    ctx,
+                    [440.0, 360.0],
+                    [300.0, 240.0],
+                ))
+                .min_size([300.0, 240.0]),
+        )
+        .show(ctx, |ui| {
+            ui.set_min_size(ui.available_size());
+            ui.horizontal(|ui| {
+                if ui.button("Home").clicked() {
+                    picker.current_dir = home_dir();
+                }
+                if ui.button("Up ..").clicked() {
+                    if let Some(parent) = picker.current_dir.parent() {
+                        picker.current_dir = parent.to_path_buf();
                     }
-                    if ui.button("Up ..").clicked() {
-                        if let Some(parent) = picker.current_dir.parent() {
-                            picker.current_dir = parent.to_path_buf();
+                }
+                ui.label(
+                    RichText::new(picker.current_dir.display().to_string())
+                        .monospace()
+                        .size(11.0),
+                );
+            });
+            ui.separator();
+
+            let subdirs: Vec<PathBuf> = picker.subdirs().to_vec();
+
+            egui::TopBottomPanel::bottom("folder_picker_footer")
+                .frame(egui::Frame::NONE)
+                .show_separator_line(false)
+                .show_inside(ui, |ui| {
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui
+                            .button(RichText::new("Use This Folder").strong())
+                            .clicked()
+                        {
+                            selected_dir = Some(picker.current_dir.clone());
                         }
-                    }
-                    ui.label(
-                        RichText::new(picker.current_dir.display().to_string())
-                            .monospace()
-                            .size(11.0),
-                    );
+                        if ui.button("Cancel").clicked() {
+                            picker_cancelled = true;
+                        }
+                    });
                 });
-                ui.separator();
 
-                let subdirs: Vec<PathBuf> = picker.subdirs().to_vec();
-
-                egui::TopBottomPanel::bottom("folder_picker_footer")
-                    .frame(egui::Frame::NONE)
-                    .show_separator_line(false)
-                    .show_inside(ui, |ui| {
-                        ui.separator();
-                        ui.horizontal(|ui| {
-                            if ui
-                                .button(RichText::new("Use This Folder").strong())
-                                .clicked()
-                            {
-                                selected_dir = Some(picker.current_dir.clone());
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show_inside(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            if subdirs.is_empty() {
+                                ui.label(
+                                    RichText::new("(No subdirectories)").color(pal.text_muted),
+                                );
                             }
-                            if ui.button("Cancel").clicked() {
-                                picker_cancelled = true;
+                            for dir in subdirs {
+                                let name = dir
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().to_string())
+                                    .unwrap_or_else(|| dir.display().to_string());
+                                if ui
+                                    .selectable_label(false, format!("[DIR] {}", name))
+                                    .clicked()
+                                {
+                                    picker.current_dir = dir;
+                                }
                             }
                         });
-                    });
-
-                egui::CentralPanel::default()
-                    .frame(egui::Frame::NONE)
-                    .show_inside(ui, |ui| {
-                        egui::ScrollArea::vertical()
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
-                                if subdirs.is_empty() {
-                                    ui.label(
-                                        RichText::new("(No subdirectories)").color(pal.text_muted),
-                                    );
-                                }
-                                for dir in subdirs {
-                                    let name = dir
-                                        .file_name()
-                                        .map(|n| n.to_string_lossy().to_string())
-                                        .unwrap_or_else(|| dir.display().to_string());
-                                    if ui
-                                        .selectable_label(false, format!("[DIR] {}", name))
-                                        .clicked()
-                                    {
-                                        picker.current_dir = dir;
-                                    }
-                                }
-                            });
-                    });
-            });
+                });
+        });
+        crate::ui::window_resize::end_anchored_resize(
+            ctx,
+            fp_win_id,
+            fp_win_resp.as_ref().map(|r| r.response.rect),
+        );
 
         if let Some(chosen) = selected_dir {
             match picker.target {
@@ -597,245 +625,255 @@ pub fn show_add_agent_dialog(
     let mut open = true;
     let mut open_avatar_picker = false;
 
-    egui::Window::new("Add Agent to Lab")
-        .id(egui::Id::new("add_agent_dialog"))
-        .open(&mut open)
-        .collapsible(false)
-        .default_size([450.0, 420.0])
-        .min_size([360.0, 280.0])
-        .show(ctx, |ui| {
-            ui.set_min_size(ui.available_size());
-            egui::ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    egui::Grid::new("add_agent_grid")
-                        .num_columns(2)
-                        .spacing([12.0, 8.0])
-                        .show(ui, |ui| {
-                            ui.label("Lab:");
-                            let lab_name = labs
-                                .iter()
-                                .find(|l| l.id == state.agent.lab_id)
-                                .map(|l| l.name.clone())
-                                .unwrap_or_else(|| "Select Lab".to_string());
-                            egui::ComboBox::from_id_salt("add_agent_lab")
-                                .selected_text(lab_name)
-                                .show_ui(ui, |ui| {
-                                    for l in labs.iter().filter(|l| !l.is_command()) {
-                                        ui.selectable_value(&mut state.agent.lab_id, l.id, &l.name);
-                                    }
-                                });
-                            ui.end_row();
-
-                            ui.label("Name:");
-                            ui.text_edit_singleline(&mut state.agent.name);
-                            ui.end_row();
-
-                            ui.label("Role:");
-                            if persona_dialog::show_role_picker(
-                                ui,
-                                "add_agent_role",
-                                &mut state.agent.role_id,
-                                &mut state.agent.role,
-                                custom_presets,
-                            ) {
-                                action = Some(AddAgentAction::OpenPersonaManager(PresetKind::Role));
-                            }
-                            ui.end_row();
-
-                            ui.label("Personality:");
-                            if persona_dialog::show_personality_picker(
-                                ui,
-                                "add_agent_personality",
-                                &mut state.agent.personality_id,
-                                custom_presets,
-                            ) {
-                                action = Some(AddAgentAction::OpenPersonaManager(
-                                    PresetKind::Personality,
-                                ));
-                            }
-                            ui.end_row();
-
-                            ui.label("CLI Backend:");
-                            let prev_provider = state.agent.provider;
-                            ui.horizontal(|ui| {
-                                if ui
-                                    .selectable_value(
-                                        &mut state.agent.provider,
-                                        Provider::Agy,
-                                        "Antigravity (agy)",
-                                    )
-                                    .changed()
-                                {
-                                    apply_provider_switch(
-                                        &mut state.agent,
-                                        prev_provider,
-                                        Provider::Agy,
-                                    );
-                                }
-                                if ui
-                                    .selectable_value(
-                                        &mut state.agent.provider,
-                                        Provider::Claude,
-                                        "Claude Code",
-                                    )
-                                    .changed()
-                                {
-                                    apply_provider_switch(
-                                        &mut state.agent,
-                                        prev_provider,
-                                        Provider::Claude,
-                                    );
+    let add_win_id = egui::Id::new("add_agent_dialog");
+    let add_win_resp = crate::ui::window_resize::anchor_window(
+        ctx,
+        add_win_id,
+        egui::Window::new("Add Agent to Lab")
+            .id(add_win_id)
+            .open(&mut open)
+            .collapsible(false)
+            .default_size(crate::ui::window_resize::fit_default_size(
+                ctx,
+                [450.0, 400.0],
+                [360.0, 280.0],
+            ))
+            .min_size([360.0, 280.0]),
+    )
+    .show(ctx, |ui| {
+        ui.set_min_size(ui.available_size());
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                egui::Grid::new("add_agent_grid")
+                    .num_columns(2)
+                    .spacing([12.0, 8.0])
+                    .show(ui, |ui| {
+                        ui.label("Lab:");
+                        let lab_name = labs
+                            .iter()
+                            .find(|l| l.id == state.agent.lab_id)
+                            .map(|l| l.name.clone())
+                            .unwrap_or_else(|| "Select Lab".to_string());
+                        egui::ComboBox::from_id_salt("add_agent_lab")
+                            .selected_text(lab_name)
+                            .show_ui(ui, |ui| {
+                                for l in labs.iter().filter(|l| !l.is_command()) {
+                                    ui.selectable_value(&mut state.agent.lab_id, l.id, &l.name);
                                 }
                             });
-                            ui.end_row();
+                        ui.end_row();
 
-                            ui.label("Model:");
-                            let sel = state
-                                .agent
-                                .model
-                                .as_deref()
-                                .unwrap_or("CLI Default")
-                                .to_string();
-                            egui::ComboBox::from_id_salt("add_agent_model")
-                                .selected_text(sel)
-                                .show_ui(ui, |ui| {
-                                    if ui
-                                        .selectable_label(
-                                            state.agent.model.is_none(),
-                                            "CLI Default",
-                                        )
-                                        .clicked()
-                                    {
-                                        state.agent.model = None;
-                                    }
-                                    match state.agent.provider {
-                                        Provider::Agy => {
-                                            for m in agy_models {
-                                                let is_s = state.agent.model.as_deref()
-                                                    == Some(m.id.as_str());
-                                                if ui.selectable_label(is_s, &m.label).clicked() {
-                                                    state.agent.model = Some(m.id.clone());
-                                                }
-                                            }
-                                        }
-                                        Provider::Claude => {
-                                            for (id, label) in [
-                                                ("sonnet", "Claude Sonnet"),
-                                                ("opus", "Claude Opus"),
-                                                ("haiku", "Claude Haiku"),
-                                            ] {
-                                                let is_s = state.agent.model.as_deref() == Some(id);
-                                                if ui.selectable_label(is_s, label).clicked() {
-                                                    state.agent.model = Some(id.to_string());
-                                                }
-                                            }
-                                        }
-                                    }
-                                });
-                            ui.end_row();
+                        ui.label("Name:");
+                        ui.text_edit_singleline(&mut state.agent.name);
+                        ui.end_row();
 
-                            ui.label("Capabilities:");
-                            if profile_dialog::show_profile_picker(
-                                ui,
-                                "add_agent_profile",
-                                state.agent.provider,
-                                &mut state.agent.capability_profile_id,
-                                profiles,
-                            ) {
-                                action = Some(AddAgentAction::OpenProfileManager);
-                            }
-                            ui.end_row();
+                        ui.label("Role:");
+                        if persona_dialog::show_role_picker(
+                            ui,
+                            "add_agent_role",
+                            &mut state.agent.role_id,
+                            &mut state.agent.role,
+                            custom_presets,
+                        ) {
+                            action = Some(AddAgentAction::OpenPersonaManager(PresetKind::Role));
+                        }
+                        ui.end_row();
 
-                            ui.label("Permissions:");
-                            ui.vertical(|ui| {
-                                egui::ComboBox::from_id_salt("add_agent_perm")
-                                    .selected_text(state.agent.permission_mode.label())
-                                    .show_ui(ui, |ui| {
-                                        for m in PermissionMode::ALL {
-                                            ui.selectable_value(
-                                                &mut state.agent.permission_mode,
-                                                m,
-                                                m.label(),
-                                            )
-                                            .on_hover_text(m.description());
-                                        }
-                                    });
-                                if let Some(warn) = state
-                                    .agent
-                                    .permission_mode
-                                    .agy_write_warning(state.agent.provider)
-                                {
-                                    ui.label(
-                                        RichText::new(warn)
-                                            .size(theme::typography().scaled_ui(11.0))
-                                            .color(theme::palette().color_warn),
-                                    );
-                                }
-                            });
-                            ui.end_row();
+                        ui.label("Personality:");
+                        if persona_dialog::show_personality_picker(
+                            ui,
+                            "add_agent_personality",
+                            &mut state.agent.personality_id,
+                            custom_presets,
+                        ) {
+                            action =
+                                Some(AddAgentAction::OpenPersonaManager(PresetKind::Personality));
+                        }
+                        ui.end_row();
 
-                            ui.label("Avatar Image:");
-                            avatar_editor::show_avatar_image_row(
-                                ui,
-                                &mut state.agent.avatar_image,
-                                &mut open_avatar_picker,
-                            );
-                            ui.end_row();
-
-                            let has_image = state.agent.avatar_image.is_some();
-
-                            ui.label("Avatar Shape:");
-                            ui.add_enabled_ui(!has_image, |ui| {
-                                ui.horizontal(|ui| {
-                                    for s in AvatarShape::ALL {
-                                        ui.selectable_value(
-                                            &mut state.agent.avatar_shape,
-                                            s,
-                                            s.label(),
-                                        );
-                                    }
-                                });
-                            });
-                            ui.end_row();
-
-                            ui.label("Color:");
-                            ui.add_enabled_ui(!has_image, |ui| {
-                                avatar_editor::show_avatar_color_row(
-                                    ui,
-                                    "add_agent_avatar_color",
-                                    &mut state.agent.avatar_color,
+                        ui.label("CLI Backend:");
+                        let prev_provider = state.agent.provider;
+                        ui.horizontal(|ui| {
+                            if ui
+                                .selectable_value(
+                                    &mut state.agent.provider,
+                                    Provider::Agy,
+                                    "Antigravity (agy)",
+                                )
+                                .changed()
+                            {
+                                apply_provider_switch(
+                                    &mut state.agent,
+                                    prev_provider,
+                                    Provider::Agy,
                                 );
-                            });
-                            ui.end_row();
+                            }
+                            if ui
+                                .selectable_value(
+                                    &mut state.agent.provider,
+                                    Provider::Claude,
+                                    "Claude Code",
+                                )
+                                .changed()
+                            {
+                                apply_provider_switch(
+                                    &mut state.agent,
+                                    prev_provider,
+                                    Provider::Claude,
+                                );
+                            }
                         });
+                        ui.end_row();
 
-                    ui.add_space(6.0);
-                    ui.label("System Instructions (optional):");
-                    ui.add(
-                        egui::TextEdit::multiline(&mut state.agent.system_prompt)
-                            .desired_rows(2)
-                            .desired_width(f32::INFINITY),
-                    );
+                        ui.label("Model:");
+                        let sel = state
+                            .agent
+                            .model
+                            .as_deref()
+                            .unwrap_or("CLI Default")
+                            .to_string();
+                        egui::ComboBox::from_id_salt("add_agent_model")
+                            .selected_text(sel)
+                            .show_ui(ui, |ui| {
+                                if ui
+                                    .selectable_label(state.agent.model.is_none(), "CLI Default")
+                                    .clicked()
+                                {
+                                    state.agent.model = None;
+                                }
+                                match state.agent.provider {
+                                    Provider::Agy => {
+                                        for m in agy_models {
+                                            let is_s =
+                                                state.agent.model.as_deref() == Some(m.id.as_str());
+                                            if ui.selectable_label(is_s, &m.label).clicked() {
+                                                state.agent.model = Some(m.id.clone());
+                                            }
+                                        }
+                                    }
+                                    Provider::Claude => {
+                                        for (id, label) in [
+                                            ("sonnet", "Claude Sonnet"),
+                                            ("opus", "Claude Opus"),
+                                            ("haiku", "Claude Haiku"),
+                                        ] {
+                                            let is_s = state.agent.model.as_deref() == Some(id);
+                                            if ui.selectable_label(is_s, label).clicked() {
+                                                state.agent.model = Some(id.to_string());
+                                            }
+                                        }
+                                    }
+                                }
+                            });
+                        ui.end_row();
 
-                    ui.add_space(10.0);
-                    ui.horizontal(|ui| {
-                        let valid = !state.agent.name.trim().is_empty();
-                        if ui
-                            .add_enabled(
-                                valid,
-                                egui::Button::new(RichText::new("Create Agent").strong()),
-                            )
-                            .clicked()
-                        {
-                            action = Some(AddAgentAction::Create(Box::new(state.agent.clone())));
+                        ui.label("Capabilities:");
+                        if profile_dialog::show_profile_picker(
+                            ui,
+                            "add_agent_profile",
+                            state.agent.provider,
+                            &mut state.agent.capability_profile_id,
+                            profiles,
+                        ) {
+                            action = Some(AddAgentAction::OpenProfileManager);
                         }
-                        if ui.button("Cancel").clicked() {
-                            action = Some(AddAgentAction::Close);
-                        }
+                        ui.end_row();
+
+                        ui.label("Permissions:");
+                        ui.vertical(|ui| {
+                            egui::ComboBox::from_id_salt("add_agent_perm")
+                                .selected_text(state.agent.permission_mode.label())
+                                .show_ui(ui, |ui| {
+                                    for m in PermissionMode::ALL {
+                                        ui.selectable_value(
+                                            &mut state.agent.permission_mode,
+                                            m,
+                                            m.label(),
+                                        )
+                                        .on_hover_text(m.description());
+                                    }
+                                });
+                            if let Some(warn) = state
+                                .agent
+                                .permission_mode
+                                .agy_write_warning(state.agent.provider)
+                            {
+                                ui.label(
+                                    RichText::new(warn)
+                                        .size(theme::typography().scaled_ui(11.0))
+                                        .color(theme::palette().color_warn),
+                                );
+                            }
+                        });
+                        ui.end_row();
+
+                        ui.label("Avatar Image:");
+                        avatar_editor::show_avatar_image_row(
+                            ui,
+                            &mut state.agent.avatar_image,
+                            &mut open_avatar_picker,
+                        );
+                        ui.end_row();
+
+                        let has_image = state.agent.avatar_image.is_some();
+
+                        ui.label("Avatar Shape:");
+                        ui.add_enabled_ui(!has_image, |ui| {
+                            ui.horizontal(|ui| {
+                                for s in AvatarShape::ALL {
+                                    ui.selectable_value(
+                                        &mut state.agent.avatar_shape,
+                                        s,
+                                        s.label(),
+                                    );
+                                }
+                            });
+                        });
+                        ui.end_row();
+
+                        ui.label("Color:");
+                        ui.add_enabled_ui(!has_image, |ui| {
+                            avatar_editor::show_avatar_color_row(
+                                ui,
+                                "add_agent_avatar_color",
+                                &mut state.agent.avatar_color,
+                            );
+                        });
+                        ui.end_row();
                     });
+
+                ui.add_space(6.0);
+                ui.label("System Instructions (optional):");
+                ui.add(
+                    egui::TextEdit::multiline(&mut state.agent.system_prompt)
+                        .desired_rows(2)
+                        .desired_width(f32::INFINITY),
+                );
+
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    let valid = !state.agent.name.trim().is_empty();
+                    if ui
+                        .add_enabled(
+                            valid,
+                            egui::Button::new(RichText::new("Create Agent").strong()),
+                        )
+                        .clicked()
+                    {
+                        action = Some(AddAgentAction::Create(Box::new(state.agent.clone())));
+                    }
+                    if ui.button("Cancel").clicked() {
+                        action = Some(AddAgentAction::Close);
+                    }
                 });
-        });
+            });
+    });
+    crate::ui::window_resize::end_anchored_resize(
+        ctx,
+        add_win_id,
+        add_win_resp.as_ref().map(|r| r.response.rect),
+    );
 
     if open_avatar_picker {
         state.avatar_picker = Some(ImagePickerState::new());
@@ -897,155 +935,163 @@ pub fn show_connect_labs_dialog(
     let mut open = true;
     let pal = theme::palette();
 
-    egui::Window::new("Connected Labs & Conduits")
-        .id(egui::Id::new("connect_labs_dialog"))
-        .open(&mut open)
-        .collapsible(false)
-        .default_size([480.0, 380.0])
-        .min_size([360.0, 260.0])
-        .show(ctx, |ui| {
-            ui.set_min_size(ui.available_size());
-            if labs.iter().filter(|l| !l.is_command()).count() < 2 {
-                ui.label(
-                    RichText::new("Create at least 2 Labs to connect workspaces together.")
-                        .color(pal.text_muted),
-                );
-            } else {
-                ui.label(
-                    RichText::new("CREATE NEW CONNECTION")
-                        .size(11.0)
-                        .strong()
-                        .color(pal.text_muted),
-                );
-                ui.add_space(4.0);
-                egui::Grid::new("connect_labs_grid")
-                    .num_columns(2)
-                    .spacing([12.0, 6.0])
-                    .show(ui, |ui| {
-                        ui.label("From Lab:");
-                        let from_name = state
-                            .from_lab_id
-                            .and_then(|id| labs.iter().find(|l| l.id == id))
-                            .map(|l| l.name.clone())
-                            .unwrap_or_else(|| "Select Lab".to_string());
-                        egui::ComboBox::from_id_salt("link_from_lab")
-                            .selected_text(from_name)
-                            .show_ui(ui, |ui| {
-                                for l in labs.iter().filter(|l| !l.is_command()) {
-                                    ui.selectable_value(
-                                        &mut state.from_lab_id,
-                                        Some(l.id),
-                                        &l.name,
-                                    );
-                                }
-                            });
-                        ui.end_row();
-
-                        ui.label("To Lab:");
-                        let to_name = state
-                            .to_lab_id
-                            .and_then(|id| labs.iter().find(|l| l.id == id))
-                            .map(|l| l.name.clone())
-                            .unwrap_or_else(|| "Select Lab".to_string());
-                        egui::ComboBox::from_id_salt("link_to_lab")
-                            .selected_text(to_name)
-                            .show_ui(ui, |ui| {
-                                for l in labs.iter().filter(|l| !l.is_command()) {
-                                    ui.selectable_value(&mut state.to_lab_id, Some(l.id), &l.name);
-                                }
-                            });
-                        ui.end_row();
-
-                        ui.label("Connection Label:");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut state.label)
-                                .hint_text("e.g. API Contract / Shared Types"),
-                        );
-                        ui.end_row();
-                    });
-
-                ui.checkbox(
-                    &mut state.share_workspace_dir,
-                    "Mount target Lab's workspace directory into source Lab (--add-dir)",
-                );
-
-                let can_create = matches!(
-                    (state.from_lab_id, state.to_lab_id),
-                    (Some(a), Some(b)) if a != b
-                );
-                if ui
-                    .add_enabled(can_create, egui::Button::new("Connect Labs"))
-                    .clicked()
-                {
-                    if let (Some(a), Some(b)) = (state.from_lab_id, state.to_lab_id) {
-                        let kind = if state.share_workspace_dir {
-                            LinkKind::SharedFolder
-                        } else {
-                            LinkKind::Manual
-                        };
-                        let link = LabLink::new(
-                            a,
-                            b,
-                            kind,
-                            state.label.trim().to_string(),
-                            state.share_workspace_dir,
-                        );
-                        state.label.clear();
-                        action = Some(ConnectLabsAction::AddLink(link));
-                    }
-                }
-            }
-
-            ui.add_space(10.0);
-            ui.separator();
-            ui.add_space(6.0);
+    let conn_win_id = egui::Id::new("connect_labs_dialog");
+    let conn_win_resp = crate::ui::window_resize::anchor_window(
+        ctx,
+        conn_win_id,
+        egui::Window::new("Connected Labs & Conduits")
+            .id(conn_win_id)
+            .open(&mut open)
+            .collapsible(false)
+            .default_size(crate::ui::window_resize::fit_default_size(
+                ctx,
+                [480.0, 360.0],
+                [360.0, 260.0],
+            ))
+            .min_size([360.0, 260.0]),
+    )
+    .show(ctx, |ui| {
+        ui.set_min_size(ui.available_size());
+        if labs.iter().filter(|l| !l.is_command()).count() < 2 {
             ui.label(
-                RichText::new("ACTIVE CONNECTIONS (MANUAL + AUTO-DETECTED)")
+                RichText::new("Create at least 2 Labs to connect workspaces together.")
+                    .color(pal.text_muted),
+            );
+        } else {
+            ui.label(
+                RichText::new("CREATE NEW CONNECTION")
                     .size(11.0)
                     .strong()
                     .color(pal.text_muted),
             );
             ui.add_space(4.0);
-
-            // Overseer conduits are derived and cannot be managed here.
-            let conduits: Vec<_> = derive_effective_conduits(labs, agents, links, workflows)
-                .into_iter()
-                .filter(|c| c.kind != LinkKind::Overseer)
-                .collect();
-            egui::ScrollArea::vertical()
-                .auto_shrink([false, false])
+            egui::Grid::new("connect_labs_grid")
+                .num_columns(2)
+                .spacing([12.0, 6.0])
                 .show(ui, |ui| {
-                    if conduits.is_empty() {
-                        ui.label(
-                            RichText::new("No cross-Lab connections yet.").color(pal.text_muted),
-                        );
-                    }
-                    for c in conduits {
-                        let from_name = labs
-                            .iter()
-                            .find(|l| l.id == c.from_lab_id)
-                            .map(|l| l.name.as_str())
-                            .unwrap_or("?");
-                        let to_name = labs
-                            .iter()
-                            .find(|l| l.id == c.to_lab_id)
-                            .map(|l| l.name.as_str())
-                            .unwrap_or("?");
-
-                        ui.horizontal(|ui| {
-                            theme::pill(ui, c.kind.label(), theme::link_color(c.kind));
-                            ui.label(format!("{} -> {} ({})", from_name, to_name, c.label));
-                            if let Some(id) = c.id {
-                                if ui.small_button("Remove").clicked() {
-                                    action = Some(ConnectLabsAction::DeleteLink(id));
-                                }
-                            } else {
-                                ui.label(RichText::new("auto").size(10.0).color(pal.text_muted));
+                    ui.label("From Lab:");
+                    let from_name = state
+                        .from_lab_id
+                        .and_then(|id| labs.iter().find(|l| l.id == id))
+                        .map(|l| l.name.clone())
+                        .unwrap_or_else(|| "Select Lab".to_string());
+                    egui::ComboBox::from_id_salt("link_from_lab")
+                        .selected_text(from_name)
+                        .show_ui(ui, |ui| {
+                            for l in labs.iter().filter(|l| !l.is_command()) {
+                                ui.selectable_value(&mut state.from_lab_id, Some(l.id), &l.name);
                             }
                         });
-                    }
+                    ui.end_row();
+
+                    ui.label("To Lab:");
+                    let to_name = state
+                        .to_lab_id
+                        .and_then(|id| labs.iter().find(|l| l.id == id))
+                        .map(|l| l.name.clone())
+                        .unwrap_or_else(|| "Select Lab".to_string());
+                    egui::ComboBox::from_id_salt("link_to_lab")
+                        .selected_text(to_name)
+                        .show_ui(ui, |ui| {
+                            for l in labs.iter().filter(|l| !l.is_command()) {
+                                ui.selectable_value(&mut state.to_lab_id, Some(l.id), &l.name);
+                            }
+                        });
+                    ui.end_row();
+
+                    ui.label("Connection Label:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.label)
+                            .hint_text("e.g. API Contract / Shared Types"),
+                    );
+                    ui.end_row();
                 });
-        });
+
+            ui.checkbox(
+                &mut state.share_workspace_dir,
+                "Mount target Lab's workspace directory into source Lab (--add-dir)",
+            );
+
+            let can_create = matches!(
+                (state.from_lab_id, state.to_lab_id),
+                (Some(a), Some(b)) if a != b
+            );
+            if ui
+                .add_enabled(can_create, egui::Button::new("Connect Labs"))
+                .clicked()
+            {
+                if let (Some(a), Some(b)) = (state.from_lab_id, state.to_lab_id) {
+                    let kind = if state.share_workspace_dir {
+                        LinkKind::SharedFolder
+                    } else {
+                        LinkKind::Manual
+                    };
+                    let link = LabLink::new(
+                        a,
+                        b,
+                        kind,
+                        state.label.trim().to_string(),
+                        state.share_workspace_dir,
+                    );
+                    state.label.clear();
+                    action = Some(ConnectLabsAction::AddLink(link));
+                }
+            }
+        }
+
+        ui.add_space(10.0);
+        ui.separator();
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new("ACTIVE CONNECTIONS (MANUAL + AUTO-DETECTED)")
+                .size(11.0)
+                .strong()
+                .color(pal.text_muted),
+        );
+        ui.add_space(4.0);
+
+        // Overseer conduits are derived and cannot be managed here.
+        let conduits: Vec<_> = derive_effective_conduits(labs, agents, links, workflows)
+            .into_iter()
+            .filter(|c| c.kind != LinkKind::Overseer)
+            .collect();
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if conduits.is_empty() {
+                    ui.label(RichText::new("No cross-Lab connections yet.").color(pal.text_muted));
+                }
+                for c in conduits {
+                    let from_name = labs
+                        .iter()
+                        .find(|l| l.id == c.from_lab_id)
+                        .map(|l| l.name.as_str())
+                        .unwrap_or("?");
+                    let to_name = labs
+                        .iter()
+                        .find(|l| l.id == c.to_lab_id)
+                        .map(|l| l.name.as_str())
+                        .unwrap_or("?");
+
+                    ui.horizontal(|ui| {
+                        theme::pill(ui, c.kind.label(), theme::link_color(c.kind));
+                        ui.label(format!("{} -> {} ({})", from_name, to_name, c.label));
+                        if let Some(id) = c.id {
+                            if ui.small_button("Remove").clicked() {
+                                action = Some(ConnectLabsAction::DeleteLink(id));
+                            }
+                        } else {
+                            ui.label(RichText::new("auto").size(10.0).color(pal.text_muted));
+                        }
+                    });
+                }
+            });
+    });
+    crate::ui::window_resize::end_anchored_resize(
+        ctx,
+        conn_win_id,
+        conn_win_resp.as_ref().map(|r| r.response.rect),
+    );
 
     if !open && action.is_none() {
         action = Some(ConnectLabsAction::Close);

@@ -143,38 +143,52 @@ pub fn show_profile_dialog(
     let mut action = None;
     let mut open = true;
 
-    egui::Window::new("Capability Profiles")
-        .id(egui::Id::new("capability_profile_dialog"))
-        .open(&mut open)
-        .collapsible(false)
-        .resizable(true)
-        .default_size([720.0, 640.0])
-        .min_size([560.0, 420.0])
-        .show(ctx, |ui| {
-            ui.set_min_size(ui.available_size());
-            if state.editing.is_none() {
-                if let Some(first) = capabilities.profiles.first() {
-                    state.edit(first.clone(), false);
-                }
+    let win_id = egui::Id::new("capability_profile_dialog");
+    let win_resp = crate::ui::window_resize::anchor_window(
+        ctx,
+        win_id,
+        egui::Window::new("Capability Profiles")
+            .id(win_id)
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_size(crate::ui::window_resize::fit_default_size(
+                ctx,
+                [720.0, 640.0],
+                [520.0, 340.0],
+            ))
+            .min_size([520.0, 340.0]),
+    )
+    .show(ctx, |ui| {
+        ui.set_min_size(ui.available_size());
+        if state.editing.is_none() {
+            if let Some(first) = capabilities.profiles.first() {
+                state.edit(first.clone(), false);
             }
-            let problems = capabilities.load_problems.iter();
-            for problem in problems.chain(&capabilities.save_problem) {
-                ui.label(RichText::new(problem).color(theme::palette().color_warn));
-            }
-            let available_h = (ui.available_height() - 6.0).max(320.0);
-            ui.horizontal_top(|ui| {
-                ui.allocate_ui_with_layout(
-                    egui::vec2(180.0, available_h),
-                    egui::Layout::top_down(egui::Align::LEFT),
-                    |ui| show_profile_list(ui, state, capabilities, agents),
-                );
-                ui.separator();
-                ui.vertical(|ui| {
-                    ui.set_max_height(available_h);
-                    action = show_profile_editor(ui, state, capabilities, agents);
-                });
+        }
+        let problems = capabilities.load_problems.iter();
+        for problem in problems.chain(&capabilities.save_problem) {
+            ui.label(RichText::new(problem).color(theme::palette().color_warn));
+        }
+        let available_h = (ui.available_height() - 6.0).max(240.0);
+        ui.horizontal_top(|ui| {
+            ui.allocate_ui_with_layout(
+                egui::vec2(180.0, available_h),
+                egui::Layout::top_down(egui::Align::LEFT),
+                |ui| show_profile_list(ui, state, capabilities, agents),
+            );
+            ui.separator();
+            ui.vertical(|ui| {
+                ui.set_max_height(available_h);
+                action = show_profile_editor(ui, state, capabilities, agents);
             });
         });
+    });
+    crate::ui::window_resize::end_anchored_resize(
+        ctx,
+        win_id,
+        win_resp.as_ref().map(|r| r.response.rect),
+    );
 
     if !open && action.is_none() {
         action = Some(ProfileDialogAction::Close);

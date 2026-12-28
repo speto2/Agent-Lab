@@ -253,6 +253,84 @@ pub fn show_sidebar(
     actions
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SidebarIcon {
+    FoldClosed,
+    FoldOpen,
+    MoveUp,
+    MoveDown,
+}
+
+fn icon_button(ui: &mut egui::Ui, icon: SidebarIcon, enabled: bool, hover: &str) -> egui::Response {
+    let pal = theme::palette();
+    let sense = if enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), sense);
+    let p = ui.painter();
+    if enabled && resp.hovered() {
+        p.rect_filled(rect, egui::CornerRadius::same(3), pal.bg_widget_hover);
+    }
+    let col = if !enabled {
+        pal.text_muted.linear_multiply(0.4)
+    } else if resp.hovered() {
+        pal.text_primary
+    } else {
+        pal.text_secondary
+    };
+    let c = rect.center();
+    let stroke = egui::Stroke::new(1.4_f32, col);
+    match icon {
+        SidebarIcon::FoldClosed => {
+            p.line_segment(
+                [egui::pos2(c.x - 2.0, c.y - 3.5), egui::pos2(c.x + 2.5, c.y)],
+                stroke,
+            );
+            p.line_segment(
+                [egui::pos2(c.x + 2.5, c.y), egui::pos2(c.x - 2.0, c.y + 3.5)],
+                stroke,
+            );
+        }
+        SidebarIcon::FoldOpen => {
+            p.line_segment(
+                [egui::pos2(c.x - 3.5, c.y - 2.0), egui::pos2(c.x, c.y + 2.5)],
+                stroke,
+            );
+            p.line_segment(
+                [egui::pos2(c.x, c.y + 2.5), egui::pos2(c.x + 3.5, c.y - 2.0)],
+                stroke,
+            );
+        }
+        SidebarIcon::MoveUp => {
+            p.line_segment(
+                [egui::pos2(c.x - 3.5, c.y + 1.5), egui::pos2(c.x, c.y - 2.5)],
+                stroke,
+            );
+            p.line_segment(
+                [egui::pos2(c.x, c.y - 2.5), egui::pos2(c.x + 3.5, c.y + 1.5)],
+                stroke,
+            );
+        }
+        SidebarIcon::MoveDown => {
+            p.line_segment(
+                [egui::pos2(c.x - 3.5, c.y - 1.5), egui::pos2(c.x, c.y + 2.5)],
+                stroke,
+            );
+            p.line_segment(
+                [egui::pos2(c.x, c.y + 2.5), egui::pos2(c.x + 3.5, c.y - 1.5)],
+                stroke,
+            );
+        }
+    }
+    if enabled {
+        resp.on_hover_text(hover)
+    } else {
+        resp
+    }
+}
+
 fn show_section_header(
     ui: &mut egui::Ui,
     title: &str,
@@ -274,18 +352,10 @@ fn show_section_header(
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
-            if ui
-                .add_enabled(can_down, egui::Button::new("↓").small())
-                .on_hover_text("Move section down")
-                .clicked()
-            {
+            if icon_button(ui, SidebarIcon::MoveDown, can_down, "Move section down").clicked() {
                 actions.push(SidebarAction::MoveSectionDown(section));
             }
-            if ui
-                .add_enabled(can_up, egui::Button::new("↑").small())
-                .on_hover_text("Move section up")
-                .clicked()
-            {
+            if icon_button(ui, SidebarIcon::MoveUp, can_up, "Move section up").clicked() {
                 actions.push(SidebarAction::MoveSectionUp(section));
             }
             extra_right(ui);
@@ -438,11 +508,18 @@ fn show_labs_section(
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 3.0;
-                    let fold_glyph = if folded { "▸" } else { "▾" };
-                    if ui
-                        .small_button(fold_glyph)
-                        .on_hover_text(if folded { "Expand Lab" } else { "Fold Lab" })
-                        .clicked()
+                    let fold_icon = if folded {
+                        SidebarIcon::FoldClosed
+                    } else {
+                        SidebarIcon::FoldOpen
+                    };
+                    if icon_button(
+                        ui,
+                        fold_icon,
+                        true,
+                        if folded { "Expand Lab" } else { "Fold Lab" },
+                    )
+                    .clicked()
                     {
                         actions.push(SidebarAction::ToggleLabFolded(lab.id));
                     }
@@ -450,14 +527,6 @@ fn show_labs_section(
                     let (dot_rect, _) =
                         ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
                     ui.painter().circle_filled(dot_rect.center(), 4.0, accent);
-
-                    if ui
-                        .add(egui::Button::new(RichText::new(&lab.name).strong()).truncate())
-                        .on_hover_text(format!("Focus Lab\n{}", lab.root_path.display()))
-                        .clicked()
-                    {
-                        actions.push(SidebarAction::FocusLab(lab.id));
-                    }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 2.0;
@@ -469,18 +538,17 @@ fn show_labs_section(
                         {
                             actions.push(SidebarAction::OpenAddAgent(lab.id));
                         }
-                        if ui
-                            .add_enabled(idx + 1 < lab_count, egui::Button::new("↓").small())
-                            .on_hover_text("Move Lab down")
-                            .clicked()
+                        if icon_button(
+                            ui,
+                            SidebarIcon::MoveDown,
+                            idx + 1 < lab_count,
+                            "Move Lab down",
+                        )
+                        .clicked()
                         {
                             actions.push(SidebarAction::MoveLabDown(lab.id));
                         }
-                        if ui
-                            .add_enabled(idx > 0, egui::Button::new("↑").small())
-                            .on_hover_text("Move Lab up")
-                            .clicked()
-                        {
+                        if icon_button(ui, SidebarIcon::MoveUp, idx > 0, "Move Lab up").clicked() {
                             actions.push(SidebarAction::MoveLabUp(lab.id));
                         }
                         if folded {
@@ -511,6 +579,29 @@ fn show_labs_section(
                                 resp.on_hover_text(format!("{busy_count} active agent(s)"));
                             }
                         }
+
+                        let name_w = ui.available_width().max(24.0);
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(name_w, ui.spacing().interact_size.y),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.set_max_width(name_w);
+                                if ui
+                                    .add(
+                                        egui::Button::new(RichText::new(&lab.name).strong())
+                                            .truncate(),
+                                    )
+                                    .on_hover_text(format!(
+                                        "{}\nFocus Lab\n{}",
+                                        lab.name,
+                                        lab.root_path.display()
+                                    ))
+                                    .clicked()
+                                {
+                                    actions.push(SidebarAction::FocusLab(lab.id));
+                                }
+                            },
+                        );
                     });
                 });
 

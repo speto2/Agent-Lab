@@ -36,6 +36,7 @@ pub(super) fn show_config_tab(
     let is_dirty = is_config_dirty(&baseline, draft);
     let draft_for_save = draft.clone();
 
+    // Sticky bottom action bar with dirty-state indicator
     egui::TopBottomPanel::bottom(ui.id().with(("config_footer", agent.id)))
         .frame(egui::Frame::NONE)
         .show_separator_line(false)
@@ -461,8 +462,6 @@ pub(super) fn show_config_tab(
                 });
             });
         });
-
-    // Sticky bottom action bar with dirty-state indicator
         });
     if open_avatar_picker {
         win_state.avatar_picker = Some(ImagePickerState::new());

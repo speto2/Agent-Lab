@@ -210,105 +210,119 @@ pub fn show_agent_window(
         lab_name
     );
 
-    egui::Window::new(title)
-        .id(egui::Id::new(("agent_win", agent.id)))
-        .open(&mut is_open)
-        .default_size([560.0, 620.0])
-        .min_width(420.0)
-        .min_height(400.0)
-        .resizable(true)
-        .show(ctx, |ui| {
-            ui.set_min_size(ui.available_size());
-            // 1. Dossier Header Strip
-            show_dossier_header(ui, agent, lab_name, &role_name, status, &mut actions);
+    let win_id = egui::Id::new(("agent_win", agent.id));
+    let win_resp = crate::ui::window_resize::anchor_window(
+        ctx,
+        win_id,
+        egui::Window::new(title)
+            .id(win_id)
+            .open(&mut is_open)
+            .default_size(crate::ui::window_resize::fit_default_size(
+                ctx,
+                [560.0, 620.0],
+                [400.0, 340.0],
+            ))
+            .min_width(400.0)
+            .min_height(340.0)
+            .resizable(true),
+    )
+    .show(ctx, |ui| {
+        ui.set_min_size(ui.available_size());
+        // 1. Dossier Header Strip
+        show_dossier_header(ui, agent, lab_name, &role_name, status, &mut actions);
 
-            ui.add_space(6.0);
+        ui.add_space(6.0);
 
-            // 2. Segmented Mono Tab Bar
-            let terminal_live = terminal.as_deref().is_some_and(|t| !t.has_exited());
-            let pending_actions = if agent.is_overseer() {
-                pending_count(action_log, Some(agent.id))
-            } else {
-                0
-            };
-            show_tab_bar(
-                ui,
-                agent,
-                win_state,
-                messages.len(),
-                terminal_live,
-                pending_actions,
-                memories.len(),
-            );
+        // 2. Segmented Mono Tab Bar
+        let terminal_live = terminal.as_deref().is_some_and(|t| !t.has_exited());
+        let pending_actions = if agent.is_overseer() {
+            pending_count(action_log, Some(agent.id))
+        } else {
+            0
+        };
+        show_tab_bar(
+            ui,
+            agent,
+            win_state,
+            messages.len(),
+            terminal_live,
+            pending_actions,
+            memories.len(),
+        );
 
-            // 3. Compact Live Telemetry Ribbon
-            show_telemetry_ribbon(ui, agent, status, stats);
+        // 3. Compact Live Telemetry Ribbon
+        show_telemetry_ribbon(ui, agent, status, stats);
 
-            ui.add_space(6.0);
+        ui.add_space(6.0);
 
-            // 4. Active Tab Body
-            match win_state.active_tab {
-                AgentTab::Chat => {
-                    show_chat_tab(
+        // 4. Active Tab Body
+        match win_state.active_tab {
+            AgentTab::Chat => {
+                show_chat_tab(
+                    ui,
+                    agent,
+                    &role_name,
+                    status,
+                    messages,
+                    terminal_live,
+                    win_state,
+                    slash_commands,
+                    &mut actions,
+                );
+            }
+            AgentTab::Terminal => {
+                show_terminal_tab(ui, agent, labs, status, terminal, &mut actions);
+            }
+            AgentTab::Browser => {
+                if agent.browser_access == BrowserAccess::Attach {
+                    browser_view::show_browser_tab(
                         ui,
-                        agent,
-                        &role_name,
-                        status,
-                        messages,
-                        terminal_live,
-                        win_state,
-                        slash_commands,
+                        agent.id,
+                        &mut win_state.browser,
+                        activities,
                         &mut actions,
                     );
-                }
-                AgentTab::Terminal => {
-                    show_terminal_tab(ui, agent, labs, status, terminal, &mut actions);
-                }
-                AgentTab::Browser => {
-                    if agent.browser_access == BrowserAccess::Attach {
-                        browser_view::show_browser_tab(
-                            ui,
-                            agent.id,
-                            &mut win_state.browser,
-                            activities,
-                            &mut actions,
-                        );
-                    } else {
-                        win_state.active_tab = AgentTab::Chat;
-                    }
-                }
-                AgentTab::Status => {
-                    show_status_tab(ui, agent, status, activities, custom_presets, &mut actions);
-                }
-                AgentTab::Usage => {
-                    show_usage_tab(ui, agent, stats, agy_quota, claude_stats);
-                }
-                AgentTab::Config => {
-                    show_config_tab(
-                        ui,
-                        agent,
-                        labs,
-                        agy_models,
-                        custom_presets,
-                        status.is_busy()
-                            || terminal_live
-                            || matches!(status, AgentStatus::NeedsApproval { .. }),
-                        win_state,
-                        &mut actions,
-                    );
-                }
-                AgentTab::Actions => {
-                    if agent.is_overseer() {
-                        show_actions_tab(ui, agent, action_log, &mut actions);
-                    } else {
-                        win_state.active_tab = AgentTab::Chat;
-                    }
-                }
-                AgentTab::Memory => {
-                    show_memory_tab(ui, agent, memories, win_state, &mut actions);
+                } else {
+                    win_state.active_tab = AgentTab::Chat;
                 }
             }
-        });
+            AgentTab::Status => {
+                show_status_tab(ui, agent, status, activities, custom_presets, &mut actions);
+            }
+            AgentTab::Usage => {
+                show_usage_tab(ui, agent, stats, agy_quota, claude_stats);
+            }
+            AgentTab::Config => {
+                show_config_tab(
+                    ui,
+                    agent,
+                    labs,
+                    agy_models,
+                    custom_presets,
+                    status.is_busy()
+                        || terminal_live
+                        || matches!(status, AgentStatus::NeedsApproval { .. }),
+                    win_state,
+                    &mut actions,
+                );
+            }
+            AgentTab::Actions => {
+                if agent.is_overseer() {
+                    show_actions_tab(ui, agent, action_log, &mut actions);
+                } else {
+                    win_state.active_tab = AgentTab::Chat;
+                }
+            }
+            AgentTab::Memory => {
+                show_memory_tab(ui, agent, memories, win_state, &mut actions);
+            }
+        }
+    });
+    crate::ui::window_resize::end_anchored_resize(
+        ctx,
+        win_id,
+        win_resp.as_ref().map(|r| r.response.rect),
+    );
 
     if let Some(imported) = image_picker::show_image_picker(
         ctx,
