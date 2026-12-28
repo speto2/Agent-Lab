@@ -877,7 +877,7 @@ fn run(
             steps,
             enabled,
         } => {
-            if actor.kind == AgentKind::LabOverseer {
+            let creator_depth = if actor.kind == AgentKind::LabOverseer {
                 let depth = guard.depth(actor.id).saturating_add(1);
                 let max_depth = guard.max_depth();
                 if depth > max_depth {
@@ -896,8 +896,12 @@ fn run(
                         "this Lab already has the maximum of {MAX_WORKFLOWS_PER_LAB} workflows"
                     ));
                 }
-            }
+                depth
+            } else {
+                0
+            };
             let mut wf = Workflow::new(non_empty(name, "name")?);
+            wf.origin_depth = creator_depth;
             if actor.kind == AgentKind::LabOverseer {
                 if let Some(l) = lab {
                     let li = standard_lab_idx(world, l)?;
@@ -1180,15 +1184,15 @@ fn validate_lo_workflow_schedule(trigger: &WorkflowTrigger) -> Result<(), String
                 Ok(())
             }
         }
-        WorkflowTrigger::Cron { .. } => {
+        WorkflowTrigger::Cron { expression } => {
+            let schedule = crate::runtime::scheduler::parse_cron_schedule(expression)?;
             let min_gap = chrono::Duration::minutes(MIN_LO_WORKFLOW_INTERVAL_MINS as i64);
-            let mut cursor = chrono::Utc::now();
+            let start = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
+                .expect("valid fixed UTC start")
+                .with_timezone(&chrono::Utc);
+            let end = start + chrono::Duration::days(366);
             let mut prev: Option<chrono::DateTime<chrono::Utc>> = None;
-            for _ in 0..5 {
-                let Some(next) = crate::runtime::scheduler::compute_next_run(trigger, cursor)?
-                else {
-                    break;
-                };
+            for next in schedule.after(&start) {
                 if let Some(p) = prev {
                     if next - p < min_gap {
                         return Err(format!(
@@ -1196,8 +1200,10 @@ fn validate_lo_workflow_schedule(trigger: &WorkflowTrigger) -> Result<(), String
                         ));
                     }
                 }
+                if next > end {
+                    break;
+                }
                 prev = Some(next);
-                cursor = next;
             }
             Ok(())
         }

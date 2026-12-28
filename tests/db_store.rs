@@ -1713,3 +1713,57 @@ fn existing_profiles_without_agy_field_default_to_all_and_agy_catalog_round_trip
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn workflow_origin_depth_persists_and_migrates_legacy_db_with_default_zero() {
+    let dir = std::env::temp_dir().join(format!("agent-lab-wf-depth-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("legacy.db");
+
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE workflows (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                description TEXT NOT NULL,
+                enabled INTEGER NOT NULL,
+                trigger_json TEXT NOT NULL,
+                steps_json TEXT NOT NULL,
+                last_run_at TEXT,
+                next_run_at TEXT,
+                created_at TEXT NOT NULL,
+                lab_id TEXT
+            );
+            PRAGMA user_version = 10;",
+        )
+        .unwrap();
+        let legacy_id = uuid::Uuid::new_v4().to_string();
+        conn.execute(
+            "INSERT INTO workflows (id, name, description, enabled, trigger_json, steps_json, created_at)
+             VALUES (?1, 'LegacyFlow', '', 0, '\"Manual\"', '[]', '2026-01-01T00:00:00Z')",
+            rusqlite::params![legacy_id],
+        )
+        .unwrap();
+    }
+
+    let store = Store::open(&db_path).unwrap();
+    let loaded = store.load_all_workflows().unwrap();
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0].name, "LegacyFlow");
+    assert_eq!(loaded[0].origin_depth, 0);
+
+    let mut wf = Workflow::new("LoCreated");
+    wf.origin_depth = 4;
+    store.upsert_workflow(&wf).unwrap();
+    let reloaded = store
+        .load_all_workflows()
+        .unwrap()
+        .into_iter()
+        .find(|w| w.id == wf.id)
+        .unwrap();
+    assert_eq!(reloaded.origin_depth, 4);
+
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}

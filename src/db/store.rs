@@ -777,7 +777,7 @@ impl Store {
         let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
         let mut stmt = conn.prepare(
             "SELECT id, name, description, enabled, trigger_json, steps_json,
-                    last_run_at, next_run_at, created_at, lab_id
+                    last_run_at, next_run_at, created_at, lab_id, origin_depth
              FROM workflows ORDER BY created_at ASC",
         )?;
         let rows = stmt.query_map([], |row| {
@@ -791,6 +791,7 @@ impl Store {
             let next_s: Option<String> = row.get(7)?;
             let created_s: String = row.get(8)?;
             let lab_s: Option<String> = row.get(9)?;
+            let origin_depth_i: i64 = row.get(10)?;
 
             let trigger: WorkflowTrigger =
                 serde_json::from_str(&trigger_s).unwrap_or(WorkflowTrigger::Manual);
@@ -801,6 +802,7 @@ impl Store {
                 name,
                 description,
                 lab_id: lab_s.and_then(|s| Uuid::parse_str(&s).ok()),
+                origin_depth: origin_depth_i.clamp(0, u8::MAX as i64) as u8,
                 enabled: enabled != 0,
                 trigger,
                 steps,
@@ -832,12 +834,13 @@ impl Store {
         conn.execute(
             "INSERT INTO workflows (
                 id, name, description, enabled, trigger_json, steps_json,
-                last_run_at, next_run_at, created_at, lab_id
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                last_run_at, next_run_at, created_at, lab_id, origin_depth
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
              ON CONFLICT(id) DO UPDATE SET
                 name=excluded.name,
                 description=excluded.description,
                 lab_id=excluded.lab_id,
+                origin_depth=excluded.origin_depth,
                 enabled=excluded.enabled,
                 trigger_json=excluded.trigger_json,
                 steps_json=excluded.steps_json,
@@ -854,6 +857,7 @@ impl Store {
                 wf.next_run_at.map(|dt| dt.to_rfc3339()),
                 wf.created_at.to_rfc3339(),
                 wf.lab_id.map(|id| id.to_string()),
+                wf.origin_depth as i64,
             ],
         )?;
         Ok(())
@@ -1718,6 +1722,7 @@ pub const MIGRATIONS: &[Migration] = &[
         )?;
         add_column_if_missing(c, "agents", "capability_profile_id", "TEXT")
     },
+    |c| add_column_if_missing(c, "workflows", "origin_depth", "INTEGER NOT NULL DEFAULT 0"),
 ];
 
 fn read_user_version(conn: &Connection) -> rusqlite::Result<u32> {

@@ -53,6 +53,8 @@ pub struct Workflow {
     pub description: String,
     #[serde(default)]
     pub lab_id: Option<Uuid>,
+    #[serde(default)]
+    pub origin_depth: u8,
     pub enabled: bool,
     pub trigger: WorkflowTrigger,
     pub steps: Vec<WorkflowStep>,
@@ -68,6 +70,7 @@ impl Workflow {
             name: name.into(),
             description: String::new(),
             lab_id: None,
+            origin_depth: 0,
             enabled: false,
             trigger: WorkflowTrigger::Manual,
             steps: Vec::new(),

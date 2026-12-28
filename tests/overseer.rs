@@ -2270,12 +2270,36 @@ fn lab_overseer_create_workflow_enforces_depth_rate_cap_and_min_schedule() {
 
     let (o, _) = fx.run(
         lo,
+        r#"{"action":"CreateWorkflow","name":"LateShortGapCron","trigger":{"type":"cron","expression":"0,59 1,3,5,7,8,9,10,11 * * *"},"steps":[{"agent":"Builder","prompt":"x"}],"enabled":true}"#,
+    );
+    assert!(
+        rejected(&o),
+        "cron with later 1-minute gap must be rejected: {o:?}"
+    );
+
+    fx.guard.set_origin(
+        lo,
+        TaskOrigin {
+            sender: None,
+            depth: 3,
+        },
+    );
+    let (o, _) = fx.run(
+        lo,
         r#"{"action":"CreateWorkflow","name":"ValidCron","trigger":{"type":"cron","expression":"0 */2 * * *"},"steps":[{"agent":"Builder","prompt":"x"}],"enabled":true}"#,
     );
     assert!(
         matches!(o, ActionOutcome::Applied(_)),
         "2h cron should pass: {o:?}"
     );
+    let created_wf = fx
+        .store
+        .load_all_workflows()
+        .unwrap()
+        .into_iter()
+        .find(|w| w.name == "ValidCron")
+        .expect("ValidCron persisted");
+    assert_eq!(created_wf.origin_depth, 4);
 
     let max_d = fx.guard.max_depth();
     fx.guard.set_origin(
@@ -2346,6 +2370,52 @@ fn lab_overseer_create_workflow_enforces_depth_rate_cap_and_min_schedule() {
         matches!(o, ActionOutcome::Applied(_)),
         "EO must remain unrestricted: {o:?}"
     );
+    let eo_wf = fx
+        .store
+        .load_all_workflows()
+        .unwrap()
+        .into_iter()
+        .find(|w| w.name == "EoFast")
+        .expect("EoFast persisted");
+    assert_eq!(eo_wf.origin_depth, 0);
+}
+
+#[test]
+fn scheduled_workflow_starts_from_persisted_origin_depth() {
+    use agent_lab::model::{WorkflowStep, WorkflowTrigger};
+    use agent_lab::runtime::{spawn_runtime, RuntimeEvent};
+    use std::time::Duration;
+
+    let fx = Fx::new();
+    let backend_id = fx.labs.iter().find(|l| l.name == "Backend").unwrap().id;
+    let builder_id = fx.agents.iter().find(|a| a.name == "Builder").unwrap().id;
+    let mut wf = Workflow::new("ScheduledDepthFlow");
+    wf.lab_id = Some(backend_id);
+    wf.origin_depth = 5;
+    wf.enabled = true;
+    wf.trigger = WorkflowTrigger::Interval { minutes: 60 };
+    wf.next_run_at = Some(chrono::Utc::now() - chrono::Duration::seconds(30));
+    wf.steps.push(WorkflowStep::new(0, builder_id, "scheduled"));
+    fx.store.upsert_workflow(&wf).unwrap();
+
+    let mut handle = spawn_runtime(fx.store.clone(), true);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut seen_depth = None;
+    while Instant::now() < deadline {
+        if let Some(RuntimeEvent::WorkflowTriggeredMessage {
+            agent_id,
+            origin_depth,
+            ..
+        }) = handle.try_recv_event()
+        {
+            if agent_id == builder_id {
+                seen_depth = Some(origin_depth);
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(seen_depth, Some(5));
 }
 
 #[test]
