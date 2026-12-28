@@ -544,6 +544,9 @@ EOF5
     echo '{"type":"result","subtype":"success","is_error":false,"result":"env ok","session_id":"sess-env","usage":{"input_tokens":1000,"output_tokens":10}}'
     exit 0 ;;
 esac
+case "$last" in
+  *STREAM_SANDBOX*) printf '%s\0' "$@" > "$(dirname "$0")/claude.stream_sandbox.args" ;;
+esac
 printf '%s\0' "$@" > "$(dirname "$0")/claude.args"
 printf '%s' "${GIT_OPTIONAL_LOCKS:-UNSET}" > "$(dirname "$0")/claude.git_locks"
 cat <<'EOF'
@@ -613,6 +616,9 @@ case "$last" in
     echo '{"event":"result","result":{"conversation_id":"conv-env","status":"SUCCESS","response":"env ok","duration_seconds":0.2,"usage":{"input_tokens":100,"output_tokens":10,"total_tokens":110}}}'
     exit 0 ;;
 esac
+case "$last" in
+  *AGY_FOLDER_TEST*) printf '%s\0' "$@" > "$(dirname "$0")/agy.folder_test.args" ;;
+esac
 printf '%s\0' "$@" > "$(dirname "$0")/agy.args"
 printf '%s' "${ORCA_AGENT_HOOK_ENDPOINT:-}" > "$(dirname "$0")/agy.orca_env"
 printf '%s' "${GIT_OPTIONAL_LOCKS:-UNSET}" > "$(dirname "$0")/agy.git_locks"
@@ -680,6 +686,7 @@ async fn claude_turn_streams_events_and_returns_outcome() {
     let bin = fake_bin_dir();
     let root = scratch_dir("claude-lab");
     let mut req = request(Provider::Claude, root);
+    req.prompt = "STREAM_SANDBOX".into();
     req.agent.permission_mode = PermissionMode::Sandbox;
 
     let (tx, mut rx) = mpsc::unbounded_channel();
@@ -716,7 +723,7 @@ async fn claude_turn_streams_events_and_returns_outcome() {
         .iter()
         .any(|e| matches!(e, RuntimeEvent::ToolFinished { ok: true, .. })));
 
-    let args = read_args(&bin.join("claude.args"));
+    let args = read_args(&bin.join("claude.stream_sandbox.args"));
     assert!(has_pair(&args, "--settings", CLAUDE_SANDBOX_SETTINGS));
     assert!(has_pair(&args, "--output-format", "stream-json"));
 }
@@ -745,6 +752,7 @@ async fn agy_turn_routes_file_tool_to_folder_station() {
     let bin = fake_bin_dir();
     let root = scratch_dir("agy-lab");
     let mut req = request(Provider::Agy, root.clone());
+    req.prompt = "AGY_FOLDER_TEST".into();
     req.agent.system_prompt = "Be terse.".into();
 
     let (tx, mut rx) = mpsc::unbounded_channel();
@@ -761,7 +769,7 @@ async fn agy_turn_routes_file_tool_to_folder_station() {
         RuntimeEvent::ToolStarted { station: StationKind::Folder(p), .. } if *p == root
     )));
 
-    let args = read_args(&bin.join("agy.args"));
+    let args = read_args(&bin.join("agy.folder_test.args"));
     assert!(args
         .last()
         .unwrap()
