@@ -4758,3 +4758,659 @@ fn agy_read_only_warning_shows_only_for_agy_plan_and_sandbox_across_pickers() {
         }
     }
 }
+
+fn step_window_frame(
+    ctx: &egui::Context,
+    win_id: egui::Id,
+    time: &mut f64,
+    events: Vec<egui::Event>,
+    render: &mut dyn FnMut(&egui::Context),
+) -> egui::Rect {
+    *time += 0.016;
+    let raw_input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1800.0, 1200.0),
+        )),
+        time: Some(*time),
+        events,
+        ..Default::default()
+    };
+    let _ = ctx.run(raw_input, |ctx| render(ctx));
+    ctx.memory(|m| m.area_rect(win_id))
+        .expect("window should have an area rect")
+}
+
+fn drag_window_pointer(
+    ctx: &egui::Context,
+    win_id: egui::Id,
+    time: &mut f64,
+    from: egui::Pos2,
+    to: egui::Pos2,
+    steps: usize,
+    render: &mut dyn FnMut(&egui::Context),
+) -> egui::Rect {
+    let _ = step_window_frame(
+        ctx,
+        win_id,
+        time,
+        vec![egui::Event::PointerMoved(from)],
+        render,
+    );
+    let _ = step_window_frame(
+        ctx,
+        win_id,
+        time,
+        vec![egui::Event::PointerButton {
+            pos: from,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        }],
+        render,
+    );
+    for i in 1..=steps {
+        let t = i as f32 / steps as f32;
+        let p = egui::pos2(from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t);
+        let _ = step_window_frame(
+            ctx,
+            win_id,
+            time,
+            vec![egui::Event::PointerMoved(p)],
+            render,
+        );
+    }
+    let _ = step_window_frame(
+        ctx,
+        win_id,
+        time,
+        vec![egui::Event::PointerButton {
+            pos: to,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+        render,
+    );
+    step_window_frame(ctx, win_id, time, vec![], render)
+}
+
+fn assert_window_resizes_cleanly(
+    label: &str,
+    ctx: &egui::Context,
+    win_id: egui::Id,
+    render: &mut dyn FnMut(&egui::Context),
+) {
+    let mut time = 0.0_f64;
+    let mut settled = egui::Rect::NOTHING;
+    for i in 0..8 {
+        let r = step_window_frame(ctx, win_id, &mut time, vec![], render);
+        if i == 3 {
+            settled = r;
+        } else if i > 3 {
+            assert!(
+                (r.width() - settled.width()).abs() < 1.0
+                    && (r.height() - settled.height()).abs() < 1.0,
+                "{label}: idle drift on frame {i}: settled={settled:?} cur={r:?}"
+            );
+        }
+    }
+
+    if settled.left() < 200.0
+        || settled.top() < 160.0
+        || settled.right() > 1500.0
+        || settled.bottom() > 950.0
+    {
+        let title_pt = egui::pos2(settled.center().x, settled.top() + 12.0);
+        let desired_top_left = egui::pos2(360.0, 220.0);
+        let target = title_pt + (desired_top_left - settled.min);
+        settled = drag_window_pointer(ctx, win_id, &mut time, title_pt, target, 4, render);
+    }
+
+    let cases: [(&str, fn(egui::Rect) -> egui::Pos2, egui::Vec2, [bool; 4]); 12] = [
+        (
+            "left_edge_widen",
+            |r| egui::pos2(r.left(), r.center().y),
+            egui::vec2(-80.0, 0.0),
+            [true, false, false, false],
+        ),
+        (
+            "left_edge_narrow",
+            |r| egui::pos2(r.left(), r.center().y),
+            egui::vec2(50.0, 0.0),
+            [true, false, false, false],
+        ),
+        (
+            "right_edge_widen",
+            |r| egui::pos2(r.right(), r.center().y),
+            egui::vec2(80.0, 0.0),
+            [false, true, false, false],
+        ),
+        (
+            "right_edge_narrow",
+            |r| egui::pos2(r.right(), r.center().y),
+            egui::vec2(-50.0, 0.0),
+            [false, true, false, false],
+        ),
+        (
+            "top_edge_grow",
+            |r| egui::pos2(r.center().x, r.top()),
+            egui::vec2(0.0, -70.0),
+            [false, false, true, false],
+        ),
+        (
+            "top_edge_shrink",
+            |r| egui::pos2(r.center().x, r.top()),
+            egui::vec2(0.0, 45.0),
+            [false, false, true, false],
+        ),
+        (
+            "bottom_edge_grow",
+            |r| egui::pos2(r.center().x, r.bottom()),
+            egui::vec2(0.0, 70.0),
+            [false, false, false, true],
+        ),
+        (
+            "bottom_edge_shrink",
+            |r| egui::pos2(r.center().x, r.bottom()),
+            egui::vec2(0.0, -45.0),
+            [false, false, false, true],
+        ),
+        (
+            "nw_corner",
+            |r| egui::pos2(r.left(), r.top()),
+            egui::vec2(-50.0, -50.0),
+            [true, false, true, false],
+        ),
+        (
+            "ne_corner",
+            |r| egui::pos2(r.right(), r.top()),
+            egui::vec2(50.0, -50.0),
+            [false, true, true, false],
+        ),
+        (
+            "sw_corner",
+            |r| egui::pos2(r.left(), r.bottom()),
+            egui::vec2(-50.0, 50.0),
+            [true, false, false, true],
+        ),
+        (
+            "se_corner",
+            |r| egui::pos2(r.right(), r.bottom()),
+            egui::vec2(50.0, 50.0),
+            [false, true, false, true],
+        ),
+    ];
+
+    let mut cur = settled;
+    for (name, anchor_fn, delta, expected_moved) in cases {
+        let before = cur;
+        let from = anchor_fn(before);
+        let to = from + delta;
+        let after = drag_window_pointer(ctx, win_id, &mut time, from, to, 6, render);
+
+        let dl = after.left() - before.left();
+        let dr = after.right() - before.right();
+        let dt = after.top() - before.top();
+        let db = after.bottom() - before.bottom();
+        let edges = [
+            ("left", dl, delta.x, expected_moved[0]),
+            ("right", dr, delta.x, expected_moved[1]),
+            ("top", dt, delta.y, expected_moved[2]),
+            ("bottom", db, delta.y, expected_moved[3]),
+        ];
+        for (edge_name, actual, expected_delta, should_move) in edges {
+            if should_move {
+                assert!(
+                    actual * expected_delta > 0.0 && actual.abs() > expected_delta.abs() * 0.4,
+                    "{label} [{name}]: {edge_name} edge should move toward {expected_delta:.1}, got {actual:.1} (before={before:?}, after={after:?})"
+                );
+            } else {
+                assert!(
+                    actual.abs() <= 2.5,
+                    "{label} [{name}]: {edge_name} edge should stay put, moved by {actual:.1} (before={before:?}, after={after:?})"
+                );
+            }
+        }
+
+        for frame in 0..6 {
+            let idle = step_window_frame(ctx, win_id, &mut time, vec![], render);
+            assert!(
+                (idle.left() - after.left()).abs() < 1.0
+                    && (idle.right() - after.right()).abs() < 1.0
+                    && (idle.top() - after.top()).abs() < 1.0
+                    && (idle.bottom() - after.bottom()).abs() < 1.0,
+                "{label} [{name}]: post-drag drift on idle frame {frame}: after={after:?} idle={idle:?}"
+            );
+        }
+        cur = after;
+    }
+}
+
+#[test]
+fn agent_window_resizes_all_edges_and_corners_on_every_tab() {
+    let _theme = theme_guard();
+    use agent_lab::model::{
+        ActivityEntry, AgentKind, BrowserAccess, ChatMessage, MemoryEntry, MemorySource,
+        MessageRole, StationKind, ToolCallRecord, ToolCallStatus,
+    };
+
+    let lab = Lab::new("Resize Lab", PathBuf::from("/tmp/resize-lab"), [40.0, 40.0]);
+    let mut agent = AgentConfig::new(lab.id, "Nova", "Engineer", Provider::Claude);
+    agent.kind = AgentKind::LabOverseer;
+    agent.browser_access = BrowserAccess::Attach;
+    agent.model = Some("claude-sonnet-4-6".to_string());
+    let labs = vec![lab];
+    let stats = AgentUsageStats::empty(agent.id);
+
+    let mut msg = ChatMessage::new(
+        agent.id,
+        MessageRole::Assistant,
+        "## Long Report\nThis is a long paragraph that wraps differently when the window widens or narrows, testing whether height changes unexpectedly during a horizontal resize drag.\n\n```rust\nfn main() {\n    println!(\"hello world\");\n}\n```",
+    );
+    msg.tool_calls = vec![ToolCallRecord {
+        id: "tc1".to_string(),
+        name: "read_file".to_string(),
+        summary: "read_file: src/ui/agent_window/chat.rs".to_string(),
+        station: StationKind::ToolCode,
+        status: ToolCallStatus::Completed,
+        started_at: Utc::now() - Duration::seconds(2),
+        finished_at: Some(Utc::now()),
+    }];
+    let messages = vec![
+        ChatMessage::new(
+            agent.id,
+            MessageRole::User,
+            "Please audit the resize logic.",
+        ),
+        msg,
+    ];
+    let activities = vec![ActivityEntry {
+        timestamp: Utc::now(),
+        kind: "ToolCode".to_string(),
+        detail: "Checked window bounds".to_string(),
+        station: Some(StationKind::ToolCode),
+    }];
+    let memories = vec![MemoryEntry {
+        id: 1,
+        agent_id: agent.id,
+        note: "Remember resize invariants.".to_string(),
+        source: MemorySource::User,
+        locked: true,
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+    }];
+
+    let all_tabs = [
+        ("Chat(populated)", AgentTab::Chat, true),
+        ("Chat(empty)", AgentTab::Chat, false),
+        ("Terminal", AgentTab::Terminal, false),
+        ("Browser", AgentTab::Browser, false),
+        ("Status", AgentTab::Status, true),
+        ("Usage", AgentTab::Usage, false),
+        ("Config", AgentTab::Config, false),
+        ("Actions", AgentTab::Actions, false),
+        ("Memory(populated)", AgentTab::Memory, true),
+        ("Memory(empty)", AgentTab::Memory, false),
+    ];
+
+    for (case_name, tab, populated) in all_tabs {
+        let ctx = egui::Context::default();
+        theme::apply_all(&ctx, &ThemeConfig::default(), &AppSettings::default());
+        let win_id = egui::Id::new(("agent_win", agent.id));
+        let mut win_state = AgentWindowState {
+            active_tab: tab,
+            ..Default::default()
+        };
+        let msgs: &[ChatMessage] = if populated { &messages } else { &[] };
+        let acts: &[ActivityEntry] = if populated { &activities } else { &[] };
+        let mems: &[MemoryEntry] = if populated { &memories } else { &[] };
+
+        assert_window_resizes_cleanly(case_name, &ctx, win_id, &mut |ctx| {
+            let _ = show_agent_window(
+                ctx,
+                &agent,
+                &labs,
+                &AgentStatus::Idle,
+                msgs,
+                acts,
+                &stats,
+                None,
+                &[],
+                None,
+                &mut win_state,
+                None,
+                &[],
+                &[],
+                &[],
+                mems,
+            );
+        });
+    }
+}
+
+#[test]
+fn other_resizable_windows_and_canvas_lab_cards_resize_cleanly() {
+    let _theme = theme_guard();
+    use agent_lab::model::{CapabilityState, PresetKind, Workflow};
+    use agent_lab::ui::image_picker::{show_image_picker, ImagePickerState};
+    use agent_lab::ui::lab_dialog::{
+        show_add_agent_dialog, show_connect_labs_dialog, show_lab_dialog, AddAgentDialogState,
+        ConnectLabsDialogState, FolderPickerState, FolderPickerTarget, LabDialogState,
+    };
+    use agent_lab::ui::persona_dialog::{show_persona_dialog, PersonaDialogState};
+    use agent_lab::ui::profile_dialog::{show_profile_dialog, ProfileDialogState};
+    use agent_lab::ui::workflow_panel::{
+        show_workflow_panel, WorkflowPanelState, WorkflowPanelTab,
+    };
+
+    let lab1 = Lab::new("Alpha", PathBuf::from("/tmp/alpha"), [220.0, 180.0]);
+    let lab2 = Lab::new("Beta", PathBuf::from("/tmp/beta"), [760.0, 180.0]);
+    let agent = AgentConfig::new(lab1.id, "Nova", "Engineer", Provider::Claude);
+    let labs = vec![lab1.clone(), lab2];
+    let agents = vec![agent];
+
+    {
+        let ctx = egui::Context::default();
+        theme::apply_all(&ctx, &ThemeConfig::default(), &AppSettings::default());
+        let mut wf = Workflow::new("Nightly");
+        wf.lab_id = Some(lab1.id);
+        let workflows = vec![wf.clone()];
+        let mut state = WorkflowPanelState {
+            tab: WorkflowPanelTab::Editor,
+            selected_id: Some(wf.id),
+            draft: Some(wf),
+            ..Default::default()
+        };
+        assert_window_resizes_cleanly(
+            "Workflows(Editor)",
+            &ctx,
+            egui::Id::new("workflow_panel_win"),
+            &mut |ctx| {
+                let _ = show_workflow_panel(ctx, &mut state, &workflows, &[], &labs, &agents);
+            },
+        );
+    }
+
+    {
+        let ctx = egui::Context::default();
+        theme::apply_all(&ctx, &ThemeConfig::default(), &AppSettings::default());
+        let mut state = WorkflowPanelState {
+            tab: WorkflowPanelTab::History,
+            ..Default::default()
+        };
+        assert_window_resizes_cleanly(
+            "Workflows(History)",
+            &ctx,
+            egui::Id::new("workflow_panel_win"),
+            &mut |ctx| {
+                let _ = show_workflow_panel(ctx, &mut state, &[], &[], &labs, &agents);
+            },
+        );
+    }
+
+    {
+        let ctx = egui::Context::default();
+        theme::apply_all(&ctx, &ThemeConfig::default(), &AppSettings::default());
+        let mut state = PersonaDialogState::open(PresetKind::Role);
+        assert_window_resizes_cleanly(
+            "Personas",
+            &ctx,
+            egui::Id::new("persona_manager_dialog"),
+            &mut |ctx| {
+                let _ = show_persona_dialog(ctx, &mut state, &[], &agents);
+            },
+        );
+    }
+
+    {
+        let ctx = egui::Context::default();
+        theme::apply_all(&ctx, &ThemeConfig::default(), &AppSettings::default());
+        let mut state = ProfileDialogState::default();
+        let caps = CapabilityState::default();
+        assert_window_resizes_cleanly(
+            "Profiles",
+            &ctx,
+            egui::Id::new("capability_profile_dialog"),
+            &mut |ctx| {
+                let _ = show_profile_dialog(ctx, &mut state, &caps, &agents);
+            },
+        );
+    }
+
+    {
+        let ctx = egui::Context::default();
+        theme::apply_all(&ctx, &ThemeConfig::default(), &AppSettings::default());
+        let win_id = egui::Id::new("resize_test_img_picker");
+        let mut picker = Some(ImagePickerState::in_dir(PathBuf::from("/tmp")));
+        assert_window_resizes_cleanly("ImagePicker", &ctx, win_id, &mut |ctx| {
+            let _ = show_image_picker(ctx, win_id, &mut picker);
+        });
+    }
+
+    {
+        let ctx = egui::Context::default();
+        theme::apply_all(&ctx, &ThemeConfig::default(), &AppSettings::default());
+        let mut state = LabDialogState::edit_lab(lab1.clone());
+        assert_window_resizes_cleanly(
+            "LabDialog",
+            &ctx,
+            egui::Id::new("lab_dialog_win"),
+            &mut |ctx| {
+                let _ = show_lab_dialog(ctx, &mut state, &[], true, &[]);
+            },
+        );
+    }
+
+    {
+        let ctx = egui::Context::default();
+        theme::apply_all(&ctx, &ThemeConfig::default(), &AppSettings::default());
+        let mut state = LabDialogState::edit_lab(lab1.clone());
+        state.folder_picker = Some(FolderPickerState::new(
+            PathBuf::from("/tmp"),
+            FolderPickerTarget::LabRoot,
+        ));
+        assert_window_resizes_cleanly(
+            "FolderPicker",
+            &ctx,
+            egui::Id::new("folder_picker_modal"),
+            &mut |ctx| {
+                let _ = show_lab_dialog(ctx, &mut state, &[], true, &[]);
+            },
+        );
+    }
+
+    {
+        let ctx = egui::Context::default();
+        theme::apply_all(&ctx, &ThemeConfig::default(), &AppSettings::default());
+        let mut state = AddAgentDialogState::new(lab1.id);
+        assert_window_resizes_cleanly(
+            "AddAgentDialog",
+            &ctx,
+            egui::Id::new("add_agent_dialog"),
+            &mut |ctx| {
+                let _ = show_add_agent_dialog(ctx, &mut state, &labs, &[], &[], &[]);
+            },
+        );
+    }
+
+    {
+        let ctx = egui::Context::default();
+        theme::apply_all(&ctx, &ThemeConfig::default(), &AppSettings::default());
+        let mut state = ConnectLabsDialogState::new(&labs);
+        assert_window_resizes_cleanly(
+            "ConnectLabsDialog",
+            &ctx,
+            egui::Id::new("connect_labs_dialog"),
+            &mut |ctx| {
+                let _ = show_connect_labs_dialog(ctx, &mut state, &labs, &[], &[], &[]);
+            },
+        );
+    }
+
+    {
+        let ctx = egui::Context::default();
+        theme::apply_all(&ctx, &ThemeConfig::default(), &AppSettings::default());
+        let mut canvas_labs = vec![Lab::new(
+            "CanvasLab",
+            PathBuf::from("/tmp/c"),
+            [240.0, 200.0],
+        )];
+        canvas_labs[0].canvas_size = [520.0, 420.0];
+        let mut camera = CanvasCamera {
+            pan: egui::Vec2::ZERO,
+            zoom: 1.0,
+        };
+        let mut interaction = CanvasInteraction::default();
+        let sim = WorldSim::default();
+        let statuses = HashMap::new();
+        let mut time = 0.0_f64;
+
+        let mut step_canvas = |events: Vec<egui::Event>| -> egui::Rect {
+            time += 0.016;
+            let raw_input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1600.0, 1000.0),
+                )),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(raw_input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = show_world_canvas(
+                        ui,
+                        &mut camera,
+                        &mut interaction,
+                        &mut canvas_labs,
+                        &[],
+                        &statuses,
+                        &[],
+                        &[],
+                        &[],
+                        &sim,
+                        &[],
+                        CanvasTelemetry::default(),
+                    );
+                });
+            });
+            let viewport = interaction.last_viewport.expect("viewport");
+            let l = &canvas_labs[0];
+            let min =
+                camera.world_to_screen(viewport, egui::pos2(l.canvas_pos[0], l.canvas_pos[1]));
+            let max = camera.world_to_screen(
+                viewport,
+                egui::pos2(
+                    l.canvas_pos[0] + l.canvas_size[0],
+                    l.canvas_pos[1] + l.canvas_size[1],
+                ),
+            );
+            egui::Rect::from_min_max(min, max)
+        };
+
+        let mut cur = step_canvas(vec![]);
+
+        let canvas_cases: [(&str, fn(egui::Rect) -> egui::Pos2, egui::Vec2, [bool; 4]); 8] = [
+            (
+                "W",
+                |r| egui::pos2(r.left() + 2.0, r.center().y),
+                egui::vec2(-60.0, 0.0),
+                [true, false, false, false],
+            ),
+            (
+                "E",
+                |r| egui::pos2(r.right() - 2.0, r.center().y),
+                egui::vec2(60.0, 0.0),
+                [false, true, false, false],
+            ),
+            (
+                "N",
+                |r| egui::pos2(r.center().x, r.top() + 2.0),
+                egui::vec2(0.0, -50.0),
+                [false, false, true, false],
+            ),
+            (
+                "S",
+                |r| egui::pos2(r.center().x, r.bottom() - 2.0),
+                egui::vec2(0.0, 50.0),
+                [false, false, false, true],
+            ),
+            (
+                "NW",
+                |r| egui::pos2(r.left() + 2.0, r.top() + 2.0),
+                egui::vec2(-40.0, -40.0),
+                [true, false, true, false],
+            ),
+            (
+                "NE",
+                |r| egui::pos2(r.right() - 2.0, r.top() + 2.0),
+                egui::vec2(40.0, -40.0),
+                [false, true, true, false],
+            ),
+            (
+                "SW",
+                |r| egui::pos2(r.left() + 2.0, r.bottom() - 2.0),
+                egui::vec2(-40.0, 40.0),
+                [true, false, false, true],
+            ),
+            (
+                "SE",
+                |r| egui::pos2(r.right() - 2.0, r.bottom() - 2.0),
+                egui::vec2(40.0, 40.0),
+                [false, true, false, true],
+            ),
+        ];
+
+        for (name, anchor_fn, delta, expected) in canvas_cases {
+            let before = cur;
+            let from = anchor_fn(before);
+            let to = from + delta;
+            let _ = step_canvas(vec![egui::Event::PointerMoved(from)]);
+            let _ = step_canvas(vec![egui::Event::PointerButton {
+                pos: from,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+            let _ = step_canvas(vec![egui::Event::PointerMoved(to)]);
+            let _ = step_canvas(vec![egui::Event::PointerButton {
+                pos: to,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+            let after = step_canvas(vec![]);
+            cur = after;
+            let edges = [
+                ("left", after.left() - before.left(), delta.x, expected[0]),
+                (
+                    "right",
+                    after.right() - before.right(),
+                    delta.x,
+                    expected[1],
+                ),
+                ("top", after.top() - before.top(), delta.y, expected[2]),
+                (
+                    "bottom",
+                    after.bottom() - before.bottom(),
+                    delta.y,
+                    expected[3],
+                ),
+            ];
+            for (ename, actual, exp_d, should_move) in edges {
+                if should_move {
+                    assert!(
+                        (actual - exp_d).abs() < 4.0,
+                        "Canvas Lab [{name}]: {ename} expected ~{exp_d:.1}, got {actual:.1}"
+                    );
+                } else {
+                    assert!(
+                        actual.abs() < 1.5,
+                        "Canvas Lab [{name}]: {ename} should stay put, moved {actual:.1}"
+                    );
+                }
+            }
+        }
+    }
+}

@@ -181,6 +181,7 @@ pub fn show_image_picker(
         .min_width(280.0)
         .min_height(220.0)
         .show(ctx, |ui| {
+            ui.set_min_size(ui.available_size());
             ui.horizontal(|ui| {
                 if ui.button("Home").clicked() {
                     picker.current_dir = home_dir();

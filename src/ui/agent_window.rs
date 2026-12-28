@@ -218,6 +218,7 @@ pub fn show_agent_window(
         .min_height(400.0)
         .resizable(true)
         .show(ctx, |ui| {
+            ui.set_min_size(ui.available_size());
             // 1. Dossier Header Strip
             show_dossier_header(ui, agent, lab_name, &role_name, status, &mut actions);
 

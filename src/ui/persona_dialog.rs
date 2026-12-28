@@ -1,8 +1,6 @@
 use eframe::egui::{self, RichText, Stroke};
 
-use crate::model::{
-    find_preset_by_id, presets_for_kind, AgentConfig, BehaviorPreset, PresetKind,
-};
+use crate::model::{find_preset_by_id, presets_for_kind, AgentConfig, BehaviorPreset, PresetKind};
 use crate::ui::theme;
 
 #[derive(Debug, Clone)]
@@ -236,6 +234,7 @@ pub fn show_persona_dialog(
         .default_size([660.0, 470.0])
         .min_size([520.0, 380.0])
         .show(ctx, |ui| {
+            ui.set_min_size(ui.available_size());
             // Top tab strip + New button
             ui.horizontal(|ui| {
                 if ui

@@ -151,6 +151,7 @@ pub fn show_profile_dialog(
         .default_size([720.0, 640.0])
         .min_size([560.0, 420.0])
         .show(ctx, |ui| {
+            ui.set_min_size(ui.available_size());
             if state.editing.is_none() {
                 if let Some(first) = capabilities.profiles.first() {
                     state.edit(first.clone(), false);
