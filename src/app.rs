@@ -928,6 +928,7 @@ impl eframe::App for AgentLabApp {
                             workflow_id: wf_id,
                             initial_input: String::new(),
                             trigger_source: "Manual".to_string(),
+                            origin_depth: 0,
                         });
                     }
                     SidebarAction::EditWorkflow(wf_id) => {
@@ -1552,6 +1553,7 @@ impl eframe::App for AgentLabApp {
                             workflow_id,
                             initial_input,
                             trigger_source: "Manual".to_string(),
+                            origin_depth: 0,
                         });
                     }
                     WorkflowPanelAction::ToggleWorkflowEnabled {

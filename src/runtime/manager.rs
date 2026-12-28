@@ -61,6 +61,7 @@ pub enum RuntimeCommand {
         workflow_id: Uuid,
         initial_input: String,
         trigger_source: String,
+        origin_depth: u8,
     },
     SetSchedulerEnabled(bool),
     SetSessionPolicy(SessionPolicy),
@@ -787,6 +788,7 @@ pub fn spawn_runtime_with_profile_root(
                             workflow_id,
                             initial_input,
                             trigger_source,
+                            origin_depth,
                         } => {
                             let workflows = store.load_all_workflows().unwrap_or_default();
                             if let Some(wf) = workflows.into_iter().find(|w| w.id == workflow_id) {
@@ -800,10 +802,11 @@ pub fn spawn_runtime_with_profile_root(
                                 let tx_clone = event_tx.clone();
                                 tokio::spawn(async move {
                                     let _guard = guard;
-                                    execute_workflow(
+                                    crate::runtime::scheduler::execute_workflow_with_depth(
                                         wf,
                                         initial_input,
                                         trigger_source,
+                                        origin_depth,
                                         s_clone,
                                         r_clone,
                                         tx_clone,

@@ -83,6 +83,7 @@ pub enum Effect {
     TriggerWorkflow {
         workflow_id: Uuid,
         input: String,
+        origin_depth: u8,
     },
     SchedulerChanged(bool),
     ThemeChanged,
@@ -410,6 +411,8 @@ fn run(
                 action,
                 OverseerAction::SendTask { .. }
                     | OverseerAction::EditAgent { .. }
+                    | OverseerAction::CreateWorkflow { .. }
+                    | OverseerAction::TriggerWorkflow { .. }
                     | OverseerAction::Remember { .. }
                     | OverseerAction::ForgetMemory { .. }
                     | OverseerAction::ReplaceMemory { .. }
@@ -417,7 +420,8 @@ fn run(
             ) {
                 return Err(
                     "outside a Lab Overseer's scope (allowed: SendTask, EditAgent, \
-                            Remember, ForgetMemory, ReplaceMemory, ReportToOverseer)"
+                            CreateWorkflow, TriggerWorkflow, Remember, ForgetMemory, \
+                            ReplaceMemory, ReportToOverseer)"
                         .to_string(),
                 );
             }
@@ -872,7 +876,17 @@ fn run(
             enabled,
         } => {
             let mut wf = Workflow::new(non_empty(name, "name")?);
-            if let Some(l) = lab {
+            if actor.kind == AgentKind::LabOverseer {
+                if let Some(l) = lab {
+                    let li = standard_lab_idx(world, l)?;
+                    if world.labs[li].id != actor.lab_id {
+                        return Err(
+                            "a Lab Overseer may only create workflows in its own Lab".to_string()
+                        );
+                    }
+                }
+                wf.lab_id = Some(actor.lab_id);
+            } else if let Some(l) = lab {
                 let li = standard_lab_idx(world, l)?;
                 wf.lab_id = Some(world.labs[li].id);
             }
@@ -893,6 +907,12 @@ fn run(
                         i + 1
                     ));
                 }
+                if actor.kind == AgentKind::LabOverseer && agent.lab_id != actor.lab_id {
+                    return Err(format!(
+                        "step {}: a Lab Overseer may only use workers in its own Lab",
+                        i + 1
+                    ));
+                }
                 wf.steps
                     .push(WorkflowStep::new(i, agent.id, step.prompt.clone()));
             }
@@ -910,11 +930,48 @@ fn run(
                 "workflow",
                 workflow,
             )?;
+            let wf = &world.workflows[wi];
+            let origin_depth = if actor.kind == AgentKind::LabOverseer {
+                if wf.lab_id != Some(actor.lab_id) {
+                    return Err(
+                        "a Lab Overseer may only trigger workflows in its own Lab".to_string()
+                    );
+                }
+                if wf.steps.is_empty() {
+                    return Err("workflow has no steps".to_string());
+                }
+                for (i, step) in wf.steps.iter().enumerate() {
+                    let valid = world.agents.iter().any(|a| {
+                        a.id == step.agent_id
+                            && a.kind == AgentKind::Worker
+                            && a.lab_id == actor.lab_id
+                    });
+                    if !valid {
+                        return Err(format!(
+                            "step {}: a Lab Overseer may only trigger workflows whose steps are all workers in its own Lab",
+                            i + 1
+                        ));
+                    }
+                }
+                let depth = guard.depth(actor.id).saturating_add(1);
+                let max_depth = guard.max_depth();
+                if depth > max_depth {
+                    return Err(format!("dispatch chain too deep (max {max_depth})"));
+                }
+                if !guard.can_send(actor.id, now) {
+                    return Err("rate limit reached (tasks per minute); wait".to_string());
+                }
+                guard.record_send(actor.id, now);
+                depth
+            } else {
+                0
+            };
             Ok(Step::Applied(
-                format!("started workflow \"{}\"", world.workflows[wi].name),
+                format!("started workflow \"{}\"", wf.name),
                 vec![Effect::TriggerWorkflow {
-                    workflow_id: world.workflows[wi].id,
+                    workflow_id: wf.id,
                     input: input.clone().unwrap_or_default(),
+                    origin_depth,
                 }],
             ))
         }

@@ -434,8 +434,18 @@ impl AgentLabApp {
                     agent_id,
                     prompt,
                     workflow_name,
+                    origin_depth,
                     ..
                 } => {
+                    if origin_depth > 0 {
+                        self.dispatch_guard.set_origin(
+                            agent_id,
+                            crate::overseer::guard::TaskOrigin {
+                                sender: None,
+                                depth: origin_depth,
+                            },
+                        );
+                    }
                     let msg = ChatMessage::new(
                         agent_id,
                         MessageRole::WorkflowHandoff,

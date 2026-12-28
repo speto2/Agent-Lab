@@ -1021,6 +1021,7 @@ fn overlapping_triggers_of_one_workflow_do_not_run_twice() {
             workflow_id: wf.id,
             initial_input: String::new(),
             trigger_source: "test".into(),
+            origin_depth: 0,
         })
     };
     // Waits for the next finished run and returns every run id seen so far.
@@ -1374,6 +1375,7 @@ fn runtime_resets_stale_session_skips_raw_prompt_and_resets_workflows() {
         workflow_id: wf.id,
         initial_input: String::new(),
         trigger_source: "test".into(),
+        origin_depth: 0,
     });
     let mut saw_wf_reset = false;
     let deadline = std::time::Instant::now() + Duration::from_secs(10);

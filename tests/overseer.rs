@@ -128,14 +128,29 @@ fn env_snapshot_lists_labs_agents_links_workflows_and_settings() {
 
 #[test]
 fn lab_snapshot_shows_only_its_own_lab_with_worker_status_and_last_message() {
-    let w = world();
+    let mut w = world();
     let backend = w.labs[1].id;
+    let frontend = w.labs[2].id;
+    let mut fe_wf = Workflow::new("FrontendDeploy");
+    fe_wf.lab_id = Some(frontend);
+    let global_wf = Workflow::new("GlobalCleanup");
+    w.workflows.push(fe_wf);
+    w.workflows.push(global_wf);
+
     let s = build_lab_snapshot(backend, &w.input());
     assert!(s.contains("Backend"));
     assert!(s.contains("Builder"));
     assert!(s.contains("Thinking"));
     assert!(s.contains("Refactored the parser module"));
-    for other in ["Frontend", "Designer", "Command Lab", "Nightly"] {
+    assert!(s.contains("Workflows:"));
+    assert!(s.contains("Nightly"));
+    for other in [
+        "Frontend",
+        "Designer",
+        "Command Lab",
+        "FrontendDeploy",
+        "GlobalCleanup",
+    ] {
         assert!(!s.contains(other), "LO snapshot leaks {other:?}:\n{s}");
     }
 }
@@ -1958,4 +1973,268 @@ fn rejected_first_send_task_does_not_block_valid_second_to_same_worker() {
     assert_eq!(lo_report.results.len(), 2);
     assert!(rejected(&lo_report.results[0].1));
     assert!(matches!(lo_report.results[1].1, ActionOutcome::Applied(_)));
+}
+
+#[test]
+fn lab_overseer_can_create_and_trigger_scoped_workflows_and_rejects_out_of_scope() {
+    use agent_lab::model::WorkflowStep;
+    use agent_lab::overseer::guard::{TaskOrigin, MAX_TASKS_PER_MINUTE};
+
+    let mut fx = Fx::new();
+    let eo = fx.eo();
+    let lo = fx.lo("Backend");
+    let backend_id = fx.labs.iter().find(|l| l.name == "Backend").unwrap().id;
+    let frontend_id = fx.labs.iter().find(|l| l.name == "Frontend").unwrap().id;
+    let builder_id = fx.agents.iter().find(|a| a.name == "Builder").unwrap().id;
+    let designer_id = fx.agents.iter().find(|a| a.name == "Designer").unwrap().id;
+
+    let (o, _) = fx.run(
+        lo,
+        r#"{"action":"CreateWorkflow","name":"BackendCheck","steps":[{"agent":"Builder","prompt":"run tests"}]}"#,
+    );
+    assert!(matches!(o, ActionOutcome::Applied(_)), "got {o:?}");
+    let created = fx
+        .workflows
+        .iter()
+        .find(|w| w.name == "BackendCheck")
+        .expect("workflow created");
+    assert_eq!(created.lab_id, Some(backend_id));
+    assert_eq!(created.steps.len(), 1);
+    assert_eq!(created.steps[0].agent_id, builder_id);
+
+    let (o, _) = fx.run(
+        lo,
+        r#"{"action":"CreateWorkflow","name":"BackendExplicit","lab":"Backend","trigger":{"type":"interval","minutes":30},"steps":[{"agent":"Builder","prompt":"lint"}],"enabled":true}"#,
+    );
+    assert!(matches!(o, ActionOutcome::Applied(_)), "got {o:?}");
+
+    let (o, _) = fx.run(
+        lo,
+        r#"{"action":"CreateWorkflow","name":"CrossLab","lab":"Frontend","steps":[{"agent":"Builder","prompt":"x"}]}"#,
+    );
+    assert!(rejected(&o), "other lab must be rejected: {o:?}");
+
+    let (o, _) = fx.run(
+        lo,
+        r#"{"action":"CreateWorkflow","name":"CmdWf","lab":"Command Lab","steps":[{"agent":"Builder","prompt":"x"}]}"#,
+    );
+    assert!(rejected(&o), "command lab must be rejected: {o:?}");
+
+    let (o, _) = fx.run(
+        lo,
+        r#"{"action":"CreateWorkflow","name":"ForeignStep","steps":[{"agent":"Designer","prompt":"x"}]}"#,
+    );
+    assert!(
+        rejected(&o),
+        "other lab worker step must be rejected: {o:?}"
+    );
+
+    let (o, _) = fx.run(
+        lo,
+        r#"{"action":"CreateWorkflow","name":"OverseerStep","steps":[{"agent":"Backend Overseer","prompt":"x"}]}"#,
+    );
+    assert!(rejected(&o), "overseer step must be rejected: {o:?}");
+
+    let (o, _) = fx.run(
+        lo,
+        r#"{"action":"CreateWorkflow","name":"EmptySteps","steps":[]}"#,
+    );
+    assert!(rejected(&o), "empty steps must be rejected: {o:?}");
+
+    let (o, _) = fx.run(lo, r#"{"action":"SetScheduler","enabled":true}"#);
+    assert!(rejected(&o), "SetScheduler must remain EO-only: {o:?}");
+
+    let (o, eff) = fx.run(
+        lo,
+        r#"{"action":"TriggerWorkflow","workflow":"BackendCheck","input":"check all"}"#,
+    );
+    assert!(matches!(o, ActionOutcome::Applied(_)), "got {o:?}");
+    assert!(matches!(
+        eff.as_slice(),
+        [Effect::TriggerWorkflow {
+            origin_depth: 1,
+            input,
+            ..
+        }] if input == "check all"
+    ));
+
+    let mut fe_wf = Workflow::new("FrontendFlow");
+    fe_wf.lab_id = Some(frontend_id);
+    fe_wf.steps.push(WorkflowStep::new(0, designer_id, "build"));
+    fx.store.upsert_workflow(&fe_wf).unwrap();
+    fx.workflows.push(fe_wf);
+    let (o, _) = fx.run(
+        lo,
+        r#"{"action":"TriggerWorkflow","workflow":"FrontendFlow"}"#,
+    );
+    assert!(rejected(&o), "other lab workflow must be rejected: {o:?}");
+
+    let mut unassigned_wf = Workflow::new("UnassignedFlow");
+    unassigned_wf
+        .steps
+        .push(WorkflowStep::new(0, builder_id, "build"));
+    fx.store.upsert_workflow(&unassigned_wf).unwrap();
+    fx.workflows.push(unassigned_wf);
+    let (o, _) = fx.run(
+        lo,
+        r#"{"action":"TriggerWorkflow","workflow":"UnassignedFlow"}"#,
+    );
+    assert!(rejected(&o), "unassigned workflow must be rejected: {o:?}");
+
+    let mut edited_wf = Workflow::new("EditedForeignStep");
+    edited_wf.lab_id = Some(backend_id);
+    edited_wf
+        .steps
+        .push(WorkflowStep::new(0, builder_id, "step 1"));
+    edited_wf
+        .steps
+        .push(WorkflowStep::new(1, designer_id, "step 2"));
+    fx.store.upsert_workflow(&edited_wf).unwrap();
+    fx.workflows.push(edited_wf);
+    let (o, _) = fx.run(
+        lo,
+        r#"{"action":"TriggerWorkflow","workflow":"EditedForeignStep"}"#,
+    );
+    assert!(
+        rejected(&o),
+        "own-lab workflow edited with foreign worker must be rejected at trigger time: {o:?}"
+    );
+
+    let mut empty_wf = Workflow::new("EditedEmptySteps");
+    empty_wf.lab_id = Some(backend_id);
+    fx.store.upsert_workflow(&empty_wf).unwrap();
+    fx.workflows.push(empty_wf);
+    let (o, _) = fx.run(
+        lo,
+        r#"{"action":"TriggerWorkflow","workflow":"EditedEmptySteps"}"#,
+    );
+    assert!(rejected(&o), "empty-step workflow must be rejected: {o:?}");
+
+    let mut overseer_step_wf = Workflow::new("EditedOverseerStep");
+    overseer_step_wf.lab_id = Some(backend_id);
+    overseer_step_wf.steps.push(WorkflowStep::new(0, lo, "bad"));
+    fx.store.upsert_workflow(&overseer_step_wf).unwrap();
+    fx.workflows.push(overseer_step_wf);
+    let (o, _) = fx.run(
+        lo,
+        r#"{"action":"TriggerWorkflow","workflow":"EditedOverseerStep"}"#,
+    );
+    assert!(
+        rejected(&o),
+        "workflow with overseer step must be rejected at trigger time: {o:?}"
+    );
+
+    let max_d = fx.guard.max_depth();
+    fx.guard.set_origin(
+        lo,
+        TaskOrigin {
+            sender: None,
+            depth: max_d,
+        },
+    );
+    let (o, _) = fx.run(
+        lo,
+        r#"{"action":"TriggerWorkflow","workflow":"BackendCheck"}"#,
+    );
+    assert!(
+        rejected(&o),
+        "depth limit must reject TriggerWorkflow: {o:?}"
+    );
+
+    fx.guard.set_origin(
+        lo,
+        TaskOrigin {
+            sender: None,
+            depth: 0,
+        },
+    );
+    let mut succeeded = 0usize;
+    let mut rate_rejected = false;
+    for _ in 0..=MAX_TASKS_PER_MINUTE {
+        let (o, _) = fx.run(
+            lo,
+            r#"{"action":"TriggerWorkflow","workflow":"BackendCheck"}"#,
+        );
+        if matches!(o, ActionOutcome::Applied(_)) {
+            succeeded += 1;
+        } else {
+            rate_rejected = true;
+            break;
+        }
+    }
+    assert!(succeeded < MAX_TASKS_PER_MINUTE && rate_rejected);
+
+    let (o, eff) = fx.run(
+        eo,
+        r#"{"action":"TriggerWorkflow","workflow":"UnassignedFlow"}"#,
+    );
+    assert!(
+        matches!(o, ActionOutcome::Applied(_)),
+        "EO unchanged: {o:?}"
+    );
+    assert!(matches!(
+        eff.as_slice(),
+        [Effect::TriggerWorkflow {
+            origin_depth: 0,
+            ..
+        }]
+    ));
+}
+
+#[tokio::test]
+async fn workflow_step_execution_propagates_origin_depth_to_events() {
+    use agent_lab::model::WorkflowStep;
+    use agent_lab::runtime::protocol::{RuntimeEvent, TurnOutcome, TurnRequest};
+    use agent_lab::runtime::scheduler::{execute_workflow_with_depth, StepExecutor};
+    use std::sync::Arc;
+    use tokio::sync::mpsc;
+
+    struct DummyExec;
+    impl StepExecutor for DummyExec {
+        fn execute_step(
+            &self,
+            _req: TurnRequest,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<TurnOutcome, String>> + Send>>
+        {
+            Box::pin(async {
+                Ok(TurnOutcome {
+                    final_text: "done".to_string(),
+                    session_id: None,
+                    usage: Default::default(),
+                    duration_secs: 0.1,
+                    permission_blocked: None,
+                })
+            })
+        }
+    }
+
+    let fx = Fx::new();
+    let backend_id = fx.labs.iter().find(|l| l.name == "Backend").unwrap().id;
+    let builder_id = fx.agents.iter().find(|a| a.name == "Builder").unwrap().id;
+    let mut wf = Workflow::new("DepthFlow");
+    wf.lab_id = Some(backend_id);
+    wf.steps.push(WorkflowStep::new(0, builder_id, "step 1"));
+    wf.steps.push(WorkflowStep::new(1, builder_id, "step 2"));
+    fx.store.upsert_workflow(&wf).unwrap();
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let run = execute_workflow_with_depth(
+        wf,
+        String::new(),
+        "Overseer".to_string(),
+        4,
+        fx.store.clone(),
+        Arc::new(DummyExec),
+        tx,
+    )
+    .await;
+    assert_eq!(run.step_runs.len(), 2);
+
+    let mut depths = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        if let RuntimeEvent::WorkflowTriggeredMessage { origin_depth, .. } = ev {
+            depths.push(origin_depth);
+        }
+    }
+    assert_eq!(depths, vec![4, 4]);
 }

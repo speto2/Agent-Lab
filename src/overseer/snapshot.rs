@@ -296,7 +296,7 @@ pub fn build_env_snapshot(input: &SnapshotInput<'_>) -> String {
     cap_snapshot(out)
 }
 
-/// One-Lab snapshot for that Lab's Lab Overseer: no other Labs, links or workflows.
+/// One-Lab snapshot for that Lab's Lab Overseer: its Lab, agents, workflows, and memory.
 /// Memory is emitted before the agent list so `cap_snapshot` never truncates it.
 pub fn build_lab_snapshot(lab_id: Uuid, input: &SnapshotInput<'_>) -> String {
     let mut out = String::new();
@@ -320,6 +320,26 @@ pub fn build_lab_snapshot(lab_id: Uuid, input: &SnapshotInput<'_>) -> String {
     out.push_str("Agents:\n");
     for a in input.agents.iter().filter(|a| a.lab_id == lab_id) {
         write_agent(&mut out, input, a, !a.is_overseer());
+    }
+    out.push_str("Workflows:\n");
+    let mut any_wf = false;
+    for wf in input.workflows.iter().filter(|w| w.lab_id == Some(lab_id)) {
+        any_wf = true;
+        let _ = writeln!(
+            out,
+            "  - {} id={} enabled={} trigger={} steps={} last_run={}",
+            wf.name,
+            wf.id,
+            wf.enabled,
+            wf.trigger.label(),
+            wf.steps.len(),
+            wf.last_run_at
+                .map(|t| t.with_timezone(&Local).to_rfc3339())
+                .unwrap_or_else(|| "never".to_string())
+        );
+    }
+    if !any_wf {
+        out.push_str("  (none)\n");
     }
     write_custom_presets(&mut out, input.custom_presets);
     cap_snapshot(out)

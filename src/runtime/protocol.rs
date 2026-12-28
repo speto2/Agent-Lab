@@ -221,6 +221,7 @@ pub enum RuntimeEvent {
         turn_id: TurnId,
         prompt: String,
         workflow_name: String,
+        origin_depth: u8,
     },
     LabGitStatusesUpdated(HashMap<Uuid, LabGitStatus>),
     /// Slash commands and skills available to an agent, from its stream's
