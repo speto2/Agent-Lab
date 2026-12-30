@@ -10,6 +10,7 @@ use crate::runtime::browser::{
     agy_register_command_display, chrome_launch_command, default_browser_profile_dir,
 };
 use crate::runtime::hermes::is_hermes_provider_name;
+use crate::runtime::hermes_server::server_endpoint;
 use crate::ui::theme::{self, AppSettings, ThemeConfig, TypographyConfig, UiDensity};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -638,6 +639,31 @@ fn show_hermes_section(
     ui.label(
         RichText::new(
             "The model server that Hermes agents use. Hermes keeps its address and API key; Agent Lab never reads them. If the address starts with http://, prompts and code travel unencrypted.",
+        )
+        .size(hint_size)
+        .color(pal.text_muted),
+    );
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        ui.label("Server Address");
+        let address = egui::TextEdit::singleline(&mut settings.hermes_server)
+            .desired_width(220.0)
+            .hint_text("http://192.168.1.10:8080");
+        *app_changed |= ui.add(address).changed();
+    });
+    let address = settings.hermes_server.trim();
+    if !address.is_empty() && server_endpoint(address).is_none() {
+        ui.label(
+            RichText::new(
+                "Enter an address like http://192.168.1.10:8080, without a user name. https is not supported here.",
+            )
+            .size(hint_size)
+            .color(pal.color_warn),
+        );
+    }
+    ui.label(
+        RichText::new(
+            "Optional. Agent Lab only asks this address whether a model is loaded, without a key. Leave it empty and chats cannot show that a model is loading or that the server is off.",
         )
         .size(hint_size)
         .color(pal.text_muted),

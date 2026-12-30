@@ -21,6 +21,7 @@ use crate::model::{
     Provider, ToolCallRecord, Workflow, WorkflowRun,
 };
 use crate::runtime::cdp::{self, BrowserConnectionStatus, BrowserTarget};
+use crate::runtime::hermes::is_hermes_provider_name;
 use crate::runtime::scheduler::compute_next_run;
 use crate::runtime::slash::{builtin_slash_commands, slash_invocation, SlashCatalog};
 use crate::runtime::terminal::TerminalSession;
@@ -1504,6 +1505,8 @@ impl eframe::App for AgentLabApp {
 
         // 8. Add Agent Dialog
         if let Some(mut dialog) = self.add_agent_dialog.take() {
+            dialog.is_hermes_ready =
+                is_hermes_provider_name(self.app_settings.hermes_provider.trim());
             match show_add_agent_dialog(
                 ctx,
                 &mut dialog,

@@ -6254,6 +6254,15 @@ fn agent_tab_text(agent: &AgentConfig, lab: &Lab, active_tab: AgentTab) -> Strin
 }
 
 fn agent_window_text(agent: &AgentConfig, lab: &Lab, win_state: &mut AgentWindowState) -> String {
+    agent_window_text_with(agent, lab, &AgentStatus::Idle, win_state)
+}
+
+fn agent_window_text_with(
+    agent: &AgentConfig,
+    lab: &Lab,
+    status: &AgentStatus,
+    win_state: &mut AgentWindowState,
+) -> String {
     let ctx = egui::Context::default();
     let stats = AgentUsageStats::empty(agent.id);
     let labs = [lab.clone()];
@@ -6262,7 +6271,7 @@ fn agent_window_text(agent: &AgentConfig, lab: &Lab, win_state: &mut AgentWindow
             ctx,
             agent,
             &labs,
-            &AgentStatus::Idle,
+            status,
             &[],
             &[],
             &stats,
@@ -6411,7 +6420,7 @@ fn a_hermes_change_that_ends_the_session_is_announced_before_saving() {
 }
 
 #[test]
-fn hermes_is_not_offered_to_agents_of_other_providers() {
+fn hermes_is_offered_for_new_workers_but_not_for_overseers_or_other_agents() {
     use agent_lab::ui::lab_dialog::{
         show_add_agent_dialog, show_lab_dialog, AddAgentDialogState, LabDialogState,
     };
@@ -6425,7 +6434,8 @@ fn hermes_is_not_offered_to_agents_of_other_providers() {
     })
     .join("\n");
     assert!(add_texts.contains("Claude Code"), "{add_texts}");
-    assert!(!add_texts.contains("Hermes"), "{add_texts}");
+    assert!(add_texts.contains("Hermes Agent (hermes)"), "{add_texts}");
+    assert!(!add_texts.contains("Hermes profile"), "{add_texts}");
 
     let ctx = egui::Context::default();
     let mut new_lab = LabDialogState::new_lab([0.0, 0.0], PathBuf::from("/tmp"));
@@ -6440,4 +6450,191 @@ fn hermes_is_not_offered_to_agents_of_other_providers() {
     let config = agent_tab_text(&agent, &lab, AgentTab::Config);
     assert!(config.contains("Antigravity (agy)"), "{config}");
     assert!(!config.contains("Hermes"), "{config}");
+}
+
+#[test]
+fn switching_a_new_agent_to_hermes_sets_its_defaults_and_switching_back_drops_them() {
+    use agent_lab::ui::lab_dialog::apply_provider_switch;
+
+    let mut agent = AgentConfig::new(uuid::Uuid::new_v4(), "New", "Engineer", Provider::Claude);
+    agent.model = Some("opus".to_string());
+    agent.permission_mode = PermissionMode::Plan;
+    agent.capability_profile_id = Some("lean".to_string());
+    apply_provider_switch(&mut agent, Provider::Claude, Provider::Hermes);
+    assert_eq!(agent.model.as_deref(), Some("qwen4"));
+    assert_eq!(agent.effort, Some(EffortLevel::Low));
+    assert_eq!(agent.permission_mode, PermissionMode::Bypass);
+    assert_eq!(agent.capability_profile_id, None);
+
+    apply_provider_switch(&mut agent, Provider::Hermes, Provider::Agy);
+    assert_eq!(agent.model, None);
+    assert_eq!(agent.effort, None);
+    assert_eq!(agent.permission_mode, PermissionMode::AcceptEdits);
+
+    agent.permission_mode = PermissionMode::Plan;
+    apply_provider_switch(&mut agent, Provider::Agy, Provider::Claude);
+    assert_eq!(agent.permission_mode, PermissionMode::Plan);
+}
+
+#[test]
+fn a_new_hermes_agent_shows_its_defaults_and_asks_for_a_missing_provider_name() {
+    use agent_lab::runtime::hermes::HERMES_PROVIDER_MISSING;
+    use agent_lab::ui::lab_dialog::{
+        apply_provider_switch, show_add_agent_dialog, AddAgentAction, AddAgentDialogState,
+    };
+
+    let _theme = theme_guard();
+    let lab = Lab::new("Main", PathBuf::from("/tmp"), [0.0, 0.0]);
+    for is_ready in [false, true] {
+        let ctx = egui::Context::default();
+        let mut add = AddAgentDialogState::new(lab.id);
+        add.is_hermes_ready = is_ready;
+        apply_provider_switch(&mut add.agent, Provider::Agy, Provider::Hermes);
+        add.agent.model = Some(" my-model ".to_string());
+        let mut action = None;
+        let mut events: Vec<egui::Event> = Vec::new();
+        let mut frame = |events: &mut Vec<egui::Event>| {
+            let raw_input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1400.0, 1000.0),
+                )),
+                events: std::mem::take(events),
+                ..Default::default()
+            };
+            ctx.run(raw_input, |ctx| {
+                let labs = std::slice::from_ref(&lab);
+                let shown = show_add_agent_dialog(ctx, &mut add, labs, &[], &[], &[]);
+                action = action.take().or(shown);
+            })
+        };
+        let mut texts = Vec::new();
+        let mut create_at = None;
+        for _ in 0..12 {
+            let out = frame(&mut events);
+            texts.extend(rendered_texts(&out.shapes));
+            create_at = text_position(&out.shapes, "Create Agent").or(create_at);
+            let window = ctx.memory(|m| m.area_rect(egui::Id::new("add_agent_dialog")));
+            events = vec![
+                egui::Event::PointerMoved(window.unwrap().center()),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, -200.0),
+                    modifiers: egui::Modifiers::default(),
+                },
+            ];
+        }
+        let texts = texts.join("\n");
+        for expected in [
+            "Custom Model ID:",
+            "my-model",
+            "Low",
+            "Bypass",
+            "--yolo",
+            "share one Hermes profile",
+        ] {
+            assert!(texts.contains(expected), "{expected}: {texts}");
+        }
+        assert!(!texts.contains("Capabilities:"), "{texts}");
+        assert_eq!(texts.contains(HERMES_PROVIDER_MISSING), !is_ready);
+
+        let pos = create_at.expect("the Create Agent button was never shown");
+        for pressed in [true, false] {
+            events = vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ];
+            frame(&mut events);
+        }
+        let Some(AddAgentAction::Create(created)) = action else {
+            panic!("no agent was created");
+        };
+        assert_eq!(created.provider, Provider::Hermes);
+        assert_eq!(created.model.as_deref(), Some("my-model"));
+    }
+}
+
+fn text_position(shapes: &[egui::epaint::ClippedShape], wanted: &str) -> Option<egui::Pos2> {
+    fn find(shape: &egui::Shape, wanted: &str) -> Option<egui::Pos2> {
+        match shape {
+            egui::Shape::Text(t) if t.galley.text() == wanted => {
+                Some(t.pos + t.galley.size() / 2.0)
+            }
+            egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| find(s, wanted)),
+            _ => None,
+        }
+    }
+    shapes
+        .iter()
+        .filter_map(|s| find(&s.shape, wanted).filter(|pos| s.clip_rect.contains(*pos)))
+        .next_back()
+}
+
+#[test]
+fn the_chat_of_a_waiting_agent_says_what_it_waits_for() {
+    let _theme = theme_guard();
+    let lab = Lab::new("Main", PathBuf::from("/tmp"), [0.0, 0.0]);
+    let agent = AgentConfig::new(lab.id, "Hera", "Engineer", Provider::Hermes);
+    let waiting = AgentStatus::Waiting {
+        model: "qwen4".to_string(),
+        place: 2,
+        after_lost_turn: false,
+    };
+    let loading = AgentStatus::Loading {
+        model: "qwen4".to_string(),
+    };
+    for (status, note) in [
+        (waiting, "Waiting for qwen4, number 2 in the queue."),
+        (loading, "Loading qwen4, can take up to 3 minutes."),
+    ] {
+        let mut win_state = AgentWindowState::default();
+        let text = agent_window_text_with(&agent, &lab, &status, &mut win_state);
+        assert!(text.contains(note), "{text}");
+    }
+}
+
+#[test]
+fn the_hermes_server_address_is_optional_and_a_bad_one_is_named() {
+    let _theme = theme_guard();
+    const PROBLEM: &str = "https is not supported here";
+    for (address, is_bad) in [
+        ("", false),
+        ("http://192.168.1.10:8080/v1", false),
+        ("https://models.home", true),
+    ] {
+        let mut app_cfg = AppSettings {
+            hermes_server: address.to_string(),
+            ..AppSettings::default()
+        };
+        let mut theme_cfg = ThemeConfig::default();
+        let mut panel_state = SettingsPanelState {
+            tab: SettingsTab::Workspace,
+            ..Default::default()
+        };
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 4000.0),
+            )),
+            ..Default::default()
+        };
+        let out = egui::Context::default().run(raw_input, |ctx| {
+            let _ = show_settings_panel(
+                ctx,
+                &mut panel_state,
+                &mut theme_cfg,
+                &mut app_cfg,
+                true,
+                true,
+            );
+        });
+        let text = rendered_texts(&out.shapes).join("\n");
+        assert!(text.contains("Server Address"), "{text}");
+        assert_eq!(text.contains(PROBLEM), is_bad, "{address}: {text}");
+    }
 }

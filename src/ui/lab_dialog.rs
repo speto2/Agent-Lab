@@ -8,6 +8,7 @@ use crate::model::{
     DEFAULT_OVERSEER_PERSONALITY_ID, DEFAULT_OVERSEER_ROLE_ID,
 };
 use crate::sim::derive_effective_conduits;
+use crate::ui::agent_window::hermes::{self, HERMES_MODELS};
 use crate::ui::image_picker::{self, ImagePickerState};
 use crate::ui::{avatar_editor, persona_dialog, profile_dialog, theme};
 
@@ -555,6 +556,7 @@ pub fn show_lab_dialog(
 pub struct AddAgentDialogState {
     pub agent: AgentConfig,
     pub avatar_picker: Option<ImagePickerState>,
+    pub is_hermes_ready: bool,
 }
 
 impl AddAgentDialogState {
@@ -565,13 +567,22 @@ impl AddAgentDialogState {
         Self {
             agent,
             avatar_picker: None,
+            is_hermes_ready: false,
         }
     }
 }
 
 pub fn apply_provider_switch(agent: &mut AgentConfig, prev: Provider, next: Provider) {
+    let defaults = AgentConfig::new(agent.lab_id, "", "", next);
     agent.provider = next;
-    agent.model = None;
+    agent.model = defaults.model;
+    if [prev, next].contains(&Provider::Hermes) {
+        agent.effort = defaults.effort;
+        agent.permission_mode = defaults.permission_mode;
+    }
+    if next == Provider::Hermes {
+        agent.capability_profile_id = None;
+    }
     let (prev_color, prev_shape) = prev.default_avatar();
     let (next_color, next_shape) = next.default_avatar();
     if agent.avatar_color == prev_color {
@@ -665,38 +676,31 @@ pub fn show_add_agent_dialog(
 
                             ui.label("CLI Backend:");
                             let prev_provider = state.agent.provider;
-                            ui.horizontal(|ui| {
-                                if ui
-                                    .selectable_value(
-                                        &mut state.agent.provider,
-                                        Provider::Agy,
-                                        "Antigravity (agy)",
-                                    )
-                                    .changed()
-                                {
-                                    apply_provider_switch(
-                                        &mut state.agent,
-                                        prev_provider,
-                                        Provider::Agy,
-                                    );
-                                }
-                                if ui
-                                    .selectable_value(
-                                        &mut state.agent.provider,
-                                        Provider::Claude,
-                                        "Claude Code",
-                                    )
-                                    .changed()
-                                {
-                                    apply_provider_switch(
-                                        &mut state.agent,
-                                        prev_provider,
-                                        Provider::Claude,
-                                    );
+                            ui.horizontal_wrapped(|ui| {
+                                for (provider, label) in [
+                                    (Provider::Agy, "Antigravity (agy)"),
+                                    (Provider::Claude, "Claude Code"),
+                                    (Provider::Hermes, Provider::Hermes.label()),
+                                ] {
+                                    if ui
+                                        .selectable_value(
+                                            &mut state.agent.provider,
+                                            provider,
+                                            label,
+                                        )
+                                        .changed()
+                                    {
+                                        apply_provider_switch(
+                                            &mut state.agent,
+                                            prev_provider,
+                                            provider,
+                                        );
+                                    }
                                 }
                             });
                             ui.end_row();
 
+                            let is_hermes = state.agent.provider == Provider::Hermes;
                             ui.label("Model:");
                             let sel = state
                                 .agent
@@ -707,12 +711,13 @@ pub fn show_add_agent_dialog(
                             egui::ComboBox::from_id_salt("add_agent_model")
                                 .selected_text(sel)
                                 .show_ui(ui, |ui| {
-                                    if ui
-                                        .selectable_label(
-                                            state.agent.model.is_none(),
-                                            "CLI Default",
-                                        )
-                                        .clicked()
+                                    if !is_hermes
+                                        && ui
+                                            .selectable_label(
+                                                state.agent.model.is_none(),
+                                                "CLI Default",
+                                            )
+                                            .clicked()
                                     {
                                         state.agent.model = None;
                                     }
@@ -738,37 +743,61 @@ pub fn show_add_agent_dialog(
                                                 }
                                             }
                                         }
-                                        Provider::Hermes | Provider::Unsupported => {}
+                                        Provider::Hermes => {
+                                            for (id, label) in HERMES_MODELS {
+                                                let is_s = state.agent.model.as_deref() == Some(id);
+                                                if ui.selectable_label(is_s, label).clicked() {
+                                                    state.agent.model = Some(id.to_string());
+                                                }
+                                            }
+                                        }
+                                        Provider::Unsupported => {}
                                     }
                                 });
                             ui.end_row();
 
-                            ui.label("Capabilities:");
-                            if profile_dialog::show_profile_picker(
-                                ui,
-                                "add_agent_profile",
-                                state.agent.provider,
-                                &mut state.agent.capability_profile_id,
-                                profiles,
-                            ) {
-                                action = Some(AddAgentAction::OpenProfileManager);
+                            if is_hermes {
+                                hermes::show_new_agent_rows(ui, &mut state.agent);
+                            } else {
+                                ui.label("Capabilities:");
+                                if profile_dialog::show_profile_picker(
+                                    ui,
+                                    "add_agent_profile",
+                                    state.agent.provider,
+                                    &mut state.agent.capability_profile_id,
+                                    profiles,
+                                ) {
+                                    action = Some(AddAgentAction::OpenProfileManager);
+                                }
+                                ui.end_row();
                             }
-                            ui.end_row();
 
                             ui.label("Permissions:");
                             ui.vertical(|ui| {
                                 egui::ComboBox::from_id_salt("add_agent_perm")
                                     .selected_text(state.agent.permission_mode.label())
                                     .show_ui(ui, |ui| {
+                                        let provider = state.agent.provider;
                                         for m in PermissionMode::ALL {
+                                            if !m.can_run_on(provider) {
+                                                continue;
+                                            }
                                             ui.selectable_value(
                                                 &mut state.agent.permission_mode,
                                                 m,
                                                 m.label(),
                                             )
-                                            .on_hover_text(m.description());
+                                            .on_hover_text(m.description_for(provider));
                                         }
                                     });
+                                if is_hermes {
+                                    let mode = state.agent.permission_mode;
+                                    ui.label(
+                                        RichText::new(mode.description_for(Provider::Hermes))
+                                            .size(theme::typography().scaled_ui(11.0))
+                                            .color(theme::permission_color(mode)),
+                                    );
+                                }
                                 if let Some(warn) = state
                                     .agent
                                     .permission_mode
@@ -818,6 +847,9 @@ pub fn show_add_agent_dialog(
                             ui.end_row();
                         });
 
+                    if state.agent.provider == Provider::Hermes {
+                        hermes::show_new_agent_notes(ui, state.is_hermes_ready);
+                    }
                     ui.add_space(6.0);
                     ui.label("System Instructions (optional):");
                     ui.add(
@@ -836,7 +868,10 @@ pub fn show_add_agent_dialog(
                             )
                             .clicked()
                         {
-                            action = Some(AddAgentAction::Create(Box::new(state.agent.clone())));
+                            let mut agent = state.agent.clone();
+                            let model = agent.model.as_deref().map(str::trim);
+                            agent.model = model.filter(|m| !m.is_empty()).map(str::to_string);
+                            action = Some(AddAgentAction::Create(Box::new(agent)));
                         }
                         if ui.button("Cancel").clicked() {
                             action = Some(AddAgentAction::Close);

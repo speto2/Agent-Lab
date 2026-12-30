@@ -2,10 +2,14 @@ use eframe::egui::{self, RichText};
 
 use super::config::fresh_session_button;
 use super::AgentWindowAction;
-use crate::model::{AgentConfig, PermissionMode, HERMES_DEFAULT_EFFORT, HERMES_DEFAULT_MODEL};
+use crate::model::{
+    AgentConfig, AgentStatus, EffortLevel, PermissionMode, HERMES_DEFAULT_EFFORT,
+    HERMES_DEFAULT_MODEL,
+};
+use crate::runtime::hermes::HERMES_PROVIDER_MISSING;
 use crate::ui::theme;
 
-pub(super) const HERMES_MODELS: [(&str, &str); 2] = [
+pub(in crate::ui) const HERMES_MODELS: [(&str, &str); 2] = [
     ("qwen4", "qwen4 (131,072 context)"),
     ("glimmer", "glimmer (196,608 context)"),
 ];
@@ -69,6 +73,40 @@ pub(super) fn show_runtime_notes(
 
 pub(super) fn show_browser_note(ui: &mut egui::Ui) {
     note(ui, BROWSER_NOTE, false);
+}
+
+pub(super) fn show_wait_note(ui: &mut egui::Ui, status: &AgentStatus) {
+    if let Some(text) = status.wait_note() {
+        note(ui, &text, true);
+        ui.add_space(4.0);
+    }
+}
+
+pub(in crate::ui) fn show_new_agent_rows(ui: &mut egui::Ui, agent: &mut AgentConfig) {
+    ui.label("Custom Model ID:");
+    ui.text_edit_singleline(agent.model.get_or_insert_default());
+    ui.end_row();
+
+    ui.label("Reasoning Effort:");
+    ui.vertical(|ui| {
+        let effort = agent.effort.get_or_insert(HERMES_DEFAULT_EFFORT);
+        egui::ComboBox::from_id_salt("add_agent_effort")
+            .selected_text(effort.label())
+            .show_ui(ui, |ui| {
+                for e in EffortLevel::ALL {
+                    ui.selectable_value(effort, e, e.label());
+                }
+            });
+        note(ui, EFFORT_NOTE, false);
+    });
+    ui.end_row();
+}
+
+pub(in crate::ui) fn show_new_agent_notes(ui: &mut egui::Ui, is_ready: bool) {
+    if !is_ready {
+        note(ui, HERMES_PROVIDER_MISSING, true);
+    }
+    note(ui, SHARED_PROFILE_NOTE, false);
 }
 
 pub(super) fn show_folder_note(ui: &mut egui::Ui) {

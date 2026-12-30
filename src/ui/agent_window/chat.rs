@@ -3,6 +3,7 @@ use eframe::egui::{self, Color32, CornerRadius, Pos2, RichText, Stroke};
 use uuid::Uuid;
 
 use super::composer::show_command_dock;
+use super::hermes::show_wait_note;
 use super::widgets::{paint_agent_avatar, paint_chevron, paint_hairline, paint_status_dot};
 use super::{AgentWindowAction, AgentWindowState};
 use crate::model::{
@@ -105,6 +106,7 @@ pub(super) fn show_chat_tab(
             });
         ui.add_space(5.0);
     }
+    show_wait_note(ui, status);
 
     let scrolled_up_id = ui.id().with(("chat_scrolled_up", agent.id));
     let jump_req_id = ui.id().with(("chat_jump_bottom", agent.id));
