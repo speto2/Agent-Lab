@@ -23,9 +23,23 @@ pub(super) fn show_terminal_tab(
         .unwrap_or_else(|| "New session".to_string());
 
     let Some(term) = terminal else {
-        let program = match agent.provider {
-            Provider::Claude => "claude",
-            Provider::Agy => "agy",
+        let (program, new_session_note) = match agent.provider {
+            Provider::Claude => (
+                "claude",
+                "It starts a new session and binds it to this agent.",
+            ),
+            Provider::Agy => (
+                "agy",
+                "It starts a new conversation. agy cannot report its ID up front, so it is not bound to this agent.",
+            ),
+            Provider::Hermes | Provider::Unsupported => {
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(agent.provider.terminal_blocker().unwrap_or_default())
+                        .color(pal.text_primary),
+                );
+                return;
+            }
         };
         let folder = labs
             .iter()
@@ -56,16 +70,10 @@ pub(super) fn show_terminal_tab(
                     ))
                     .color(pal.text_primary),
                 );
-                let resume_note = match (agent.provider, agent.session_id.is_some()) {
-                    (_, true) => {
-                        "It resumes this agent's current session, so chat and terminal share one conversation."
-                    }
-                    (Provider::Claude, false) => {
-                        "It starts a new session and binds it to this agent."
-                    }
-                    (Provider::Agy, false) => {
-                        "It starts a new conversation. agy cannot report its ID up front, so it is not bound to this agent."
-                    }
+                let resume_note = if agent.session_id.is_some() {
+                    "It resumes this agent's current session, so chat and terminal share one conversation."
+                } else {
+                    new_session_note
                 };
                 ui.label(
                     RichText::new(resume_note)

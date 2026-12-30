@@ -50,6 +50,9 @@ fn status_text(input: &SnapshotInput<'_>, id: Uuid) -> String {
     match input.statuses.get(&id) {
         None | Some(AgentStatus::Idle) => "Idle".to_string(),
         Some(AgentStatus::Thinking) => "Thinking".to_string(),
+        Some(status @ (AgentStatus::Waiting { .. } | AgentStatus::Loading { .. })) => {
+            status.short_text()
+        }
         Some(AgentStatus::RunningTool { tool_name, .. }) => format!("RunningTool({tool_name})"),
         Some(AgentStatus::NeedsApproval { reason, .. }) => {
             format!("NeedsApproval({})", one_line(reason, 80))
@@ -143,7 +146,11 @@ fn write_agent(out: &mut String, input: &SnapshotInput<'_>, a: &AgentConfig, las
         if has_session {
             let stats = input.usage_stats.get(&a.id);
             let tokens = stats.map(|s| s.last_context_tokens).unwrap_or(0);
-            let _ = write!(out, " session={}", format_context_tokens(tokens));
+            if a.provider == crate::model::Provider::Hermes {
+                out.push_str(" session=unknown");
+            } else {
+                let _ = write!(out, " session={}", format_context_tokens(tokens));
+            }
             if let Some(last_active) = stats.and_then(|s| s.last_active) {
                 let secs = Utc::now()
                     .signed_duration_since(last_active)

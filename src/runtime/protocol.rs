@@ -14,6 +14,7 @@ use crate::model::{
 };
 use crate::runtime::browser::{is_browser_mcp_server, BrowserMcp};
 use crate::runtime::cdp::{BrowserConnectionStatus, BrowserTarget};
+use crate::runtime::hermes::HermesLaunch;
 
 /// Runtime-owned session lifecycle and auto-compaction policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,6 +80,7 @@ pub struct TurnRequest {
     pub capability_limits: Option<CapabilityLimits>,
     pub agy_profile_dir: Option<PathBuf>,
     pub task_session: Option<TaskSession>,
+    pub hermes: Option<HermesLaunch>,
 }
 
 impl TurnRequest {
@@ -128,6 +130,7 @@ pub struct TurnOutcome {
 pub enum SessionResetReason {
     Idle { secs: u64 },
     NewTask,
+    SettingsChanged,
 }
 
 #[derive(Debug, Clone)]
@@ -172,6 +175,12 @@ pub enum RuntimeEvent {
         call_id: String,
         ok: bool,
         summary: String,
+    },
+    ToolDenied {
+        agent_id: Uuid,
+        turn_id: TurnId,
+        call_id: String,
+        reason: String,
     },
     SubAgentSpawned {
         agent_id: Uuid,
@@ -240,6 +249,10 @@ pub enum RuntimeEvent {
         agy_found: AgyCapabilityCatalog,
         rule_mentions: Option<BTreeSet<String>>,
     },
+    HermesTurnLost {
+        agent_id: Uuid,
+        turn_id: TurnId,
+    },
     TurnWarning {
         agent_id: Uuid,
         message: String,
@@ -271,6 +284,11 @@ pub enum ParsedStreamItem {
         ok: bool,
         summary: String,
     },
+    ToolDenied {
+        id: String,
+        reason: String,
+    },
+    MissedText(String),
     SubAgents {
         id: String,
         spawns: Vec<SubAgentSpawn>,

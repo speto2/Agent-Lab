@@ -9,12 +9,16 @@ use tokio::time::{interval, timeout, Duration};
 use uuid::Uuid;
 
 use crate::db::Store;
-use crate::model::{AgentStatus, AgentUsageStats, LabGitStatus, Provider, TaskSession};
+use crate::model::{
+    AgentStatus, AgentUsageStats, LabGitStatus, Provider, TaskSession, UNSUPPORTED_PROVIDER,
+};
 use crate::runtime::agy::{
     fetch_agy_mcps, fetch_agy_models, fetch_agy_usage, run_agy_turn_with_root,
 };
 use crate::runtime::capabilities::{default_agy_profile_root, remove_agy_profile_dir};
 use crate::runtime::claude::{fetch_claude_mcps, read_claude_local_stats, run_claude_turn_with};
+use crate::runtime::hermes::run_hermes_turn;
+use crate::runtime::hermes_queue::HermesQueue;
 use crate::runtime::protocol::{
     parse_git_status_porcelain, run_discovery_command, RuntimeEvent, SessionPolicy,
     SessionResetReason, TurnId, TurnOutcome, TurnRequest, TURN_CANCELLED,
@@ -23,6 +27,11 @@ use crate::runtime::protocol::{
 use crate::runtime::scheduler::execute_workflow;
 use crate::runtime::scheduler::{claim_due_workflows, execute_workflow_with_depth, StepExecutor};
 use crate::runtime::turn_slots::TurnSlots;
+
+mod hermes_run;
+mod hermes_sessions;
+use hermes_run::{HermesLimits, HermesPass};
+use hermes_sessions::{hermes_launch, save_hermes_session};
 
 /// Returns `true` when an existing session has been idle at least
 /// `policy.idle_reset_secs` and its last context reached `policy.min_context_tokens`.
@@ -57,6 +66,7 @@ pub enum RuntimeCommand {
         agent_id: Uuid,
         through: TurnId,
     },
+    ReleaseHermesQueue,
     RefreshDiscovery,
     RefreshGitStatuses,
     TriggerWorkflow {
@@ -207,6 +217,7 @@ type CliLauncher = Box<
 >;
 
 fn launch_cli_with_profile_root(agy_profile_root: std::path::PathBuf) -> CliLauncher {
+    let hermes_checked = Arc::new(AtomicBool::new(false));
     Box::new(move |req, events, cancel_rx, cli_started| {
         let root = agy_profile_root.clone();
         match req.agent.provider {
@@ -219,6 +230,22 @@ fn launch_cli_with_profile_root(agy_profile_root: std::path::PathBuf) -> CliLaun
                 cancel_rx,
                 Some(cli_started),
             )),
+            Provider::Hermes => {
+                let checked = hermes_checked.clone();
+                Box::pin(async move {
+                    let program = std::path::Path::new("hermes");
+                    run_hermes_turn(
+                        req,
+                        program,
+                        events,
+                        cancel_rx,
+                        Some(&cli_started),
+                        &checked,
+                    )
+                    .await
+                })
+            }
+            Provider::Unsupported => Box::pin(async { Err(UNSUPPORTED_PROVIDER.to_string()) }),
         }
     })
 }
@@ -229,6 +256,8 @@ struct TurnRunner {
     event_tx: mpsc::UnboundedSender<RuntimeEvent>,
     repaint_ctx: Arc<Mutex<Option<eframe::egui::Context>>>,
     slots: Arc<TurnSlots>,
+    hermes_queue: Arc<HermesQueue>,
+    hermes_limits: HermesLimits,
     terminal_agents: Mutex<HashSet<Uuid>>,
     session_policy: Mutex<SessionPolicy>,
     /// Earliest time another auto-compact attempt may run after a failure/timeout.
@@ -377,9 +406,16 @@ impl TurnRunner {
         cancel_rx: oneshot::Receiver<()>,
         limit: Option<Duration>,
         cli_started: Arc<AtomicBool>,
+        hermes: Option<&HermesPass>,
     ) -> Result<TurnOutcome, String> {
         let (agent_id, turn_id) = (req.agent.id, req.turn_id);
         let mut turn = (self.launch_cli)(req, events, cancel_rx, cli_started);
+        if let Some(pass) = hermes {
+            let ended = self.wait_for_model(&mut turn, pass, (agent_id, turn_id));
+            if let Some(result) = ended.await {
+                return result;
+            }
+        }
         let Some(limit) = limit else {
             return turn.await;
         };
@@ -470,7 +506,7 @@ impl TurnRunner {
     async fn run_alone(
         &self,
         mut req: TurnRequest,
-        cancel_rx: oneshot::Receiver<()>,
+        mut cancel_rx: oneshot::Receiver<()>,
         replaces_running: bool,
         cli_started: Arc<AtomicBool>,
     ) -> Result<TurnOutcome, String> {
@@ -487,9 +523,22 @@ impl TurnRunner {
                         Stop the terminal before sending headless turns."
                 .to_string());
         }
+        if let Some(reason) = req.agent.provider.run_blocker() {
+            return Err(reason.to_string());
+        }
 
         let policy = self.session_policy();
-        self.apply_session_policy(&mut req, policy, replaces_running);
+        let mut hermes_pass = None;
+        let hermes = if req.agent.provider == Provider::Hermes {
+            let launch = hermes_launch(&self.store, &req)?;
+            let pass = self.wait_for_hermes(&req, &launch.model, &mut cancel_rx);
+            hermes_pass = Some(pass.await?);
+            Some(self.start_hermes_turn(&mut req, launch, policy, replaces_running)?)
+        } else {
+            self.apply_session_policy(&mut req, policy, replaces_running);
+            None
+        };
+        let keeps_session = hermes.as_ref().is_none_or(|h| h.keeps_session());
 
         // Bridge child events so each one triggers UI repaint
         let (inner_tx, mut inner_rx) = mpsc::unbounded_channel::<RuntimeEvent>();
@@ -497,10 +546,23 @@ impl TurnRunner {
         let repaint_clone = self.repaint_ctx.clone();
         let store_clone = self.store.clone();
         let slots = self.slots.clone();
+        let hermes_turn = hermes.clone();
+        let first_work = hermes_pass.as_ref().map(|p| p.first_work.clone());
         let forwarder = tokio::spawn(async move {
+            let mut is_turn_lost = false;
             while let Some(ev) = inner_rx.recv().await {
+                is_turn_lost |= matches!(ev, RuntimeEvent::HermesTurnLost { .. });
+                if let (Some(work), RuntimeEvent::StatusChanged { .. }) = (&first_work, &ev) {
+                    work.notify_one();
+                }
                 if let RuntimeEvent::SessionBound { ref session_id, .. } = ev {
-                    slots.save_session(&store_clone, agent_id, turn_id, session_id);
+                    if !keeps_session {
+                        continue;
+                    }
+                    let is_saved = slots.save_session(&store_clone, agent_id, turn_id, session_id);
+                    if let Some(hermes) = hermes_turn.as_ref().filter(|_| is_saved) {
+                        save_hermes_session(&store_clone, agent_id, &hermes.bound(session_id));
+                    }
                 }
                 let _ = ui_tx.send(ev);
                 if let Ok(guard) = repaint_clone.lock() {
@@ -509,6 +571,7 @@ impl TurnRunner {
                     }
                 }
             }
+            is_turn_lost
         });
 
         let timeout_limit = req.timeout_secs.map(Duration::from_secs);
@@ -523,12 +586,22 @@ impl TurnRunner {
                 .then(|| req.clone());
 
         let result = self
-            .run_cli(req, inner_tx, cancel_rx, timeout_limit, cli_started.clone())
+            .run_cli(
+                req,
+                inner_tx,
+                cancel_rx,
+                timeout_limit,
+                cli_started.clone(),
+                hermes_pass.as_ref(),
+            )
             .await;
 
-        let _ = forwarder.await;
+        let is_turn_lost = forwarder.await.unwrap_or(false);
+        if let Some(pass) = hermes_pass {
+            pass.end(is_turn_lost, &self.hermes_limits);
+        }
 
-        let outcome = match result {
+        let mut outcome = match result {
             Ok(outcome) => outcome,
             Err(err) => {
                 if cli_started.load(Ordering::Acquire) {
@@ -538,8 +611,19 @@ impl TurnRunner {
             }
         };
 
-        if let Some(ref sid) = outcome.session_id {
-            self.slots.save_session(&self.store, agent_id, turn_id, sid);
+        if !keeps_session {
+            outcome.session_id = None;
+        }
+        let is_saved = outcome
+            .session_id
+            .as_deref()
+            .is_some_and(|sid| self.slots.save_session(&self.store, agent_id, turn_id, sid));
+        if let Some(hermes) = hermes {
+            let (usage, session) = hermes.completed(&outcome);
+            outcome.usage = usage;
+            if is_saved {
+                save_hermes_session(&self.store, agent_id, &session);
+            }
         }
 
         // Update persistent usage stats
@@ -602,7 +686,7 @@ impl TurnRunner {
         let limit = Some(COMPACT_TIMEOUT);
         let compact_started = Arc::new(AtomicBool::new(false));
         if let Err(e) = self
-            .run_cli(req, throwaway_tx, cancel_rx, limit, compact_started)
+            .run_cli(req, throwaway_tx, cancel_rx, limit, compact_started, None)
             .await
         {
             self.note_compact_failure(agent_id);
@@ -669,6 +753,8 @@ pub fn spawn_runtime_with_profile_root(
                     event_tx: event_tx.clone(),
                     repaint_ctx: repaint_for_thread.clone(),
                     slots: Arc::new(TurnSlots::default()),
+                    hermes_queue: Arc::default(),
+                    hermes_limits: HermesLimits::default(),
                     terminal_agents: Mutex::new(HashSet::new()),
                     session_policy: Mutex::new(SessionPolicy::default()),
                     compact_cooldowns: Mutex::new(HashMap::new()),
@@ -772,6 +858,9 @@ pub fn spawn_runtime_with_profile_root(
                         }
                         RuntimeCommand::ResetSession { agent_id, through } => {
                             runner.slots.reset_session(&runner.store, agent_id, through);
+                        }
+                        RuntimeCommand::ReleaseHermesQueue => {
+                            runner.hermes_queue.release_hold();
                         }
                         RuntimeCommand::RefreshDiscovery => {
                             spawn_discovery(event_tx.clone(), repaint_for_thread.clone());
@@ -1020,6 +1109,7 @@ fn spawn_slash_scan(
                 crate::runtime::slash::scan_claude_commands(&home.join(".claude"), &lab_root)
             }
             Provider::Agy => crate::runtime::slash::scan_agy_commands(&home, &lab_root),
+            Provider::Hermes | Provider::Unsupported => Vec::new(),
         })
         .await;
         let commands = match scan {

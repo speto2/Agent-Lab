@@ -1784,3 +1784,103 @@ fn workflow_origin_depth_persists_and_migrates_legacy_db_with_default_zero() {
     drop(store);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn hermes_agents_survive_a_restart() {
+    let dir = std::env::temp_dir().join(format!("agent-lab-hermes-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("agent_lab.db");
+    let lab = Lab::new("Local", PathBuf::from("/tmp/local-lab"), [0.0, 0.0]);
+    let mut agent = AgentConfig::new(lab.id, "Hera", "Worker", Provider::Hermes);
+    agent.model = Some("qwen4".to_string());
+    agent.session_id = Some("sess-1".to_string());
+    {
+        let store = Store::open(&db_path).unwrap();
+        store.upsert_lab(&lab).unwrap();
+        store.upsert_agent(&agent).unwrap();
+    }
+
+    let loaded = Store::open(&db_path).unwrap().load_all_agents().unwrap();
+
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0].provider, Provider::Hermes);
+    assert_eq!(loaded[0].model.as_deref(), Some("qwen4"));
+    assert_eq!(loaded[0].session_id.as_deref(), Some("sess-1"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_hermes_session_record_is_replaced_and_goes_with_its_agent() {
+    use agent_lab::model::{HermesSession, TurnUsage};
+
+    let store = Store::open_in_memory().unwrap();
+    let lab = Lab::new("Local", PathBuf::from("/tmp/local-lab"), [0.0, 0.0]);
+    store.upsert_lab(&lab).unwrap();
+    let agents: Vec<AgentConfig> = ["Hera", "Rhea"]
+        .map(|name| AgentConfig::new(lab.id, name, "Worker", Provider::Hermes))
+        .to_vec();
+    let mut record = HermesSession {
+        session_id: "sess-1".to_string(),
+        launch: "{}".to_string(),
+        ..HermesSession::default()
+    };
+    for agent in &agents {
+        store.upsert_agent(agent).unwrap();
+        assert_eq!(store.hermes_session(agent.id).unwrap(), None);
+        store.save_hermes_session(agent.id, &record).unwrap();
+    }
+
+    record.session_id = "sess-2".to_string();
+    record.completed = true;
+    record.totals = TurnUsage {
+        input_tokens: 21_609,
+        ..TurnUsage::default()
+    };
+    store.save_hermes_session(agents[0].id, &record).unwrap();
+    let loaded = store.hermes_session(agents[0].id).unwrap();
+    assert_eq!(loaded.as_ref(), Some(&record));
+
+    store.delete_agent(agents[0].id).unwrap();
+    assert_eq!(store.hermes_session(agents[0].id).unwrap(), None);
+    store.save_hermes_session(agents[0].id, &record).unwrap();
+    assert_eq!(store.hermes_session(agents[0].id).unwrap(), None);
+    assert!(store.hermes_session(agents[1].id).unwrap().is_some());
+    store.delete_lab(lab.id).unwrap();
+    assert_eq!(store.hermes_session(agents[1].id).unwrap(), None);
+}
+
+#[test]
+fn an_unknown_provider_loads_as_unsupported_and_keeps_its_stored_name() {
+    use rusqlite::Connection;
+
+    let dir = std::env::temp_dir().join(format!("agent-lab-unknown-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("agent_lab.db");
+    let store = Store::open(&db_path).unwrap();
+    let lab = Lab::new("Lab", PathBuf::from("/tmp/unknown-lab"), [0.0, 0.0]);
+    store.upsert_lab(&lab).unwrap();
+    let agent = AgentConfig::new(lab.id, "Nova", "Worker", Provider::Agy);
+    store.upsert_agent(&agent).unwrap();
+    let conn = Connection::open(&db_path).unwrap();
+    conn.execute("UPDATE agents SET provider = 'future-cli'", [])
+        .unwrap();
+    let stored_name = || -> String {
+        conn.query_row("SELECT provider FROM agents", [], |row| row.get(0))
+            .unwrap()
+    };
+
+    let mut loaded = store.load_all_agents().unwrap().remove(0);
+    assert_eq!(loaded.provider, Provider::Unsupported);
+
+    loaded.name = "Renamed".to_string();
+    store.upsert_agent(&loaded).unwrap();
+    assert_eq!(stored_name(), "future-cli");
+    let reloaded = store.load_all_agents().unwrap().remove(0);
+    assert_eq!(reloaded.name, "Renamed");
+    assert_eq!(reloaded.provider, Provider::Unsupported);
+
+    loaded.provider = Provider::Claude;
+    store.upsert_agent(&loaded).unwrap();
+    assert_eq!(stored_name(), "claude");
+    let _ = std::fs::remove_dir_all(&dir);
+}

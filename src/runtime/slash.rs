@@ -126,6 +126,7 @@ pub fn builtin_slash_commands(provider: Provider) -> &'static [&'static str] {
             "skills",
             "usage",
         ],
+        Provider::Hermes | Provider::Unsupported => &[],
     }
 }
 

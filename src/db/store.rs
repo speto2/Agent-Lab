@@ -10,9 +10,9 @@ use uuid::Uuid;
 use crate::model::{
     AgentConfig, AgentKind, AgentUsageStats, AgyCapabilityCatalog, AgySelections, AvatarImage,
     AvatarShape, BehaviorPreset, BrowserAccess, CapabilityCatalog, CapabilityProfile, ChatMessage,
-    EffortLevel, Lab, LabKind, LabLink, LinkKind, MemoryEntry, MemorySource, MessageRole,
-    PermissionMode, PresetKind, Provider, RunStatus, Selection, StepRun, ToolCallRecord, Workflow,
-    WorkflowRun, WorkflowStep, WorkflowTrigger,
+    EffortLevel, HermesSession, Lab, LabKind, LabLink, LinkKind, MemoryEntry, MemorySource,
+    MessageRole, PermissionMode, PresetKind, Provider, RunStatus, Selection, StepRun,
+    ToolCallRecord, Workflow, WorkflowRun, WorkflowStep, WorkflowTrigger,
 };
 
 #[derive(Debug, Error)]
@@ -359,6 +359,10 @@ impl Store {
             params![&id],
         )?;
         tx.execute(
+            "DELETE FROM hermes_sessions WHERE agent_id IN (SELECT id FROM agents WHERE lab_id = ?1)",
+            params![&id],
+        )?;
+        tx.execute(
             "DELETE FROM lab_links WHERE from_lab_id = ?1 OR to_lab_id = ?1",
             params![&id],
         )?;
@@ -534,7 +538,7 @@ impl Store {
                 lab_id=excluded.lab_id,
                 name=excluded.name,
                 role=excluded.role,
-                provider=excluded.provider,
+                provider=CASE WHEN excluded.provider = ?22 THEN agents.provider ELSE excluded.provider END,
                 model=excluded.model,
                 permission_mode=excluded.permission_mode,
                 effort=excluded.effort,
@@ -572,6 +576,7 @@ impl Store {
                 agent.browser_access.as_str(),
                 agent.avatar_image.as_ref().map(|img| img.png.as_ref()),
                 agent.capability_profile_id,
+                Provider::Unsupported.as_str(),
             ],
         )?;
         Ok(())
@@ -586,6 +591,59 @@ impl Store {
         conn.execute(
             "UPDATE agents SET session_id = ?1 WHERE id = ?2",
             params![session_id, agent_id.to_string()],
+        )?;
+        Ok(())
+    }
+
+    pub fn hermes_session(&self, agent_id: Uuid) -> Result<Option<HermesSession>, DbError> {
+        let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
+        let found = conn
+            .query_row(
+                "SELECT session_id, launch, totals_json, completed
+                 FROM hermes_sessions WHERE agent_id = ?1",
+                params![agent_id.to_string()],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, bool>(3)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((session_id, launch, totals, completed)) = found else {
+            return Ok(None);
+        };
+        Ok(Some(HermesSession {
+            session_id,
+            launch,
+            totals: serde_json::from_str(&totals)?,
+            completed,
+        }))
+    }
+
+    pub fn save_hermes_session(
+        &self,
+        agent_id: Uuid,
+        session: &HermesSession,
+    ) -> Result<(), DbError> {
+        let conn = self.conn.lock().map_err(|_| DbError::LockPoisoned)?;
+        conn.execute(
+            "INSERT INTO hermes_sessions (agent_id, session_id, launch, totals_json, completed)
+             SELECT id, ?2, ?3, ?4, ?5 FROM agents WHERE id = ?1
+             ON CONFLICT(agent_id) DO UPDATE SET
+                session_id=excluded.session_id,
+                launch=excluded.launch,
+                totals_json=excluded.totals_json,
+                completed=excluded.completed",
+            params![
+                agent_id.to_string(),
+                session.session_id,
+                session.launch,
+                serde_json::to_string(&session.totals)?,
+                session.completed,
+            ],
         )?;
         Ok(())
     }
@@ -608,6 +666,10 @@ impl Store {
         tx.execute("DELETE FROM usage_stats WHERE agent_id = ?1", params![&id])?;
         tx.execute(
             "DELETE FROM agent_memories WHERE agent_id = ?1",
+            params![&id],
+        )?;
+        tx.execute(
+            "DELETE FROM hermes_sessions WHERE agent_id = ?1",
             params![&id],
         )?;
         tx.execute("DELETE FROM agents WHERE id = ?1", params![&id])?;
@@ -1723,6 +1785,17 @@ pub const MIGRATIONS: &[Migration] = &[
         add_column_if_missing(c, "agents", "capability_profile_id", "TEXT")
     },
     |c| add_column_if_missing(c, "workflows", "origin_depth", "INTEGER NOT NULL DEFAULT 0"),
+    |c| {
+        c.execute_batch(
+            "CREATE TABLE IF NOT EXISTS hermes_sessions (
+                agent_id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                launch TEXT NOT NULL,
+                totals_json TEXT NOT NULL,
+                completed INTEGER NOT NULL DEFAULT 0
+            );",
+        )
+    },
 ];
 
 fn read_user_version(conn: &Connection) -> rusqlite::Result<u32> {

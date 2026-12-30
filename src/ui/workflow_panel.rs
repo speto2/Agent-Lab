@@ -445,6 +445,7 @@ fn show_editor_view(
                                     .desired_width(f32::INFINITY),
                             );
 
+                            let step_agent = agents.iter().find(|a| a.id == step.agent_id);
                             ui.horizontal_wrapped(|ui| {
                                 if ui.small_button("+ {{input}}").clicked() {
                                     step.prompt_template.push_str(" {{input}}");
@@ -468,6 +469,10 @@ fn show_editor_view(
                                             "Agent Default",
                                         );
                                         for p in PermissionMode::ALL {
+                                            if step_agent.is_some_and(|a| !p.can_run_on(a.provider))
+                                            {
+                                                continue;
+                                            }
                                             ui.selectable_value(
                                                 &mut step.permission_override,
                                                 Some(p),
@@ -478,12 +483,15 @@ fn show_editor_view(
                                 ui.label("Timeout(s):");
                                 ui.add(egui::DragValue::new(&mut step.timeout_secs).range(15..=3600));
                             });
-                            let step_agent = agents.iter().find(|a| a.id == step.agent_id);
                             let effective_perm = step
                                 .permission_override
                                 .or_else(|| step_agent.map(|a| a.permission_mode));
                             if let (Some(agent), Some(perm)) = (step_agent, effective_perm) {
-                                if let Some(warn) = perm.agy_write_warning(agent.provider) {
+                                let refused = (!perm.can_run_on(agent.provider))
+                                    .then(|| perm.description_for(agent.provider));
+                                if let Some(warn) =
+                                    perm.agy_write_warning(agent.provider).or(refused)
+                                {
                                     ui.add_space(3.0);
                                     ui.label(
                                         RichText::new(warn)

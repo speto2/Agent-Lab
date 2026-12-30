@@ -12,13 +12,22 @@ use crate::model::{
 pub enum Provider {
     Agy,
     Claude,
+    Hermes,
+    Unsupported,
 }
+
+pub const HERMES_DEFAULT_MODEL: &str = "qwen4";
+pub const HERMES_DEFAULT_EFFORT: EffortLevel = EffortLevel::Low;
+pub const UNSUPPORTED_PROVIDER: &str = "This agent's provider is not supported by this version of Agent Lab, so the agent cannot run. Choose another backend in its Config tab or update Agent Lab.";
+pub const HERMES_NO_TERMINAL: &str = "The Terminal tab is not available for Hermes agents.";
 
 impl Provider {
     pub fn label(&self) -> &'static str {
         match self {
             Provider::Agy => "Antigravity (agy)",
             Provider::Claude => "Claude Code (claude)",
+            Provider::Hermes => "Hermes Agent (hermes)",
+            Provider::Unsupported => "Unsupported provider",
         }
     }
 
@@ -26,6 +35,8 @@ impl Provider {
         match self {
             Provider::Agy => "AGY",
             Provider::Claude => "CLAUDE",
+            Provider::Hermes => "HERMES",
+            Provider::Unsupported => "UNSUPPORTED",
         }
     }
 
@@ -33,13 +44,41 @@ impl Provider {
         match self {
             Provider::Agy => "agy",
             Provider::Claude => "claude",
+            Provider::Hermes => "hermes",
+            Provider::Unsupported => "unsupported",
+        }
+    }
+
+    pub fn avatar_letter(&self) -> &'static str {
+        match self {
+            Provider::Agy => "A",
+            Provider::Claude => "C",
+            Provider::Hermes => "H",
+            Provider::Unsupported => "?",
+        }
+    }
+
+    pub fn run_blocker(&self) -> Option<&'static str> {
+        match self {
+            Provider::Agy | Provider::Claude | Provider::Hermes => None,
+            Provider::Unsupported => Some(UNSUPPORTED_PROVIDER),
+        }
+    }
+
+    pub fn terminal_blocker(&self) -> Option<&'static str> {
+        match self {
+            Provider::Agy | Provider::Claude => None,
+            Provider::Hermes => Some(HERMES_NO_TERMINAL),
+            Provider::Unsupported => Some(UNSUPPORTED_PROVIDER),
         }
     }
 
     pub fn from_str_lossy(s: &str) -> Self {
         match s.to_lowercase().as_str() {
             "claude" | "claude-code" => Provider::Claude,
-            _ => Provider::Agy,
+            "agy" | "antigravity" => Provider::Agy,
+            "hermes" => Provider::Hermes,
+            _ => Provider::Unsupported,
         }
     }
 
@@ -47,6 +86,8 @@ impl Provider {
         match self {
             Provider::Agy => ([96, 165, 250], AvatarShape::Hexagon),
             Provider::Claude => ([251, 146, 60], AvatarShape::RoundedSquare),
+            Provider::Hermes => ([244, 114, 182], AvatarShape::Diamond),
+            Provider::Unsupported => ([148, 163, 184], AvatarShape::Circle),
         }
     }
 }
@@ -99,6 +140,26 @@ impl PermissionMode {
             PermissionMode::Sandbox => "Autonomous, but shell commands run inside the CLI's OS sandbox (agy --sandbox; claude sandbox.enabled).",
             PermissionMode::Bypass => "Skips all CLI permission checks (--dangerously-skip-permissions). Use with care.",
         }
+    }
+
+    pub fn description_for(&self, provider: Provider) -> &'static str {
+        match (provider, self) {
+            (Provider::Hermes, PermissionMode::Plan | PermissionMode::Sandbox) => {
+                "Hermes cannot enforce this mode, so its turns are refused. Choose another mode."
+            }
+            (Provider::Hermes, PermissionMode::AcceptEdits | PermissionMode::Auto) => {
+                "Edits files and runs commands without asking. Hermes refuses commands it finds dangerous, unless your Hermes settings allow them."
+            }
+            (Provider::Hermes, PermissionMode::Bypass) => {
+                "Runs every command without asking (--yolo). Use with care."
+            }
+            _ => self.description(),
+        }
+    }
+
+    pub fn can_run_on(&self, provider: Provider) -> bool {
+        provider != Provider::Hermes
+            || !matches!(self, PermissionMode::Plan | PermissionMode::Sandbox)
     }
 
     pub fn is_elevated(&self) -> bool {
@@ -325,6 +386,17 @@ fn default_true() -> bool {
 }
 
 impl AgentConfig {
+    pub fn adopt_provider_defaults(&mut self) {
+        let defaults = Self::new(self.lab_id, "", "", self.provider);
+        self.model = defaults.model;
+        self.effort = defaults.effort;
+        self.permission_mode = defaults.permission_mode;
+        if self.provider == Provider::Hermes {
+            self.capability_profile_id = None;
+            self.browser_access = defaults.browser_access;
+        }
+    }
+
     pub fn new(
         lab_id: Uuid,
         name: impl Into<String>,
@@ -332,6 +404,7 @@ impl AgentConfig {
         provider: Provider,
     ) -> Self {
         let (color, shape) = provider.default_avatar();
+        let is_hermes = provider == Provider::Hermes;
         Self {
             id: Uuid::new_v4(),
             lab_id,
@@ -340,9 +413,13 @@ impl AgentConfig {
             role_id: None,
             personality_id: None,
             provider,
-            model: None,
-            permission_mode: PermissionMode::AcceptEdits,
-            effort: None,
+            model: is_hermes.then(|| HERMES_DEFAULT_MODEL.to_string()),
+            permission_mode: if is_hermes {
+                PermissionMode::Bypass
+            } else {
+                PermissionMode::AcceptEdits
+            },
+            effort: is_hermes.then_some(HERMES_DEFAULT_EFFORT),
             system_prompt: String::new(),
             extra_dirs: Vec::new(),
             avatar_color: color,
@@ -418,6 +495,14 @@ impl AgentAttention {
 pub enum AgentStatus {
     Idle,
     Thinking,
+    Waiting {
+        model: String,
+        place: usize,
+        held_until: Option<DateTime<Utc>>,
+    },
+    Loading {
+        model: String,
+    },
     RunningTool {
         tool_name: String,
         summary: String,
@@ -434,7 +519,10 @@ impl AgentStatus {
     pub fn is_busy(&self) -> bool {
         matches!(
             self,
-            AgentStatus::Thinking | AgentStatus::RunningTool { .. }
+            AgentStatus::Thinking
+                | AgentStatus::Waiting { .. }
+                | AgentStatus::Loading { .. }
+                | AgentStatus::RunningTool { .. }
         )
     }
 
@@ -445,7 +533,36 @@ impl AgentStatus {
             AgentStatus::Idle if pending_actions > 0 => {
                 Some(AgentAttention::PendingActions(pending_actions))
             }
-            AgentStatus::Idle | AgentStatus::Thinking | AgentStatus::RunningTool { .. } => None,
+            AgentStatus::Idle
+            | AgentStatus::Thinking
+            | AgentStatus::Waiting { .. }
+            | AgentStatus::Loading { .. }
+            | AgentStatus::RunningTool { .. } => None,
+        }
+    }
+
+    pub fn wait_note(&self, now: DateTime<Utc>) -> Option<String> {
+        match self {
+            AgentStatus::Waiting {
+                model,
+                place,
+                held_until,
+            } => {
+                let place = format!("Waiting for {model}, number {place} in the queue.");
+                let Some(until) = held_until else {
+                    return Some(place);
+                };
+                let secs = until.signed_duration_since(now).num_seconds().max(1) as u64;
+                let minutes = secs.div_ceil(60);
+                let unit = if minutes == 1 { "minute" } else { "minutes" };
+                Some(format!(
+                    "{place} An earlier Hermes turn may still be running. The next one starts in at most {minutes} {unit}."
+                ))
+            }
+            AgentStatus::Loading { model } => {
+                Some(format!("Loading {model}, can take up to 3 minutes."))
+            }
+            _ => None,
         }
     }
 
@@ -453,6 +570,8 @@ impl AgentStatus {
         match self {
             AgentStatus::Idle => "Idle".to_string(),
             AgentStatus::Thinking => "Thinking...".to_string(),
+            AgentStatus::Waiting { model, place, .. } => format!("Waiting for {model} #{place}"),
+            AgentStatus::Loading { model } => format!("Loading {model}"),
             AgentStatus::RunningTool {
                 tool_name, summary, ..
             } => {
@@ -469,8 +588,8 @@ impl AgentStatus {
 
     pub fn target_station(&self) -> StationKind {
         match self {
-            AgentStatus::Idle => StationKind::IdleLounge,
-            AgentStatus::Thinking => StationKind::ThinkingDesk,
+            AgentStatus::Idle | AgentStatus::Waiting { .. } => StationKind::IdleLounge,
+            AgentStatus::Thinking | AgentStatus::Loading { .. } => StationKind::ThinkingDesk,
             AgentStatus::RunningTool { target_station, .. } => target_station.clone(),
             AgentStatus::NeedsApproval { .. } => StationKind::ThinkingDesk,
             AgentStatus::Error(_) => StationKind::ThinkingDesk,
@@ -502,6 +621,45 @@ impl Default for AgentSimState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn waiting_and_loading_are_busy_need_no_attention_and_say_what_goes_on() {
+        let now = Utc::now();
+        let waiting = |held_until| AgentStatus::Waiting {
+            model: "qwen4".to_string(),
+            place: 2,
+            held_until,
+        };
+        let held = |secs| waiting(Some(now + chrono::Duration::seconds(secs)));
+        let loading = AgentStatus::Loading {
+            model: "qwen4".to_string(),
+        };
+        for status in [waiting(None), held(60), loading.clone()] {
+            assert!(status.is_busy());
+            assert_eq!(status.attention(0), None);
+        }
+        assert_eq!(waiting(None).short_text(), "Waiting for qwen4 #2");
+        assert_eq!(
+            waiting(None).wait_note(now).unwrap(),
+            "Waiting for qwen4, number 2 in the queue."
+        );
+        for (secs, left) in [
+            (1741, "30 minutes"),
+            (61, "2 minutes"),
+            (60, "1 minute"),
+            (-5, "1 minute"),
+        ] {
+            let note = held(secs).wait_note(now).unwrap();
+            assert!(note.starts_with("Waiting for qwen4, number 2 in the queue. An earlier Hermes turn may still be running"), "{note}");
+            assert!(note.ends_with(&format!("at most {left}.")), "{note}");
+        }
+        assert_eq!(loading.short_text(), "Loading qwen4");
+        assert_eq!(
+            loading.wait_note(now).unwrap(),
+            "Loading qwen4, can take up to 3 minutes."
+        );
+        assert_eq!(AgentStatus::Thinking.wait_note(now), None);
+    }
 
     #[test]
     fn attention_covers_all_statuses_and_pending_counts() {
@@ -561,6 +719,55 @@ mod tests {
             let expected = matches!(mode, PermissionMode::Plan | PermissionMode::Sandbox)
                 .then_some(AGY_READ_ONLY_WARNING);
             assert_eq!(mode.agy_write_warning(Provider::Agy), expected);
+        }
+    }
+
+    #[test]
+    fn provider_names_round_trip_and_an_unknown_one_is_unsupported() {
+        for provider in [
+            Provider::Agy,
+            Provider::Claude,
+            Provider::Hermes,
+            Provider::Unsupported,
+        ] {
+            assert_eq!(Provider::from_str_lossy(provider.as_str()), provider);
+        }
+        assert_eq!(Provider::from_str_lossy("claude-code"), Provider::Claude);
+        assert_eq!(Provider::from_str_lossy("Antigravity"), Provider::Agy);
+        for unknown in ["", "gemini", "agy2", "hermes-next"] {
+            assert_eq!(Provider::from_str_lossy(unknown), Provider::Unsupported);
+        }
+    }
+
+    #[test]
+    fn unsupported_agents_say_why_they_cannot_run_and_hermes_has_no_terminal() {
+        for provider in [Provider::Agy, Provider::Claude] {
+            assert_eq!(provider.run_blocker(), None);
+            assert_eq!(provider.terminal_blocker(), None);
+        }
+        assert_eq!(Provider::Hermes.run_blocker(), None);
+        let unsupported = Provider::Unsupported.run_blocker().unwrap();
+        assert!(unsupported.contains("not supported"));
+        assert!(Provider::Hermes.terminal_blocker().is_some());
+        assert!(Provider::Unsupported.terminal_blocker().is_some());
+    }
+
+    #[test]
+    fn every_provider_has_its_own_identity() {
+        let all = [
+            Provider::Agy,
+            Provider::Claude,
+            Provider::Hermes,
+            Provider::Unsupported,
+        ];
+        for (i, a) in all.iter().enumerate() {
+            for b in &all[i + 1..] {
+                assert_ne!(a.label(), b.label());
+                assert_ne!(a.short_badge(), b.short_badge());
+                assert_ne!(a.avatar_letter(), b.avatar_letter());
+                assert_ne!(a.default_avatar().0, b.default_avatar().0);
+                assert_ne!(a.default_avatar().1, b.default_avatar().1);
+            }
         }
     }
 }

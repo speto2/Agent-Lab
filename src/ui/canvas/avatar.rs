@@ -110,14 +110,10 @@ pub(super) fn draw_agent_avatar(
     painter.circle_filled(badge_pos, (6.2 * zoom).clamp(4.0, 8.0), pal.bg_lab);
     painter.circle_filled(badge_pos, (5.0 * zoom).clamp(3.2, 7.0), badge_col);
     if zoom >= 0.65 {
-        let letter = match agent.provider {
-            crate::model::Provider::Agy => "A",
-            crate::model::Provider::Claude => "C",
-        };
         painter.text(
             badge_pos,
             Align2::CENTER_CENTER,
-            letter,
+            agent.provider.avatar_letter(),
             FontId::monospace((7.5 * zoom).clamp(6.0, 10.0)),
             pal.bg_canvas,
         );

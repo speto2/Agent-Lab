@@ -8,6 +8,7 @@ use crate::model::{
 };
 use crate::overseer::watch::WatchKind;
 use crate::runtime::cdp;
+use crate::runtime::hermes::HERMES_TURN_LOST;
 use crate::runtime::{RuntimeCommand, RuntimeEvent};
 use crate::ui::agent_window::AgentTab;
 
@@ -56,6 +57,9 @@ impl AgentLabApp {
                         }
                         crate::runtime::SessionResetReason::NewTask => {
                             "New task: started a fresh session".to_string()
+                        }
+                        crate::runtime::SessionResetReason::SettingsChanged => {
+                            "Settings changed: started a fresh session".to_string()
                         }
                     };
                     self.push_system_message(agent_id, note.clone());
@@ -203,6 +207,26 @@ impl AgentLabApp {
                         summary,
                         None,
                     );
+                }
+                RuntimeEvent::ToolDenied {
+                    agent_id,
+                    call_id,
+                    reason,
+                    ..
+                } => {
+                    self.sim.record_tool_finished(agent_id, &call_id);
+                    let streaming = self
+                        .messages
+                        .get_mut(&agent_id)
+                        .and_then(|msgs| msgs.iter_mut().rev().find(|m| m.streaming));
+                    let call = streaming
+                        .and_then(|m| m.tool_calls.iter_mut().rev().find(|t| t.id == call_id));
+                    if let Some(call) = call {
+                        call.status = ToolCallStatus::Blocked;
+                        call.summary = format!("{}. {reason}", call.summary);
+                        call.finished_at = Some(Utc::now());
+                    }
+                    self.push_activity(agent_id, "DENIED", reason, None);
                 }
                 RuntimeEvent::SubAgentSpawned {
                     agent_id,
@@ -495,6 +519,10 @@ impl AgentLabApp {
                     agy_found,
                     rule_mentions,
                 } => self.merge_capabilities(&found, &agy_found, rule_mentions.as_ref()),
+                RuntimeEvent::HermesTurnLost { agent_id, .. } => {
+                    self.push_system_message(agent_id, HERMES_TURN_LOST.to_string());
+                    self.push_activity(agent_id, "WARN", HERMES_TURN_LOST.to_string(), None);
+                }
                 RuntimeEvent::TurnWarning { agent_id, message } => {
                     self.push_system_message(agent_id, message.clone());
                     self.push_activity(agent_id, "WARN", message, None);
@@ -719,7 +747,7 @@ mod tests {
 
     use crate::app::AgentLabApp;
     use crate::db::Store;
-    use crate::model::{AgentConfig, AgentKind, Lab, Provider};
+    use crate::model::{AgentConfig, AgentKind, Lab, Provider, ToolCallStatus};
     use crate::overseer::watch::{Readiness, AUTO_WATCH_DEBOUNCE};
     use crate::runtime::{RuntimeEvent, RuntimeHandle, TurnId};
 
@@ -766,5 +794,43 @@ mod tests {
         );
         assert_eq!(due.len(), 1);
         assert_eq!(due[0].depth, 5);
+    }
+
+    #[test]
+    fn a_denied_command_is_marked_on_its_call_and_waits_for_nobody() {
+        let store = Store::open_in_memory().unwrap();
+        let lab = Lab::new("Local", PathBuf::from("/tmp/denied"), [0.0, 0.0]);
+        let agent = AgentConfig::new(lab.id, "Hera", "Engineer", Provider::Hermes);
+        store.upsert_lab(&lab).unwrap();
+        store.upsert_agent(&agent).unwrap();
+        let (runtime, event_tx) = RuntimeHandle::for_test();
+        let mut app = AgentLabApp::new(store, runtime, false, PathBuf::from("/tmp/overseer-dn"));
+        app.send_prompt_to_agent(agent.id, "clean up".to_string());
+        let turn_id = app.turn(agent.id).id;
+        let tool = |call_id: &str| RuntimeEvent::ToolStarted {
+            agent_id: agent.id,
+            turn_id,
+            call_id: call_id.to_string(),
+            tool_name: "terminal".to_string(),
+            summary: format!("terminal: {call_id}"),
+            station: crate::model::StationKind::ToolTerminal,
+        };
+        event_tx.send(tool("first")).unwrap();
+        event_tx.send(tool("second")).unwrap();
+        event_tx
+            .send(RuntimeEvent::ToolDenied {
+                agent_id: agent.id,
+                turn_id,
+                call_id: "first".to_string(),
+                reason: "BLOCKED: dangerous".to_string(),
+            })
+            .unwrap();
+        app.drain_runtime_events();
+
+        let calls = &app.messages[&agent.id].last().unwrap().tool_calls;
+        assert_eq!(calls[0].status, ToolCallStatus::Blocked);
+        assert!(calls[0].summary.contains("BLOCKED: dangerous"));
+        assert_eq!(calls[1].status, ToolCallStatus::Running);
+        assert!(!app.waits_for_approval(agent.id));
     }
 }

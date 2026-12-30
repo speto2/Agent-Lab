@@ -1018,4 +1018,21 @@ mod tests {
             crate::runtime::capabilities::default_agy_profile_root_from(None)
         );
     }
+
+    #[test]
+    fn terminals_are_refused_with_a_reason_for_hermes_and_unsupported_agents() {
+        for provider in [Provider::Hermes, Provider::Unsupported] {
+            let store = Store::open_in_memory().unwrap();
+            let lab = Lab::new("Lab", PathBuf::from("/tmp/caps-lab"), [0.0, 0.0]);
+            store.upsert_lab(&lab).unwrap();
+            let agent = AgentConfig::new(lab.id, "Worker", "Eng", provider);
+            store.upsert_agent(&agent).unwrap();
+            let (mut app, _events, _commands) = app_with(store);
+
+            assert!(app.prepare_terminal(agent.id).is_none());
+
+            let last = app.messages[&agent.id].last().unwrap();
+            assert_eq!(last.content, provider.terminal_blocker().unwrap());
+        }
+    }
 }

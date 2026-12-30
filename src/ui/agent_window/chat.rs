@@ -3,6 +3,7 @@ use eframe::egui::{self, Color32, CornerRadius, Pos2, RichText, Stroke};
 use uuid::Uuid;
 
 use super::composer::show_command_dock;
+use super::hermes::show_wait_note;
 use super::widgets::{paint_agent_avatar, paint_chevron, paint_hairline, paint_status_dot};
 use super::{AgentWindowAction, AgentWindowState};
 use crate::model::{
@@ -105,6 +106,7 @@ pub(super) fn show_chat_tab(
             });
         ui.add_space(5.0);
     }
+    show_wait_note(ui, status, actions);
 
     let scrolled_up_id = ui.id().with(("chat_scrolled_up", agent.id));
     let jump_req_id = ui.id().with(("chat_jump_bottom", agent.id));
@@ -232,14 +234,21 @@ fn show_chat_empty_state(ui: &mut egui::Ui, agent: &AgentConfig, role_name: &str
                             .strong()
                             .color(pal.text_primary),
                     );
-                    ui.label(
-                        RichText::new(format!(
-                            "Ready on local {} subscription — no API keys required.",
-                            agent.provider.label()
-                        ))
-                        .size(typo.scaled_ui(11.5))
-                        .color(pal.text_secondary),
-                    );
+                    let (note, color) = match agent.provider.run_blocker() {
+                        Some(reason) => (reason.to_string(), pal.color_warn),
+                        None if agent.provider == crate::model::Provider::Hermes => (
+                            "Ready on your own model server through Hermes. The first message can take a minute while the model loads.".to_string(),
+                            pal.text_secondary,
+                        ),
+                        None => (
+                            format!(
+                                "Ready on local {} subscription — no API keys required.",
+                                agent.provider.label()
+                            ),
+                            pal.text_secondary,
+                        ),
+                    };
+                    ui.label(RichText::new(note).size(typo.scaled_ui(11.5)).color(color));
                 });
             });
             ui.add_space(10.0);

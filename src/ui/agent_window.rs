@@ -2,6 +2,7 @@ mod actions;
 mod chat;
 mod composer;
 mod config;
+pub(super) mod hermes;
 mod memory;
 mod status;
 mod terminal;
@@ -112,6 +113,7 @@ pub enum AgentWindowAction {
         mode: PermissionMode,
     },
     DismissApproval(Uuid),
+    ReleaseHermesQueue,
     DeleteAgent(Uuid),
     CloseWindow(Uuid),
     /// Start the interactive CLI for this agent in the Terminal tab.

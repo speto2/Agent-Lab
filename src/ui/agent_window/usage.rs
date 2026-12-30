@@ -14,6 +14,7 @@ pub(super) fn show_usage_tab(
 ) {
     let pal = theme::palette();
     let typo = theme::typography();
+    let is_hermes = agent.provider == Provider::Hermes;
 
     let scroll_inner_w = (ui.available_width() - 16.0).max(180.0);
     egui::ScrollArea::vertical()
@@ -141,7 +142,11 @@ pub(super) fn show_usage_tab(
                                     .color(pal.text_secondary),
                             );
                             ui.label(
-                                RichText::new(format_num(stats.thinking_tokens))
+                                RichText::new(if is_hermes {
+                                    "Not reported".to_string()
+                                } else {
+                                    format_num(stats.thinking_tokens)
+                                })
                                     .monospace()
                                     .strong()
                                     .color(pal.text_primary),
@@ -160,6 +165,21 @@ pub(super) fn show_usage_tab(
                                     .color(pal.text_primary),
                             );
                             ui.end_row();
+
+                            if is_hermes {
+                                ui.label(
+                                    RichText::new("Context Size")
+                                        .size(typo.scaled_ui(11.5))
+                                        .color(pal.text_secondary),
+                                );
+                                ui.label(
+                                    RichText::new("Unknown")
+                                        .monospace()
+                                        .strong()
+                                        .color(pal.text_primary),
+                                );
+                                ui.end_row();
+                            }
 
                             ui.label(
                                 RichText::new("Last Active")
@@ -424,6 +444,9 @@ pub(super) fn show_usage_tab(
                             .color(pal.text_muted),
                         );
                     }
+                }
+                Provider::Hermes | Provider::Unsupported => {
+                    ui.label(RichText::new("No subscription quota").color(pal.text_muted));
                 }
             }
         });

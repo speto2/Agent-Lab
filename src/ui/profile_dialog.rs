@@ -270,6 +270,7 @@ fn show_profile_editor(
                 Provider::Agy => {
                     show_agy_sections(ui, draft, &mut state.search, &capabilities.agy_catalog);
                 }
+                Provider::Hermes | Provider::Unsupported => {}
             });
         });
 

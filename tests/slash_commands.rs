@@ -23,6 +23,13 @@ fn cli_catalog() -> SlashCatalog {
 }
 
 #[test]
+fn a_hermes_prompt_that_looks_like_a_command_keeps_its_instructions() {
+    let lab = Lab::new("Lab", PathBuf::from("/tmp"), [0.0, 0.0]);
+    let hermes = AgentConfig::new(lab.id, "H", "Worker", Provider::Hermes);
+    assert!(!sends_prompt_unchanged(&hermes, "/review", None));
+}
+
+#[test]
 fn claude_slash_command_is_sent_unchanged() {
     let lab = Lab::new("Lab", PathBuf::from("/tmp"), [0.0, 0.0]);
     let claude = AgentConfig::new(lab.id, "C", "Worker", Provider::Claude);

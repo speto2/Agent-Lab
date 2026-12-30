@@ -18,9 +18,10 @@ use crate::model::{
     ActivityEntry, AgentConfig, AgentStatus, AgentUsageStats, AgyQuotaSnapshot, BehaviorPreset,
     BrowserAccess, CapabilityState, ChatMessage, ClaudeRateLimitWindow, ClaudeUsageSnapshot,
     DiscoveredMcp, Lab, LabGitStatus, LabLink, MemoryEntry, MemorySource, ModelOption, PresetKind,
-    ToolCallRecord, Workflow, WorkflowRun,
+    Provider, ToolCallRecord, Workflow, WorkflowRun,
 };
 use crate::runtime::cdp::{self, BrowserConnectionStatus, BrowserTarget};
+use crate::runtime::hermes::is_hermes_provider_name;
 use crate::runtime::scheduler::compute_next_run;
 use crate::runtime::slash::{builtin_slash_commands, slash_invocation, SlashCatalog};
 use crate::runtime::terminal::TerminalSession;
@@ -66,6 +67,9 @@ pub fn sends_prompt_unchanged(
     prompt: &str,
     catalog: Option<&SlashCatalog>,
 ) -> bool {
+    if agent.provider == Provider::Hermes {
+        return false;
+    }
     let Some(name) = slash_invocation(prompt, &[]) else {
         return false;
     };
@@ -105,6 +109,8 @@ pub fn runtime_event_turn(ev: &RuntimeEvent) -> Option<TurnId> {
         | RuntimeEvent::TextDelta { turn_id, .. }
         | RuntimeEvent::ToolStarted { turn_id, .. }
         | RuntimeEvent::ToolFinished { turn_id, .. }
+        | RuntimeEvent::ToolDenied { turn_id, .. }
+        | RuntimeEvent::HermesTurnLost { turn_id, .. }
         | RuntimeEvent::SubAgentSpawned { turn_id, .. }
         | RuntimeEvent::PermissionBlocked { turn_id, .. }
         | RuntimeEvent::TurnCompleted { turn_id, .. }
@@ -135,12 +141,14 @@ pub fn runtime_event_agent(ev: &RuntimeEvent) -> Option<Uuid> {
         | RuntimeEvent::TextDelta { agent_id, .. }
         | RuntimeEvent::ToolStarted { agent_id, .. }
         | RuntimeEvent::ToolFinished { agent_id, .. }
+        | RuntimeEvent::ToolDenied { agent_id, .. }
         | RuntimeEvent::SubAgentSpawned { agent_id, .. }
         | RuntimeEvent::PermissionBlocked { agent_id, .. }
         | RuntimeEvent::TurnCompleted { agent_id, .. }
         | RuntimeEvent::TurnFailed { agent_id, .. }
         | RuntimeEvent::WorkflowTriggeredMessage { agent_id, .. }
         | RuntimeEvent::SlashCommandsDiscovered { agent_id, .. }
+        | RuntimeEvent::HermesTurnLost { agent_id, .. }
         | RuntimeEvent::TurnWarning { agent_id, .. } => Some(*agent_id),
         RuntimeEvent::DiscoveryUpdated { .. }
         | RuntimeEvent::CapabilitiesDiscovered { .. }
@@ -1285,6 +1293,9 @@ impl eframe::App for AgentLabApp {
                 AgentWindowAction::SwitchPermissionMode { agent_id, mode } => {
                     self.switch_permission_mode(agent_id, mode);
                 }
+                AgentWindowAction::ReleaseHermesQueue => {
+                    self.runtime.send(RuntimeCommand::ReleaseHermesQueue);
+                }
                 AgentWindowAction::DismissApproval(agent_id) => {
                     self.dismiss_approval(agent_id);
                 }
@@ -1497,6 +1508,8 @@ impl eframe::App for AgentLabApp {
 
         // 8. Add Agent Dialog
         if let Some(mut dialog) = self.add_agent_dialog.take() {
+            dialog.is_hermes_ready =
+                is_hermes_provider_name(self.app_settings.hermes_provider.trim());
             match show_add_agent_dialog(
                 ctx,
                 &mut dialog,
