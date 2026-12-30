@@ -20,6 +20,7 @@ Three distinct telemetry models: per-agent accumulated token stats (`AgentUsageS
 ## Shape
 
 - `TurnUsage` & `AgentUsageStats` (`src/model/stats.rs`): per-agent `input_tokens`, `output_tokens`, `thinking_tokens`, `cache_read_tokens`, `total_turns`, `total_tool_calls`, `total_duration_secs`, `last_active`, `last_context_tokens` (migration v9); `TurnUsage` adds `#[serde(default)]` `cache_creation_tokens` and per-call `context_tokens`; `record_turn()` saturating-adds every turn and updates `last_context_tokens` when `context_tokens > 0`; `touch()` updates only `last_active` so failed/timed-out CLI turns count as activity without changing token or turn counts.
+- Hermes reports session totals, not turn values: `TurnUsage::since(earlier)` gives the turn's share, or the reported value when any counter went down (the Hermes gateway restarted). `HermesSession` keeps those totals. Hermes has no thinking tokens, context size or subscription quota, and the Usage tab says so.
 - `AgyQuotaSnapshot` -> `QuotaGroup` -> `QuotaBucket` (`src/model/stats.rs`): `remaining_fraction` guarded by `is_finite().clamp(0.0, 1.0)` to avoid NaN UI geometry.
 - `ModelOption` (`src/model/stats.rs`): discovered/selectable `(id, label, provider)`.
 - `ClaudeUsageSnapshot` (`src/model/stats.rs`): `prompts_today`, `sessions_today`, `prompts_7d`, `sessions_7d`, `recent_days: Vec<ClaudeDailyActivity>`, and `rate_limits: Vec<ClaudeRateLimitWindow>` (`active_rate_limits(now)` filters expired windows).

@@ -23,10 +23,14 @@ The dedicated background Tokio thread (`spawn_runtime`), its UI-facing handle (`
 - `session_is_stale(last_active, now, policy, last_context_tokens)` (`src/runtime/manager.rs`): pure guard returning `true` when `idle_reset_secs > 0`, `last_context_tokens >= min_context_tokens`, and `now - last_active >= idle_reset_secs`.
 - `TurnRunner` (`src/runtime/manager.rs`): holds `session_policy: Mutex<SessionPolicy>`, keeps `slots: Arc<TurnSlots>` (below), applies `TurnRequest.task_session` in `apply_session_policy` (`Some(Fresh)` clears `session_id` in request and store and emits `SessionReset { reason: NewTask }` if a session existed; `Some(Continue)` skips the idle check; `None` resets stale sessions with `SessionReset { reason: Idle { secs } }`, skipped for `raw_prompt`, busy, terminal-open, or sessionless agents), fills `TurnRequest.auto_compact_window` for Claude, runs a silent follow-up `agy -p /compact` (throwaway channel, status stays `Thinking`, the turn still cancellable) after `agy` turns exceeding `auto_compact_tokens` (resets `last_context_tokens` to 0 on success; 300s per-agent cooldown after failure/timeout), calls `AgentUsageStats::touch` when a spawned CLI turn fails (so follow-ups keep their session without changing token/turn counts), persists `AgentUsageStats` on completion, triggers `spawn_usage_refresh`, and implements `StepExecutor` for workflows.
 - Provider gate: `run_alone` refuses a turn whose `Provider::run_blocker()` is set, before `apply_session_policy`, so no CLI starts and the stored session stays. Chat, overseer tasks and workflow steps all pass this gate.
+- Hermes sessions (`src/runtime/manager/hermes_sessions.rs`): one `HermesSession` record per agent holds the session ID, the launch options it was created with, the token totals at its last completed turn, and whether a turn ever completed.
+  - Different launch options start a fresh session, also under `TaskSession::Continue`. A session without a completed turn gets the full instructions again.
+  - Hermes reports totals for the whole session, so the usage of a turn is `TurnUsage::since(recorded totals)`. The totals live in the Hermes gateway process: a lower total means it restarted, and is used as is. Tokens of a stopped or failed turn are counted with the next completed one.
+  - The context size is unknown (`last_context_tokens` stays 0), so the idle reset fires for Hermes only when its minimum context is 0.
 - `TurnSlots` (`src/runtime/turn_slots.rs`): one slot per agent, so only one CLI runs for it at a time.
   - `register` refuses a turn that is older than the newest one or that a cancel already covers, and signals the running turn. `TurnTicket::wait_for_cli` then waits until the old process has exited and its events are sent.
   - `cancel(through)` and `reset_session(through)` apply to every turn up to that `TurnId`, also one that has not registered yet.
-  - `save_session` writes `session_id` only for the newest turn, and only if no reset covers it.
+  - `save_session` writes `session_id` only for the newest turn, and only if no reset covers it. It returns whether it did.
   - A turn that fails for any reason, also a refused one, ends with `TurnFailed` and `StatusChanged(Error)` (`fail_turn`). A turn that times out is cancelled and awaited, not dropped.
   - `TurnRunner.launch_cli` starts the provider CLI (`launch_cli`). It is a field so that `src/runtime/manager/tests.rs` can use a fake CLI whose exit the test controls.
 - `spawn_runtime` (`src/runtime/manager.rs`): spawns initial discovery + 60s periodic `spawn_discovery` loop + 5s scheduler loop (each tick calls `claim_due_workflows`, which advances `next_run_at` before `execute_workflow` is spawned, to prevent double-firing) + single background `cdp::run_cdp_watcher` task sharing a latest-frame-wins `LatestBrowserFrameSlot` exposed via `RuntimeHandle::take_latest_browser_frame()` (see [browser-watcher.md](browser-watcher.md)) + main command dispatcher. `RunningWorkflowGuard` (`src/runtime/manager.rs`) keeps a set of in-flight workflow ids: a scheduled or manual trigger for a workflow that is already running is skipped (released on drop, so a panic also frees it).
@@ -35,7 +39,7 @@ The dedicated background Tokio thread (`spawn_runtime`), its UI-facing handle (`
 
 - **owns:** Tokio runtime thread, `TurnSlots`, periodic discovery & scheduler loops
 - **owned-by:** `AgentLabApp.runtime` (`src/app.rs`)
-- **joins:** [provider-adapters.md](provider-adapters.md) (`run_agy_turn`, `run_claude_turn`), [stream-protocol.md](stream-protocol.md) (`RuntimeEvent`, `TurnRequest`), [workflow.md](workflow.md) (`execute_workflow`), [sqlite-store.md](sqlite-store.md) (`Store` clone)
+- **joins:** [provider-adapters.md](provider-adapters.md) (`run_agy_turn`, `run_claude_turn`, `run_hermes_turn`), [stream-protocol.md](stream-protocol.md) (`RuntimeEvent`, `TurnRequest`), [workflow.md](workflow.md) (`execute_workflow`), [sqlite-store.md](sqlite-store.md) (`Store` clone)
 - **looks-like-but-is-not:** `spawn_usage_refresh` (`src/runtime/manager.rs`) emits `DiscoveryUpdated` with empty `agy_models` and `mcps` vectors—it only refreshes quota/stats, not full MCP/model discovery.
 
 ## If you change this
@@ -49,9 +53,9 @@ The dedicated background Tokio thread (`spawn_runtime`), its UI-facing handle (`
 |---|---|
 | `AgentLabApp` (`src/app.rs`) | sends `RuntimeCommand`, drains `RuntimeEvent`, registers `egui::Context` |
 | `Store` (`src/db/store.rs`) | read/written directly from `TurnRunner` and scheduler loop |
-| `agy` / `claude` CLIs | spawned via `provider-adapters` |
+| `agy` / `claude` / `hermes` CLIs | spawned via `provider-adapters` |
 
 ## See
 
-- Source: [src/runtime/manager.rs](../../../src/runtime/manager.rs)
+- Source: [src/runtime/manager.rs](../../../src/runtime/manager.rs), [src/runtime/manager/hermes_sessions.rs](../../../src/runtime/manager/hermes_sessions.rs)
 - Process: [run-agent-turn.md](../../processes/run-agent-turn.md), [discover-and-poll-usage.md](../../processes/discover-and-poll-usage.md)
