@@ -466,6 +466,34 @@ async fn a_stop_right_after_the_session_waits_until_hermes_can_be_interrupted() 
 }
 
 #[tokio::test]
+async fn unreadable_stderr_does_not_hide_the_session() {
+    let stopped = stop("BAD_BYTES_ON_STDERR").await;
+    assert!(stopped.took < SETTLED * 2, "{:?}", stopped.took);
+    assert!(!stopped.is_uncertain());
+}
+
+#[tokio::test]
+async fn steady_output_without_work_does_not_delay_a_stop() {
+    let stopped = stop("STEADY_NOISE").await;
+    let waited = stopped.signal_after_session.expect("no interrupt was seen");
+    assert!(waited >= SETTLED && waited < SETTLED * 2, "{waited:?}");
+    assert!(!stopped.is_uncertain());
+}
+
+#[test]
+fn hermes_can_be_interrupted_when_agent_lab_was_started_with_sigint_ignored() {
+    let output = std::process::Command::new("/bin/sh")
+        .args(["-c", r#"trap '' INT; exec "$0" --exact "$1""#])
+        .arg(std::env::current_exe().unwrap())
+        .arg("a_stop_during_work_is_sent_at_once_and_keeps_the_newest_session_id")
+        .output()
+        .unwrap();
+    let report = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{report}");
+    assert!(report.contains("1 passed"), "{report}");
+}
+
+#[tokio::test]
 async fn a_stop_during_work_is_sent_at_once_and_keeps_the_newest_session_id() {
     for (prompt, sessions) in [
         ("HANG_IN_TOOL", vec!["local-0"]),

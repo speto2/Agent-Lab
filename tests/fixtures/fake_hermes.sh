@@ -56,6 +56,7 @@ else
   sid="local-$n"
   printf '%s' "$options" > "$state/session.$sid"
 fi
+case "$prompt" in *BAD_BYTES_ON_STDERR*) printf 'warning: \377\376\n' >&2 ;; esac
 date +%s%N > "$state/session_at"
 echo "Session: $sid" >&2
 
@@ -69,8 +70,10 @@ case "$prompt" in
     echo $$ > "$state/pid"
     sleep 0.3
     exit 1 ;;
-  *HANG_AFTER_SESSION* | *HANG_IN_TOOL* | *HANG_COMPACTED* | *SESSION_COMES_LATE* | *TEXT_COMES_SOON*)
-    trap 'date +%s%N > "$state/signal_at"; echo "Detached; accepted work continues at the gateway." >&2; result "$ending" 130 "" 0 0 0 ""' INT
+  *HANG_AFTER_SESSION* | *HANG_IN_TOOL* | *HANG_COMPACTED* | *SESSION_COMES_LATE* | *TEXT_COMES_SOON* | \
+    *BAD_BYTES_ON_STDERR* | *STEADY_NOISE*)
+    noise=""
+    trap 'date +%s%N > "$state/signal_at"; [ -z "$noise" ] || { kill "$noise"; echo; }; echo "Detached; accepted work continues at the gateway." >&2; result "$ending" 130 "" 0 0 0 ""' INT
     ending="$sid"
     case "$prompt" in
       *HANG_IN_TOOL*)
@@ -79,6 +82,9 @@ case "$prompt" in
         echo $$ > "$state/pid"
         sleep 0.3
         echo '{"type":"text","text":"Working.","timestamp":1}' ;;
+      *STEADY_NOISE*)
+        yes '{"type":"later_event"}' &
+        noise=$! ;;
       *HANG_COMPACTED*)
         echo '{"type":"text","text":"Working.","timestamp":1}'
         ending="$sid-next"

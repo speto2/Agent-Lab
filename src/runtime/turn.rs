@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::process::{ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdout, Command};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -416,6 +416,7 @@ async fn wait_until_hermes_can_stop(
         let settled_at = stream.session_announced.map(|at| at + HERMES_SETTLE_TIME);
         tokio::select! {
             biased;
+            _ = sleep_until(settled_at.unwrap_or(give_up_at)) => return settled_at.is_some(),
             Some((sid, at)) = sessions.recv() => stream.announce_session(sid, at),
             line = read_line_lossy(reader, line_buf) => match line {
                 Ok(Some(line)) => {
@@ -435,7 +436,6 @@ async fn wait_until_hermes_can_stop(
                         .is_none_or(|at| at.elapsed() >= HERMES_SETTLE_TIME);
                 }
             },
-            _ = sleep_until(settled_at.unwrap_or(give_up_at)) => return settled_at.is_some(),
         }
     }
 }
@@ -554,18 +554,20 @@ pub(crate) async fn run_cli_turn(
 
     let (session_tx, mut sessions) = mpsc::unbounded_channel();
     let mut stderr_task = tokio::spawn(async move {
-        let mut reader = BufReader::new(stderr).lines();
+        let mut reader = BufReader::new(stderr);
+        let mut line_buf = Vec::new();
         let mut buf = String::new();
-        while let Ok(Some(line)) = reader.next_line().await {
+        while let Ok(Some(line)) = read_line_lossy(&mut reader, &mut line_buf).await {
+            let line = line.trim_end_matches(['\r', '\n']);
             if provider == Provider::Hermes {
-                if let Some(sid) = announced_session(&line) {
+                if let Some(sid) = announced_session(line) {
                     let _ = session_tx.send((sid.to_string(), TokioInstant::now()));
                 }
             }
             if !buf.is_empty() {
                 buf.push('\n');
             }
-            buf.push_str(&line);
+            buf.push_str(line);
         }
         buf
     });

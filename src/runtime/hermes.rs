@@ -258,6 +258,16 @@ async fn check_version(program: &Path) -> Option<String> {
     version_warning(banner.as_deref())
 }
 
+fn accept_interrupts(cmd: &mut Command) {
+    // SAFETY: the closure runs between fork and exec, and signal() is async-signal-safe.
+    unsafe {
+        cmd.pre_exec(|| match libc::signal(libc::SIGINT, libc::SIG_DFL) {
+            libc::SIG_ERR => Err(std::io::Error::last_os_error()),
+            _ => Ok(()),
+        });
+    }
+}
+
 pub async fn run_hermes_turn(
     mut req: TurnRequest,
     program: &Path,
@@ -288,6 +298,7 @@ pub async fn run_hermes_turn(
         cmd.env_remove(name);
     }
     cmd.args(build_hermes_args(&req, &launch));
+    accept_interrupts(&mut cmd);
     let prompt = Some(hermes_prompt(&req));
     run_cli_turn(
         Provider::Hermes,
