@@ -238,6 +238,7 @@ pub(super) fn show_config_tab(
                     .spacing([12.0, 7.0])
                     .show(ui, |ui| {
                         ui.label("Backend CLI:");
+                        let previous = draft.provider;
                         ui.horizontal_wrapped(|ui| {
                             ui.selectable_value(
                                 &mut draft.provider,
@@ -249,17 +250,20 @@ pub(super) fn show_config_tab(
                                 Provider::Claude,
                                 "Claude Code",
                             );
-                            if matches!(
-                                agent.provider,
-                                Provider::Hermes | Provider::Unsupported
-                            ) {
-                                ui.selectable_value(
-                                    &mut draft.provider,
-                                    agent.provider,
-                                    agent.provider.label(),
-                                );
+                            let is_worker = agent.kind == AgentKind::Worker;
+                            for (provider, label, is_offered) in [
+                                (Provider::Hermes, "Hermes", is_worker),
+                                (Provider::Unsupported, Provider::Unsupported.label(), false),
+                            ] {
+                                if is_offered || agent.provider == provider {
+                                    ui.selectable_value(&mut draft.provider, provider, label);
+                                }
                             }
                         });
+                        if draft.provider != previous {
+                            hermes::follow_provider_switch(&baseline, draft, previous);
+                            win_state.custom_model_input = draft.model.clone().unwrap_or_default();
+                        }
                         ui.end_row();
 
                         ui.label("Model:");

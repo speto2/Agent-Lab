@@ -160,7 +160,13 @@ pub struct AppSettings {
     pub remote_enabled: bool,
     pub remote_port: u16,
     pub hermes_provider: String,
+    #[serde(serialize_with = "only_a_valid_server")]
     pub hermes_server: String,
+}
+
+fn only_a_valid_server<S: serde::Serializer>(address: &str, out: S) -> Result<S::Ok, S::Error> {
+    let is_valid = crate::runtime::hermes_server::server_endpoint(address).is_ok();
+    out.serialize_str(if is_valid { address } else { "" })
 }
 
 impl Default for AppSettings {

@@ -651,14 +651,11 @@ fn show_hermes_section(
             .hint_text("http://192.168.1.10:8080");
         *app_changed |= ui.add(address).changed();
     });
-    let address = settings.hermes_server.trim();
-    if !address.is_empty() && server_endpoint(address).is_none() {
+    if let Err(why) = server_endpoint(&settings.hermes_server) {
         ui.label(
-            RichText::new(
-                "Enter an address like http://192.168.1.10:8080, without a user name. https is not supported here.",
-            )
-            .size(hint_size)
-            .color(pal.color_warn),
+            RichText::new(format!("Not saved. {why}"))
+                .size(hint_size)
+                .color(pal.color_warn),
         );
     }
     ui.label(

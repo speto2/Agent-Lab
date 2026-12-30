@@ -1293,6 +1293,9 @@ impl eframe::App for AgentLabApp {
                 AgentWindowAction::SwitchPermissionMode { agent_id, mode } => {
                     self.switch_permission_mode(agent_id, mode);
                 }
+                AgentWindowAction::ReleaseHermesQueue => {
+                    self.runtime.send(RuntimeCommand::ReleaseHermesQueue);
+                }
                 AgentWindowAction::DismissApproval(agent_id) => {
                     self.dismiss_approval(agent_id);
                 }

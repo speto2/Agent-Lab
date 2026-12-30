@@ -25,7 +25,7 @@ pub const HERMES_PROVIDER_MISSING: &str = "Hermes needs a provider name before i
 pub const HERMES_READ_ONLY_UNAVAILABLE: &str = "Hermes cannot enforce Plan or Sandbox, so this turn was not started. Choose Accept Edits, Auto or Bypass All, or use a claude agent for read-only work.";
 pub const HERMES_STOP_UNCERTAIN: &str = "Hermes may have missed this stop, because it had not reported any work yet. It may still finish the message in the background and change files. Check the folder before you send it again.";
 
-pub const HERMES_TURN_LOST: &str = "Hermes ended before it could confirm this turn. The turn may still be running, so other Hermes agents wait up to 30 minutes before they start.";
+pub const HERMES_TURN_LOST: &str = "Hermes ended before it could confirm this turn. The turn may still be running, so other Hermes agents wait up to 30 minutes before they start. To go on sooner, choose \"Start now anyway\" in the chat of a waiting agent.";
 
 const VERSION_CHECK_LIMIT: Duration = Duration::from_secs(5);
 const RESULT_SUMMARY_CHARS: usize = 200;

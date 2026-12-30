@@ -1114,7 +1114,9 @@ pub fn show_world_canvas(
                         (_, Some(AgentAttention::PendingActions(n))) => {
                             format!("Idle — {n} to approve")
                         }
-                        _ => status.wait_note().unwrap_or_else(|| status.short_text()),
+                        _ => status
+                            .wait_note(chrono::Utc::now())
+                            .unwrap_or_else(|| status.short_text()),
                     };
                     hover_tooltip = Some(format!(
                         "{} ({}) — {}\nStatus: {}\nClick to open Inspector & Chat",

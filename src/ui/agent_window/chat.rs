@@ -106,7 +106,7 @@ pub(super) fn show_chat_tab(
             });
         ui.add_space(5.0);
     }
-    show_wait_note(ui, status);
+    show_wait_note(ui, status, actions);
 
     let scrolled_up_id = ui.id().with(("chat_scrolled_up", agent.id));
     let jump_req_id = ui.id().with(("chat_jump_bottom", agent.id));

@@ -1,3 +1,4 @@
+use chrono::{DateTime, TimeDelta, Utc};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
@@ -14,7 +15,7 @@ enum Turn {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct QueuePlace {
     pub(crate) number: usize,
-    pub(crate) after_lost_turn: bool,
+    pub(crate) held_until: Option<DateTime<Utc>>,
 }
 
 #[derive(Clone)]
@@ -44,12 +45,17 @@ fn take_next(waiting: &mut Vec<Waiter>, last_model: Option<&str>, now: Instant) 
 struct Line {
     last_id: u64,
     running: Option<u64>,
-    is_running_lost: bool,
+    held_until: Option<DateTime<Utc>>,
     last_model: Option<String>,
     waiting: Vec<Waiter>,
 }
 
 impl Line {
+    fn free(&mut self) {
+        self.running = None;
+        self.held_until = None;
+    }
+
     fn advance(&mut self, now: Instant) {
         if self.running.is_none() {
             if let Some(next) = take_next(&mut self.waiting, self.last_model.as_deref(), now) {
@@ -69,7 +75,7 @@ impl Line {
             number += 1;
             let turn = Turn::Waiting(QueuePlace {
                 number,
-                after_lost_turn: self.is_running_lost,
+                held_until: self.held_until,
             });
             next.turn
                 .send_if_modified(|seen| std::mem::replace(seen, turn) != turn);
@@ -92,10 +98,18 @@ impl HermesQueue {
         self.join_at(model, Instant::now())
     }
 
+    pub(crate) fn release_hold(&self) {
+        let mut line = self.lock();
+        if line.held_until.is_some() {
+            line.free();
+            line.advance(Instant::now());
+        }
+    }
+
     fn join_at(self: &Arc<Self>, model: &str, now: Instant) -> HermesSlot {
         let first_place = QueuePlace {
             number: 1,
-            after_lost_turn: false,
+            held_until: None,
         };
         let (sender, turn) = watch::channel(Turn::Waiting(first_place));
         let mut line = self.lock();
@@ -139,7 +153,8 @@ impl HermesSlot {
     pub(crate) fn release_after(self, limit: Duration) {
         {
             let mut line = self.queue.lock();
-            line.is_running_lost = true;
+            let hold = TimeDelta::from_std(limit).unwrap_or(TimeDelta::MAX);
+            line.held_until = Utc::now().checked_add_signed(hold);
             line.tell_places(Instant::now());
         }
         tokio::spawn(async move {
@@ -153,8 +168,7 @@ impl Drop for HermesSlot {
     fn drop(&mut self) {
         let mut line = self.queue.lock();
         if line.running == Some(self.id) {
-            line.running = None;
-            line.is_running_lost = false;
+            line.free();
         } else {
             line.waiting.retain(|w| w.id != self.id);
         }
@@ -261,18 +275,36 @@ mod tests {
         let running = queue.join("qwen4");
         let mut next = queue.join("qwen4");
         running.release_after(Duration::from_millis(200));
-        let mut after_lost_turn = Vec::new();
+        let mut is_held = Vec::new();
         let asked = Instant::now();
-        next.wait(|p| after_lost_turn.push(p.after_lost_turn)).await;
+        next.wait(|p| is_held.push(p.held_until.is_some())).await;
         assert!(asked.elapsed() >= Duration::from_millis(150));
-        assert_eq!(after_lost_turn, [true]);
+        assert_eq!(is_held, [true]);
         let later = queue.join("qwen4");
         assert!(matches!(
             *later.turn.borrow(),
             Turn::Waiting(QueuePlace {
-                after_lost_turn: false,
+                held_until: None,
                 ..
             })
         ));
+    }
+
+    #[tokio::test]
+    async fn a_held_slot_can_be_released_early_and_a_running_turn_cannot() {
+        let queue = Arc::new(HermesQueue::default());
+        let running = queue.join("qwen4");
+        let next = queue.join("qwen4");
+        let last = queue.join("qwen4");
+        queue.release_hold();
+        assert_eq!((place(&next), place(&last)), (Some(1), Some(2)));
+
+        running.release_after(Duration::from_millis(100));
+        queue.release_hold();
+        assert_eq!((place(&next), place(&last)), (None, Some(1)));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!((place(&next), place(&last)), (None, Some(1)));
+        drop(next);
+        assert_eq!(place(&last), None);
     }
 }

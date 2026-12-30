@@ -66,6 +66,7 @@ pub enum RuntimeCommand {
         agent_id: Uuid,
         through: TurnId,
     },
+    ReleaseHermesQueue,
     RefreshDiscovery,
     RefreshGitStatuses,
     TriggerWorkflow {
@@ -857,6 +858,9 @@ pub fn spawn_runtime_with_profile_root(
                         }
                         RuntimeCommand::ResetSession { agent_id, through } => {
                             runner.slots.reset_session(&runner.store, agent_id, through);
+                        }
+                        RuntimeCommand::ReleaseHermesQueue => {
+                            runner.hermes_queue.release_hold();
                         }
                         RuntimeCommand::RefreshDiscovery => {
                             spawn_discovery(event_tx.clone(), repaint_for_thread.clone());

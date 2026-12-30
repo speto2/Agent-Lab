@@ -73,7 +73,7 @@ impl TurnRunner {
             let status = AgentStatus::Waiting {
                 model: model.to_string(),
                 place: place.number,
-                after_lost_turn: place.after_lost_turn,
+                held_until: place.held_until,
             };
             self.show_status(turn, status);
         });

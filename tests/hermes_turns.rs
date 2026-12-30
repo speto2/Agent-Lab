@@ -23,10 +23,50 @@ use tokio::sync::{mpsc, oneshot};
 const FAKE_HERMES: &str = include_str!("fixtures/fake_hermes.sh");
 const FAKE_KEY: &str = "sk-fake-key-5150";
 
+#[derive(Default)]
+struct ScratchDirs(std::cell::RefCell<Vec<PathBuf>>);
+
+impl Drop for ScratchDirs {
+    fn drop(&mut self) {
+        for dir in self.0.take() {
+            for _ in 0..50 {
+                if std::fs::remove_dir_all(&dir).is_ok() || !dir.exists() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+}
+
+thread_local! {
+    static SCRATCH_DIRS: ScratchDirs = ScratchDirs::default();
+}
+
 fn scratch_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("agent-lab-hermes-{tag}-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
+    SCRATCH_DIRS.with(|dirs| dirs.0.borrow_mut().push(dir.clone()));
     dir
+}
+
+fn shared_dir(tag: &str) -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("hermes-{tag}"));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn scratch_folders_are_gone_when_their_test_ends() {
+    let dir = std::thread::spawn(|| {
+        let dir = scratch_dir("gone");
+        std::fs::write(dir.join("file"), "x").unwrap();
+        assert!(dir.exists());
+        dir
+    })
+    .join()
+    .unwrap();
+    assert!(!dir.exists());
 }
 
 struct Fakes {
@@ -38,11 +78,13 @@ fn fakes() -> &'static Fakes {
     static FAKES: OnceLock<Fakes> = OnceLock::new();
     FAKES.get_or_init(|| {
         let install = |name: &str, version: &str| {
-            let dir = scratch_dir(name);
+            let dir = shared_dir(name);
             let write = |file: &str, body: &str| {
                 let path = dir.join(file);
-                std::fs::write(&path, body).unwrap();
-                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+                let draft = dir.join(format!("{file}.{}", uuid::Uuid::new_v4()));
+                std::fs::write(&draft, body).unwrap();
+                std::fs::set_permissions(&draft, std::fs::Permissions::from_mode(0o755)).unwrap();
+                std::fs::rename(&draft, &path).unwrap();
                 path
             };
             for other in ["claude", "agy", "git"] {
@@ -50,7 +92,7 @@ fn fakes() -> &'static Fakes {
             }
             let banner =
                 format!("Hermes Agent v{version} (2026.9.24) · stable · local d877\nUp to date\n");
-            std::fs::write(dir.join("hermes.version"), banner).unwrap();
+            write("hermes.version", &banner);
             write("hermes", FAKE_HERMES)
         };
         let hermes = install("bin", HERMES_TESTED_VERSION);
@@ -1024,7 +1066,7 @@ fn waiting(model: &str, place: usize) -> AgentStatus {
     AgentStatus::Waiting {
         model: model.to_string(),
         place,
-        after_lost_turn: false,
+        held_until: None,
     }
 }
 
@@ -1255,6 +1297,21 @@ async fn a_server_that_is_off_fails_the_turn_at_once_and_keeps_the_session() {
 }
 
 #[tokio::test]
+async fn a_stored_address_that_is_not_valid_fails_the_turn_without_repeating_it() {
+    let mut desk = Desk::new("home-server");
+    let mut settings = serde_json::to_value(AppSettings::stored_in(&desk.store)).unwrap();
+    settings["hermes_server"] = format!("http://models.home/?api_key={FAKE_KEY}").into();
+    desk.store
+        .set_setting(APP_SETTINGS_KEY, &settings.to_string())
+        .unwrap();
+    let events = desk.turn("go").await;
+    let error = failure(&events);
+    assert!(error.contains("Server Address"), "{error}");
+    assert!(!format!("{events:?}").contains(FAKE_KEY));
+    assert!(!was_started(&desk.lab.root_path));
+}
+
+#[tokio::test]
 async fn a_turn_that_may_still_run_keeps_the_others_waiting_and_says_why() {
     let mut desk = Desk::new("home-server");
     let queued = desk.worker_in_new_lab(Provider::Hermes, "qwen4");
@@ -1266,12 +1323,18 @@ async fn a_turn_that_may_still_run_keeps_the_others_waiting_and_says_why() {
 
     let next = desk.send_to(&queued, "go", |_| {});
     let shown = desk.status_of(next, is_waiting).await;
-    let note = shown.wait_note().unwrap();
+    let note = shown.wait_note(chrono::Utc::now()).unwrap();
     assert!(note.contains("may still be running"), "{note}");
+    assert!(note.contains("at most 30 minutes"), "{note}");
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(!was_started(&queued.0.root_path));
     desk.stop(&queued.1, next);
     assert_eq!(failure(&desk.finish(next).await), TURN_CANCELLED);
+
+    let next = desk.send_to(&queued, "go", |_| {});
+    desk.status_of(next, is_waiting).await;
+    desk.runtime.send(RuntimeCommand::ReleaseHermesQueue);
+    assert_eq!(completed(&desk.finish(next).await), [next]);
 }
 
 #[tokio::test]

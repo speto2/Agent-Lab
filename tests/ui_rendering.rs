@@ -7,7 +7,9 @@ use agent_lab::model::{
 use agent_lab::remote::auth::{PairedDevice, PairingCode, PairingStatus};
 use agent_lab::remote::RemoteStatus;
 use agent_lab::sim::WorldSim;
-use agent_lab::ui::agent_window::{show_agent_window, AgentTab, AgentWindowState};
+use agent_lab::ui::agent_window::{
+    is_config_dirty, show_agent_window, AgentTab, AgentWindowAction, AgentWindowState,
+};
 use agent_lab::ui::canvas::{
     hit_test_resize_edge, show_world_canvas, CanvasCamera, CanvasInteraction, CanvasTelemetry,
     ResizeEdge,
@@ -6357,7 +6359,7 @@ fn hermes_agents_are_described_by_what_hermes_really_does() {
 
     let config = agent_tab_text(&agent, &lab, AgentTab::Config);
     for expected in [
-        "Hermes Agent (hermes)",
+        "\nHermes\n",
         "qwen4",
         "Low",
         "--yolo",
@@ -6446,10 +6448,174 @@ fn hermes_is_offered_for_new_workers_but_not_for_overseers_or_other_agents() {
     assert!(lab_texts.contains("Claude Code"), "{lab_texts}");
     assert!(!lab_texts.contains("Hermes"), "{lab_texts}");
 
-    let agent = AgentConfig::new(lab.id, "Atlas", "Engineer", Provider::Claude);
-    let config = agent_tab_text(&agent, &lab, AgentTab::Config);
-    assert!(config.contains("Antigravity (agy)"), "{config}");
-    assert!(!config.contains("Hermes"), "{config}");
+    let worker = AgentConfig::new(lab.id, "Atlas", "Engineer", Provider::Claude);
+    let overseer = AgentConfig::new_lab_overseer(lab.id, Provider::Claude);
+    for (agent, is_offered) in [(worker, true), (overseer, false)] {
+        let config = agent_tab_text(&agent, &lab, AgentTab::Config);
+        assert!(config.contains("Antigravity (agy)"), "{config}");
+        assert_eq!(config.contains("Hermes"), is_offered, "{config}");
+    }
+}
+
+struct WindowBench {
+    ctx: egui::Context,
+    agent: AgentConfig,
+    lab: Lab,
+    status: AgentStatus,
+    win_state: AgentWindowState,
+    actions: Vec<AgentWindowAction>,
+}
+
+impl WindowBench {
+    fn new(agent: AgentConfig, lab: Lab, status: AgentStatus, active_tab: AgentTab) -> Self {
+        Self {
+            ctx: egui::Context::default(),
+            agent,
+            lab,
+            status,
+            win_state: AgentWindowState {
+                active_tab,
+                ..Default::default()
+            },
+            actions: Vec::new(),
+        }
+    }
+
+    fn frame(&mut self, events: Vec<egui::Event>) -> egui::FullOutput {
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1400.0, 900.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let stats = AgentUsageStats::empty(self.agent.id);
+        let ctx = self.ctx.clone();
+        ctx.run(raw_input, |ctx| {
+            self.actions.extend(show_agent_window(
+                ctx,
+                &self.agent,
+                std::slice::from_ref(&self.lab),
+                &self.status,
+                &[],
+                &[],
+                &stats,
+                None,
+                &[],
+                None,
+                &mut self.win_state,
+                None,
+                &[],
+                &[],
+                &[],
+                &[],
+            ));
+        })
+    }
+
+    fn click(&mut self, label: &str) -> String {
+        for _ in 0..3 {
+            self.frame(Vec::new());
+        }
+        let out = self.frame(Vec::new());
+        let pos = text_position(&out.shapes, label);
+        let pos = pos.unwrap_or_else(|| panic!("{label} is not visible"));
+        for pressed in [true, false] {
+            self.frame(vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]);
+        }
+        rendered_texts(&self.frame(Vec::new()).shapes).join("\n")
+    }
+}
+
+#[test]
+fn switching_a_saved_agent_to_hermes_proposes_bypass_and_says_so_before_saving() {
+    let _theme = theme_guard();
+    let lab = Lab::new("Main", PathBuf::from("/tmp"), [0.0, 0.0]);
+    let mut agent = AgentConfig::new(lab.id, "Atlas", "Engineer", Provider::Claude);
+    agent.model = Some("opus".to_string());
+    agent.effort = Some(EffortLevel::High);
+    agent.permission_mode = PermissionMode::Plan;
+    agent.capability_profile_id = Some("lean".to_string());
+    agent.browser_access = agent_lab::model::BrowserAccess::Attach;
+    let labs = [lab.clone()];
+    let mut window = WindowBench::new(agent.clone(), lab, AgentStatus::Idle, AgentTab::Config);
+
+    let text = window.click("Hermes");
+    let draft = window.win_state.config_draft.clone().unwrap();
+    assert_eq!(draft.provider, Provider::Hermes);
+    assert_eq!(draft.model.as_deref(), Some("qwen4"));
+    assert_eq!(draft.effort, Some(EffortLevel::Low));
+    assert_eq!(draft.permission_mode, PermissionMode::Bypass);
+    assert_eq!(window.win_state.custom_model_input, "qwen4");
+    let note = "Saving switches this agent to Hermes and changes its permission mode from Plan";
+    assert!(text.contains(note), "{text}");
+    assert!(text.contains("without asking"), "{text}");
+    let saved = agent_lab::app::merge_saved_agent(&agent, draft, Some(&agent), &labs);
+    assert_eq!(saved.permission_mode, PermissionMode::Bypass);
+    assert_eq!(saved.capability_profile_id, None);
+    assert_eq!(saved.browser_access, agent_lab::model::BrowserAccess::Off);
+
+    let text = window.click("Claude Code");
+    assert!(!text.contains("Saving switches this agent"), "{text}");
+    let draft = window.win_state.config_draft.clone().unwrap();
+    assert!(!is_config_dirty(&agent, &draft), "{draft:?}");
+    assert_eq!(window.win_state.custom_model_input, "opus");
+
+    window.click("Hermes");
+    window.click("Antigravity (agy)");
+    let draft = window.win_state.config_draft.clone().unwrap();
+    assert_eq!(draft.provider, Provider::Agy);
+    assert_eq!(draft.permission_mode, PermissionMode::Plan);
+}
+
+#[test]
+fn a_saved_hermes_agent_does_not_keep_its_bypass_when_it_is_switched_away() {
+    let _theme = theme_guard();
+    let lab = Lab::new("Main", PathBuf::from("/tmp"), [0.0, 0.0]);
+    let agent = AgentConfig::new(lab.id, "Hera", "Engineer", Provider::Hermes);
+    let mut window = WindowBench::new(agent.clone(), lab, AgentStatus::Idle, AgentTab::Config);
+    window.click("Claude Code");
+    let draft = window.win_state.config_draft.clone().unwrap();
+    assert_eq!(draft.permission_mode, PermissionMode::AcceptEdits);
+    assert_eq!((draft.model.clone(), draft.effort), (None, None));
+    window.click("Hermes");
+    let draft = window.win_state.config_draft.clone().unwrap();
+    assert!(!is_config_dirty(&agent, &draft), "{draft:?}");
+}
+
+#[test]
+fn a_held_queue_can_be_released_from_the_chat_of_a_waiting_agent() {
+    let _theme = theme_guard();
+    let lab = Lab::new("Main", PathBuf::from("/tmp"), [0.0, 0.0]);
+    let agent = AgentConfig::new(lab.id, "Hera", "Engineer", Provider::Hermes);
+    let held = AgentStatus::Waiting {
+        model: "qwen4".to_string(),
+        place: 1,
+        held_until: Some(Utc::now() + chrono::Duration::minutes(12)),
+    };
+    let mut window = WindowBench::new(agent, lab, held, AgentTab::Chat);
+    let text = window.click("Start now anyway");
+    assert!(text.contains("at most 12 minutes"), "{text}");
+    assert!(text.contains("may still change files"), "{text}");
+    let released = |a: &AgentWindowAction| matches!(a, AgentWindowAction::ReleaseHermesQueue);
+    assert_eq!(window.actions.iter().filter(|a| released(a)).count(), 1);
+
+    window.status = AgentStatus::Waiting {
+        model: "qwen4".to_string(),
+        place: 1,
+        held_until: None,
+    };
+    let text = rendered_texts(&window.frame(Vec::new()).shapes).join("\n");
+    assert!(!text.contains("Start now anyway"), "{text}");
 }
 
 #[test]
@@ -6583,7 +6749,7 @@ fn the_chat_of_a_waiting_agent_says_what_it_waits_for() {
     let waiting = AgentStatus::Waiting {
         model: "qwen4".to_string(),
         place: 2,
-        after_lost_turn: false,
+        held_until: None,
     };
     let loading = AgentStatus::Loading {
         model: "qwen4".to_string(),
@@ -6601,12 +6767,23 @@ fn the_chat_of_a_waiting_agent_says_what_it_waits_for() {
 #[test]
 fn the_hermes_server_address_is_optional_and_a_bad_one_is_named() {
     let _theme = theme_guard();
-    const PROBLEM: &str = "https is not supported here";
+    const PROBLEM: &str = "Not saved.";
     for (address, is_bad) in [
         ("", false),
         ("http://192.168.1.10:8080/v1", false),
         ("https://models.home", true),
+        ("http://models.home/v1?api_key=sk-5150", true),
+        ("models.home:port", true),
     ] {
+        let settings = AppSettings {
+            hermes_server: address.to_string(),
+            ..AppSettings::default()
+        };
+        let raw = serde_json::to_string(&settings).unwrap();
+        let stored: AppSettings = serde_json::from_str(&raw).unwrap();
+        assert_eq!(stored.hermes_server, if is_bad { "" } else { address });
+        assert!(!raw.contains("5150"), "{raw}");
+
         let mut app_cfg = AppSettings {
             hermes_server: address.to_string(),
             ..AppSettings::default()

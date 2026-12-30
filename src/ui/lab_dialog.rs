@@ -573,15 +573,10 @@ impl AddAgentDialogState {
 }
 
 pub fn apply_provider_switch(agent: &mut AgentConfig, prev: Provider, next: Provider) {
-    let defaults = AgentConfig::new(agent.lab_id, "", "", next);
     agent.provider = next;
-    agent.model = defaults.model;
+    agent.model = None;
     if [prev, next].contains(&Provider::Hermes) {
-        agent.effort = defaults.effort;
-        agent.permission_mode = defaults.permission_mode;
-    }
-    if next == Provider::Hermes {
-        agent.capability_profile_id = None;
+        agent.adopt_provider_defaults();
     }
     let (prev_color, prev_shape) = prev.default_avatar();
     let (next_color, next_shape) = next.default_avatar();

@@ -19,7 +19,6 @@ pub enum Provider {
 pub const HERMES_DEFAULT_MODEL: &str = "qwen4";
 pub const HERMES_DEFAULT_EFFORT: EffortLevel = EffortLevel::Low;
 pub const UNSUPPORTED_PROVIDER: &str = "This agent's provider is not supported by this version of Agent Lab, so the agent cannot run. Choose another backend in its Config tab or update Agent Lab.";
-pub const HERMES_LOST_TURN_WAIT: &str = "An earlier Hermes turn may still be running, so the next one waits until it must have ended, at most 30 minutes.";
 pub const HERMES_NO_TERMINAL: &str = "The Terminal tab is not available for Hermes agents.";
 
 impl Provider {
@@ -387,6 +386,17 @@ fn default_true() -> bool {
 }
 
 impl AgentConfig {
+    pub fn adopt_provider_defaults(&mut self) {
+        let defaults = Self::new(self.lab_id, "", "", self.provider);
+        self.model = defaults.model;
+        self.effort = defaults.effort;
+        self.permission_mode = defaults.permission_mode;
+        if self.provider == Provider::Hermes {
+            self.capability_profile_id = None;
+            self.browser_access = defaults.browser_access;
+        }
+    }
+
     pub fn new(
         lab_id: Uuid,
         name: impl Into<String>,
@@ -488,7 +498,7 @@ pub enum AgentStatus {
     Waiting {
         model: String,
         place: usize,
-        after_lost_turn: bool,
+        held_until: Option<DateTime<Utc>>,
     },
     Loading {
         model: String,
@@ -531,19 +541,23 @@ impl AgentStatus {
         }
     }
 
-    pub fn wait_note(&self) -> Option<String> {
+    pub fn wait_note(&self, now: DateTime<Utc>) -> Option<String> {
         match self {
             AgentStatus::Waiting {
                 model,
                 place,
-                after_lost_turn,
+                held_until,
             } => {
                 let place = format!("Waiting for {model}, number {place} in the queue.");
-                Some(if *after_lost_turn {
-                    format!("{place} {HERMES_LOST_TURN_WAIT}")
-                } else {
-                    place
-                })
+                let Some(until) = held_until else {
+                    return Some(place);
+                };
+                let secs = until.signed_duration_since(now).num_seconds().max(1) as u64;
+                let minutes = secs.div_ceil(60);
+                let unit = if minutes == 1 { "minute" } else { "minutes" };
+                Some(format!(
+                    "{place} An earlier Hermes turn may still be running. The next one starts in at most {minutes} {unit}."
+                ))
             }
             AgentStatus::Loading { model } => {
                 Some(format!("Loading {model}, can take up to 3 minutes."))
@@ -610,31 +624,41 @@ mod tests {
 
     #[test]
     fn waiting_and_loading_are_busy_need_no_attention_and_say_what_goes_on() {
-        let waiting = |after_lost_turn| AgentStatus::Waiting {
+        let now = Utc::now();
+        let waiting = |held_until| AgentStatus::Waiting {
             model: "qwen4".to_string(),
             place: 2,
-            after_lost_turn,
+            held_until,
         };
+        let held = |secs| waiting(Some(now + chrono::Duration::seconds(secs)));
         let loading = AgentStatus::Loading {
             model: "qwen4".to_string(),
         };
-        for status in [waiting(false), waiting(true), loading.clone()] {
+        for status in [waiting(None), held(60), loading.clone()] {
             assert!(status.is_busy());
             assert_eq!(status.attention(0), None);
         }
-        assert_eq!(waiting(false).short_text(), "Waiting for qwen4 #2");
+        assert_eq!(waiting(None).short_text(), "Waiting for qwen4 #2");
         assert_eq!(
-            waiting(false).wait_note().unwrap(),
+            waiting(None).wait_note(now).unwrap(),
             "Waiting for qwen4, number 2 in the queue."
         );
-        let after_lost = waiting(true).wait_note().unwrap();
-        assert!(after_lost.ends_with(HERMES_LOST_TURN_WAIT));
+        for (secs, left) in [
+            (1741, "30 minutes"),
+            (61, "2 minutes"),
+            (60, "1 minute"),
+            (-5, "1 minute"),
+        ] {
+            let note = held(secs).wait_note(now).unwrap();
+            assert!(note.starts_with("Waiting for qwen4, number 2 in the queue. An earlier Hermes turn may still be running"), "{note}");
+            assert!(note.ends_with(&format!("at most {left}.")), "{note}");
+        }
         assert_eq!(loading.short_text(), "Loading qwen4");
         assert_eq!(
-            loading.wait_note().unwrap(),
+            loading.wait_note(now).unwrap(),
             "Loading qwen4, can take up to 3 minutes."
         );
-        assert_eq!(AgentStatus::Thinking.wait_note(), None);
+        assert_eq!(AgentStatus::Thinking.wait_note(now), None);
     }
 
     #[test]
