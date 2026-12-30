@@ -3,6 +3,7 @@ pub mod browser;
 pub mod capabilities;
 pub mod cdp;
 pub mod claude;
+pub mod hermes;
 pub mod manager;
 pub mod protocol;
 pub mod scheduler;

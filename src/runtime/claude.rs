@@ -228,6 +228,7 @@ pub(crate) async fn run_claude_turn_with(
         Provider::Claude,
         cmd,
         &req,
+        None,
         &event_tx,
         cancel_rx,
         cli_started.as_deref(),

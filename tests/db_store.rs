@@ -1810,6 +1810,46 @@ fn hermes_agents_survive_a_restart() {
 }
 
 #[test]
+fn a_hermes_session_record_is_replaced_and_goes_with_its_agent() {
+    use agent_lab::model::{HermesSession, TurnUsage};
+
+    let store = Store::open_in_memory().unwrap();
+    let lab = Lab::new("Local", PathBuf::from("/tmp/local-lab"), [0.0, 0.0]);
+    store.upsert_lab(&lab).unwrap();
+    let agents: Vec<AgentConfig> = ["Hera", "Rhea"]
+        .map(|name| AgentConfig::new(lab.id, name, "Worker", Provider::Hermes))
+        .to_vec();
+    let mut record = HermesSession {
+        session_id: "sess-1".to_string(),
+        launch: "{}".to_string(),
+        ..HermesSession::default()
+    };
+    for agent in &agents {
+        store.upsert_agent(agent).unwrap();
+        assert_eq!(store.hermes_session(agent.id).unwrap(), None);
+        store.save_hermes_session(agent.id, &record).unwrap();
+    }
+
+    record.session_id = "sess-2".to_string();
+    record.completed = true;
+    record.totals = TurnUsage {
+        input_tokens: 21_609,
+        ..TurnUsage::default()
+    };
+    store.save_hermes_session(agents[0].id, &record).unwrap();
+    let loaded = store.hermes_session(agents[0].id).unwrap();
+    assert_eq!(loaded.as_ref(), Some(&record));
+
+    store.delete_agent(agents[0].id).unwrap();
+    assert_eq!(store.hermes_session(agents[0].id).unwrap(), None);
+    store.save_hermes_session(agents[0].id, &record).unwrap();
+    assert_eq!(store.hermes_session(agents[0].id).unwrap(), None);
+    assert!(store.hermes_session(agents[1].id).unwrap().is_some());
+    store.delete_lab(lab.id).unwrap();
+    assert_eq!(store.hermes_session(agents[1].id).unwrap(), None);
+}
+
+#[test]
 fn an_unknown_provider_loads_as_unsupported_and_keeps_its_stored_name() {
     use rusqlite::Connection;
 

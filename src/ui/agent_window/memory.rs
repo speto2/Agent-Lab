@@ -88,11 +88,12 @@ pub(super) fn show_memory_tab(
             .color(pal.color_warn),
         );
     }
-    if !agent.is_overseer() && agent.provider == Provider::Agy {
+    if !agent.is_overseer() && matches!(agent.provider, Provider::Agy | Provider::Hermes) {
         ui.label(
-            RichText::new(
-                "Note: agy reads the system prompt on a conversation's first turn. Reset the session after changing notes.",
-            )
+            RichText::new(format!(
+                "Note: {} reads the system prompt on a conversation's first turn. Reset the session after changing notes.",
+                agent.provider.as_str()
+            ))
             .size(typo.scaled_ui(10.5))
             .color(pal.text_muted),
         );

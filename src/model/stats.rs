@@ -28,6 +28,41 @@ impl TurnUsage {
                 .saturating_add(self.thinking_tokens)
         }
     }
+
+    pub fn since(&self, earlier: &TurnUsage) -> TurnUsage {
+        let parts = |u: &TurnUsage| {
+            [
+                u.input_tokens,
+                u.output_tokens,
+                u.thinking_tokens,
+                u.cache_read_tokens,
+                u.cache_creation_tokens,
+                u.total_tokens,
+            ]
+        };
+        let (now, then) = (parts(self), parts(earlier));
+        let counters_restarted = now.iter().zip(&then).any(|(n, t)| n < t);
+        if counters_restarted {
+            return self.clone();
+        }
+        TurnUsage {
+            input_tokens: now[0] - then[0],
+            output_tokens: now[1] - then[1],
+            thinking_tokens: now[2] - then[2],
+            cache_read_tokens: now[3] - then[3],
+            cache_creation_tokens: now[4] - then[4],
+            total_tokens: now[5] - then[5],
+            ..self.clone()
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HermesSession {
+    pub session_id: String,
+    pub launch: String,
+    pub totals: TurnUsage,
+    pub completed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

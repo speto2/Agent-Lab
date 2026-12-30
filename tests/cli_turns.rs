@@ -41,6 +41,7 @@ fn request(provider: Provider, root: PathBuf) -> TurnRequest {
         capability_limits: None,
         agy_profile_dir: None,
         task_session: None,
+        hermes: None,
     }
 }
 

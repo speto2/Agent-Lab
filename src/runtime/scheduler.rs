@@ -16,7 +16,7 @@ use crate::model::{
 };
 use crate::runtime::capabilities::load_capability_state;
 use crate::runtime::protocol::{RuntimeEvent, TurnId, TurnOutcome, TurnRequest};
-use crate::ui::theme::{AppSettings, APP_SETTINGS_KEY};
+use crate::ui::theme::AppSettings;
 
 /// Renders `{{input}}`, `{{workflow.input}}`, `{{prev.output}}`, and `{{step.N.output}}` (1-indexed).
 ///
@@ -371,15 +371,8 @@ pub async fn execute_workflow_with_depth<E: StepExecutor>(
         );
         let behavior_reminder =
             crate::overseer::knowledge::active_behavior_reminder(&agent, &custom_presets);
-        let browser_mcp = (agent.browser_access == BrowserAccess::Attach).then(|| {
-            let settings: AppSettings = store
-                .get_setting(APP_SETTINGS_KEY)
-                .ok()
-                .flatten()
-                .and_then(|raw| serde_json::from_str(&raw).ok())
-                .unwrap_or_default();
-            settings.browser_mcp_raw()
-        });
+        let browser_mcp = (agent.browser_access == BrowserAccess::Attach)
+            .then(|| AppSettings::stored_in(&store).browser_mcp_raw());
         let req = TurnRequest {
             turn_id,
             agent: turn_agent,
@@ -399,6 +392,7 @@ pub async fn execute_workflow_with_depth<E: StepExecutor>(
             capability_limits: capabilities.limits_for(&agent),
             agy_profile_dir: None,
             task_session: None,
+            hermes: None,
         };
 
         let result = executor.execute_step(req).await;

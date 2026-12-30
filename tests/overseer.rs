@@ -1851,6 +1851,12 @@ fn snapshots_show_worker_session_size_and_idle_time() {
         "{lab}"
     );
     assert!(line(&env, "Designer").contains(" session=none"), "{env}");
+    w.agents[2].provider = Provider::Hermes;
+    let with_hermes = build_env_snapshot(&w.input());
+    assert!(
+        line(&with_hermes, "Builder").contains(" session=unknown idle=12m"),
+        "{with_hermes}"
+    );
     assert!(!line(&env, "Overseer").contains("session="), "{env}");
     assert!(!line(&lab, "Overseer").contains("session="), "{lab}");
 }

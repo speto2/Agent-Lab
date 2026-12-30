@@ -107,7 +107,13 @@ impl TurnSlots {
         write_session(store, agent_id, None);
     }
 
-    pub(crate) fn save_session(&self, store: &Store, agent_id: Uuid, turn_id: TurnId, sid: &str) {
+    pub(crate) fn save_session(
+        &self,
+        store: &Store,
+        agent_id: Uuid,
+        turn_id: TurnId,
+        sid: &str,
+    ) -> bool {
         let agents = self.lock();
         let is_wanted = agents
             .get(&agent_id)
@@ -115,6 +121,7 @@ impl TurnSlots {
         if is_wanted {
             write_session(store, agent_id, Some(sid));
         }
+        is_wanted
     }
 }
 

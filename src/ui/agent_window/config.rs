@@ -2,11 +2,13 @@ use eframe::egui::{self, Color32, CornerRadius, RichText, Stroke};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use super::hermes;
 use super::widgets::{paint_hairline, paint_status_dot};
 use super::{AgentWindowAction, AgentWindowState};
 use crate::model::{
     AgentConfig, AgentKind, AvatarShape, BehaviorPreset, BrowserAccess, CapabilityState,
-    EffortLevel, Lab, ModelOption, PermissionMode, PresetKind, Provider,
+    EffortLevel, Lab, ModelOption, PermissionMode, PresetKind, Provider, HERMES_DEFAULT_EFFORT,
+    HERMES_DEFAULT_MODEL,
 };
 use crate::overseer::memory::MEMORY_TTL_DAYS;
 use crate::ui::image_picker::ImagePickerState;
@@ -247,7 +249,10 @@ pub(super) fn show_config_tab(
                                 Provider::Claude,
                                 "Claude Code",
                             );
-                            if agent.provider.run_blocker().is_some() {
+                            if matches!(
+                                agent.provider,
+                                Provider::Hermes | Provider::Unsupported
+                            ) {
                                 ui.selectable_value(
                                     &mut draft.provider,
                                     agent.provider,
@@ -258,18 +263,24 @@ pub(super) fn show_config_tab(
                         ui.end_row();
 
                         ui.label("Model:");
+                        let is_hermes = draft.provider == Provider::Hermes;
                         let selected_model_txt = draft
                             .model
                             .as_deref()
                             .filter(|s| !s.is_empty())
-                            .unwrap_or("CLI Default")
+                            .unwrap_or(if is_hermes {
+                                HERMES_DEFAULT_MODEL
+                            } else {
+                                "CLI Default"
+                            })
                             .to_string();
                         egui::ComboBox::from_id_salt(("cfg_model", agent.id))
                             .selected_text(selected_model_txt)
                             .show_ui(ui, |ui| {
-                                if ui
-                                    .selectable_label(draft.model.is_none(), "CLI Default")
-                                    .clicked()
+                                if !is_hermes
+                                    && ui
+                                        .selectable_label(draft.model.is_none(), "CLI Default")
+                                        .clicked()
                                 {
                                     draft.model = None;
                                     win_state.custom_model_input.clear();
@@ -304,7 +315,16 @@ pub(super) fn show_config_tab(
                                             }
                                         }
                                     }
-                                    Provider::Hermes | Provider::Unsupported => {}
+                                    Provider::Hermes => {
+                                        for (id, label) in hermes::HERMES_MODELS {
+                                            let is_sel = draft.model.as_deref() == Some(id);
+                                            if ui.selectable_label(is_sel, label).clicked() {
+                                                draft.model = Some(id.to_string());
+                                                win_state.custom_model_input = id.to_string();
+                                            }
+                                        }
+                                    }
+                                    Provider::Unsupported => {}
                                 }
                             });
                         ui.end_row();
@@ -324,28 +344,36 @@ pub(super) fn show_config_tab(
                         ui.end_row();
 
                         ui.label("Reasoning Effort:");
-                        let effort_txt = draft.effort.map(|e| e.label()).unwrap_or("Default");
+                        let effort_txt = draft
+                            .effort
+                            .or(is_hermes.then_some(HERMES_DEFAULT_EFFORT))
+                            .map(|e| e.label())
+                            .unwrap_or("Default");
                         egui::ComboBox::from_id_salt(("cfg_effort", agent.id))
                             .selected_text(effort_txt)
                             .show_ui(ui, |ui| {
-                                ui.selectable_value(&mut draft.effort, None, "Default");
+                                if !is_hermes {
+                                    ui.selectable_value(&mut draft.effort, None, "Default");
+                                }
                                 for e in EffortLevel::ALL {
                                     ui.selectable_value(&mut draft.effort, Some(e), e.label());
                                 }
                             });
                         ui.end_row();
 
-                        ui.label("Capabilities:");
-                        if profile_dialog::show_profile_picker(
-                            ui,
-                            ("cfg_profile", agent.id),
-                            draft.provider,
-                            &mut draft.capability_profile_id,
-                            &capabilities.profiles,
-                        ) {
-                            actions.push(AgentWindowAction::OpenProfileManager);
+                        if !is_hermes {
+                            ui.label("Capabilities:");
+                            if profile_dialog::show_profile_picker(
+                                ui,
+                                ("cfg_profile", agent.id),
+                                draft.provider,
+                                &mut draft.capability_profile_id,
+                                &capabilities.profiles,
+                            ) {
+                                actions.push(AgentWindowAction::OpenProfileManager);
+                            }
+                            ui.end_row();
                         }
-                        ui.end_row();
                     });
                 if let Some(reason) = draft.provider.run_blocker() {
                     ui.add_space(4.0);
@@ -354,6 +382,9 @@ pub(super) fn show_config_tab(
                             .size(typo.scaled_ui(11.0))
                             .color(pal.color_warn),
                     );
+                }
+                if draft.provider == Provider::Hermes {
+                    hermes::show_runtime_notes(ui, agent, draft, busy, actions);
                 }
                 show_profile_notes(ui, agent, draft, &capabilities, busy, actions);
             });
@@ -368,14 +399,16 @@ pub(super) fn show_config_tab(
                         .selected_text(draft.permission_mode.label())
                         .show_ui(ui, |ui| {
                             for m in PermissionMode::ALL {
-                                ui.selectable_value(&mut draft.permission_mode, m, m.label())
-                                    .on_hover_text(m.description());
+                                if m.can_run_on(draft.provider) {
+                                    ui.selectable_value(&mut draft.permission_mode, m, m.label())
+                                        .on_hover_text(m.description_for(draft.provider));
+                                }
                             }
                         });
                 });
                 ui.add_space(4.0);
                 ui.label(
-                    RichText::new(draft.permission_mode.description())
+                    RichText::new(draft.permission_mode.description_for(draft.provider))
                         .size(typo.scaled_ui(11.0))
                         .color(theme::permission_color(draft.permission_mode)),
                 );
@@ -387,32 +420,10 @@ pub(super) fn show_config_tab(
                             .color(pal.color_warn),
                     );
                 }
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    ui.label("Browser Access:");
-                    egui::ComboBox::from_id_salt(("cfg_browser", agent.id))
-                        .selected_text(draft.browser_access.label())
-                        .show_ui(ui, |ui| {
-                            for mode in BrowserAccess::ALL {
-                                ui.selectable_value(&mut draft.browser_access, mode, mode.label())
-                                    .on_hover_text(mode.description());
-                            }
-                        });
-                });
-                ui.add_space(2.0);
-                ui.label(
-                    RichText::new(draft.browser_access.description())
-                        .size(typo.scaled_ui(11.0))
-                        .color(pal.text_secondary),
-                );
-                if draft.browser_access == BrowserAccess::Attach {
-                    ui.add_space(2.0);
-                    ui.label(
-                        RichText::new("This agent can act in your logged-in Chrome profile.")
-                            .size(typo.scaled_ui(11.0))
-                            .strong()
-                            .color(pal.color_error),
-                    );
+                if draft.provider == Provider::Hermes {
+                    hermes::show_browser_note(ui);
+                } else {
+                    show_browser_row(ui, agent, draft);
                 }
                 if agent.is_overseer() {
                     ui.add_space(6.0);
@@ -444,10 +455,17 @@ pub(super) fn show_config_tab(
 
                 ui.add_space(8.0);
                 ui.label(
-                    RichText::new("Agent Extra Folders (--add-dir):")
+                    RichText::new(if draft.provider == Provider::Hermes {
+                        "Agent Extra Folders:"
+                    } else {
+                        "Agent Extra Folders (--add-dir):"
+                    })
                         .size(typo.scaled_ui(11.5))
                         .color(pal.text_secondary),
                 );
+                if draft.provider == Provider::Hermes {
+                    hermes::show_folder_note(ui);
+                }
                 let mut remove_idx = None;
                 for (i, d) in draft.extra_dirs.iter().enumerate() {
                     ui.horizontal(|ui| {
@@ -485,6 +503,59 @@ pub(super) fn show_config_tab(
     }
 }
 
+fn show_browser_row(ui: &mut egui::Ui, agent: &AgentConfig, draft: &mut AgentConfig) {
+    let pal = theme::palette();
+    let typo = theme::typography();
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        ui.label("Browser Access:");
+        egui::ComboBox::from_id_salt(("cfg_browser", agent.id))
+            .selected_text(draft.browser_access.label())
+            .show_ui(ui, |ui| {
+                for mode in BrowserAccess::ALL {
+                    ui.selectable_value(&mut draft.browser_access, mode, mode.label())
+                        .on_hover_text(mode.description());
+                }
+            });
+    });
+    ui.add_space(2.0);
+    ui.label(
+        RichText::new(draft.browser_access.description())
+            .size(typo.scaled_ui(11.0))
+            .color(pal.text_secondary),
+    );
+    if draft.browser_access == BrowserAccess::Attach {
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new("This agent can act in your logged-in Chrome profile.")
+                .size(typo.scaled_ui(11.0))
+                .strong()
+                .color(pal.color_error),
+        );
+    }
+}
+
+pub(super) fn fresh_session_button(
+    ui: &mut egui::Ui,
+    agent_id: uuid::Uuid,
+    busy: bool,
+    unsaved: bool,
+    actions: &mut Vec<AgentWindowAction>,
+) {
+    let hint = if unsaved {
+        "Save the changes first"
+    } else {
+        "Wait until the agent is idle, its terminal is closed and no request waits for approval"
+    };
+    if ui
+        .add_enabled(!busy && !unsaved, egui::Button::new("Start fresh session"))
+        .on_disabled_hover_text(hint)
+        .clicked()
+    {
+        actions.push(AgentWindowAction::StartFreshSession(agent_id));
+    }
+}
+
 fn show_profile_notes(
     ui: &mut egui::Ui,
     agent: &AgentConfig,
@@ -512,18 +583,7 @@ fn show_profile_notes(
             .size(note_size)
             .color(pal.text_secondary),
         );
-        let hint = if unsaved {
-            "Save the changes first"
-        } else {
-            "Wait until the agent is idle, its terminal is closed and no request waits for approval"
-        };
-        if ui
-            .add_enabled(!busy && !unsaved, egui::Button::new("Start fresh session"))
-            .on_disabled_hover_text(hint)
-            .clicked()
-        {
-            actions.push(AgentWindowAction::StartFreshSession(agent.id));
-        }
+        fresh_session_button(ui, agent.id, busy, unsaved, actions);
     }
     let profile = draft
         .capability_profile_id

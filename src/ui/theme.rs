@@ -159,6 +159,7 @@ pub struct AppSettings {
     pub browser_profile_dir: Option<PathBuf>,
     pub remote_enabled: bool,
     pub remote_port: u16,
+    pub hermes_provider: String,
 }
 
 impl Default for AppSettings {
@@ -182,11 +183,21 @@ impl Default for AppSettings {
             browser_profile_dir: None,
             remote_enabled: false,
             remote_port: crate::remote::DEFAULT_REMOTE_PORT,
+            hermes_provider: String::new(),
         }
     }
 }
 
 impl AppSettings {
+    pub fn stored_in(store: &crate::db::Store) -> Self {
+        store
+            .get_setting(APP_SETTINGS_KEY)
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default()
+    }
+
     pub fn try_browser_mcp(&self) -> Result<crate::runtime::browser::BrowserMcp, String> {
         crate::runtime::browser::BrowserMcp::try_new(
             &self.browser_cdp_host,

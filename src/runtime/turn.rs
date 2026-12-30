@@ -1,23 +1,34 @@
+use rustix::process::{kill_process, Pid, Signal};
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::process::{ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
-use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::process::Command;
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdout, Command};
 use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinHandle;
+use tokio::time::{sleep_until, timeout, Instant as TokioInstant};
 
 use crate::model::{
     is_valid_agy_mcp_server_name, AgentStatus, BrowserAccess, Provider, StationKind, TurnUsage,
     BROWSER_MCP_NAME,
 };
 use crate::runtime::browser::preflight_browser;
+use crate::runtime::hermes::{
+    announced_session, missing_text, parse_hermes_stream_line, turn_failure, HERMES_STOP_UNCERTAIN,
+};
 use crate::runtime::protocol::{
     apply_cli_env_overrides, classify_tool_station, extract_subagent_spawns,
     is_expected_agy_mcp_deny, looks_like_permission_block, parse_stream_json_line, read_line_lossy,
     strip_host_hook_env, summarize_tool_call, ParsedStreamItem, RuntimeEvent, SubAgentSpawn,
     TurnOutcome, TurnRequest, TURN_CANCELLED,
 };
+
+const HERMES_SETTLE_TIME: Duration = Duration::from_secs(1);
+const HERMES_SESSION_LIMIT: Duration = Duration::from_secs(10);
+const HERMES_INTERRUPT_GRACE: Duration = Duration::from_secs(2);
+const HERMES_STDERR_LIMIT: Duration = Duration::from_secs(1);
 
 struct TurnStream<'a> {
     req: &'a TurnRequest,
@@ -35,6 +46,10 @@ struct TurnStream<'a> {
     reported_duration: f64,
     permission_blocked: Option<String>,
     final_error: Option<String>,
+    has_result: bool,
+    session_announced: Option<TokioInstant>,
+    has_worked: bool,
+    text_after_last_tool: usize,
 }
 
 impl<'a> TurnStream<'a> {
@@ -59,6 +74,10 @@ impl<'a> TurnStream<'a> {
             reported_duration: 0.0,
             permission_blocked: None,
             final_error: None,
+            has_result: false,
+            session_announced: None,
+            has_worked: false,
+            text_after_last_tool: 0,
         }
     }
 
@@ -75,6 +94,7 @@ impl<'a> TurnStream<'a> {
                 }
             }
             ParsedStreamItem::TextDelta(delta) => {
+                self.has_worked = true;
                 self.accumulated_text.push_str(&delta);
                 self.emit(RuntimeEvent::TextDelta {
                     agent_id,
@@ -84,6 +104,26 @@ impl<'a> TurnStream<'a> {
             }
             ParsedStreamItem::FullAssistantText(full) => self.apply_full_text(full),
             ParsedStreamItem::ToolUse { id, name, args } => self.apply_tool_use(id, name, args),
+            ParsedStreamItem::ToolDenied { id, reason } => {
+                self.emit(RuntimeEvent::ToolDenied {
+                    agent_id,
+                    turn_id,
+                    call_id: id,
+                    reason,
+                });
+                self.emit(RuntimeEvent::StatusChanged {
+                    agent_id,
+                    turn_id,
+                    status: AgentStatus::Thinking,
+                });
+            }
+            ParsedStreamItem::MissedText(full) => {
+                let after_tool = self.text_after_last_tool;
+                let missing = missing_text(&self.accumulated_text, after_tool, &full);
+                if !missing.is_empty() {
+                    self.apply(ParsedStreamItem::TextDelta(missing));
+                }
+            }
             ParsedStreamItem::SubAgents { spawns, .. } => {
                 for spawn in spawns {
                     self.announce_subagent(spawn);
@@ -144,6 +184,7 @@ impl<'a> TurnStream<'a> {
                 is_error,
                 error_msg,
             } => {
+                self.has_result = true;
                 if let Some(sid) = session_id {
                     self.bind_session(sid);
                 }
@@ -170,6 +211,28 @@ impl<'a> TurnStream<'a> {
             turn_id: self.req.turn_id,
             session_id: sid,
         });
+    }
+
+    fn announce_session(&mut self, sid: String, at: TokioInstant) {
+        self.session_announced.get_or_insert(at);
+        if !self.has_result {
+            self.apply(ParsedStreamItem::SessionId(sid));
+        }
+    }
+
+    fn apply_while_stopping(&mut self, item: ParsedStreamItem) {
+        match item {
+            ParsedStreamItem::FinalResult { session_id, .. } => {
+                if let Some(sid) = session_id {
+                    self.apply(ParsedStreamItem::SessionId(sid));
+                }
+                self.has_result = true;
+            }
+            ParsedStreamItem::TextDelta(_) | ParsedStreamItem::ToolUse { .. } => {
+                self.has_worked = true;
+            }
+            _ => {}
+        }
     }
 
     fn is_expected_mcp_deny(&self, text: &str) -> bool {
@@ -222,6 +285,8 @@ impl<'a> TurnStream<'a> {
         // once, and re-announce it only when the later report refines the
         // summary or station so the UI can update its record in place.
         let (agent_id, turn_id) = (self.req.agent.id, self.req.turn_id);
+        self.has_worked = true;
+        self.text_after_last_tool = self.accumulated_text.len();
         let station = classify_tool_station(&name, args.as_ref(), &self.lab_folders);
         let summary = summarize_tool_call(&name, args.as_ref());
         let is_new = id == "call" || !self.seen_tools.contains_key(&id);
@@ -283,6 +348,12 @@ impl<'a> TurnStream<'a> {
         stderr_text: &str,
         elapsed_secs: f64,
     ) -> Result<TurnOutcome, String> {
+        if self.provider == Provider::Hermes {
+            let reported = self.final_error.take();
+            if let Some(error) = turn_failure(reported, self.has_result, exit_status, stderr_text) {
+                return Err(error);
+            }
+        }
         if let Some(err) = self.final_error.take() {
             if looks_like_permission_block(&err)
                 && !self.is_expected_mcp_deny(&err)
@@ -331,10 +402,108 @@ impl<'a> TurnStream<'a> {
     }
 }
 
+async fn wait_until_hermes_can_stop(
+    stream: &mut TurnStream<'_>,
+    reader: &mut BufReader<ChildStdout>,
+    line_buf: &mut Vec<u8>,
+    sessions: &mut mpsc::UnboundedReceiver<(String, TokioInstant)>,
+) -> bool {
+    let give_up_at = TokioInstant::now() + HERMES_SESSION_LIMIT;
+    loop {
+        if stream.has_worked || stream.has_result {
+            return true;
+        }
+        let settled_at = stream.session_announced.map(|at| at + HERMES_SETTLE_TIME);
+        tokio::select! {
+            biased;
+            Some((sid, at)) = sessions.recv() => stream.announce_session(sid, at),
+            line = read_line_lossy(reader, line_buf) => match line {
+                Ok(Some(line)) => {
+                    for item in parse_hermes_stream_line(&line) {
+                        stream.apply_while_stopping(item);
+                    }
+                }
+                Ok(None) | Err(_) => {
+                    let _ = timeout(HERMES_STDERR_LIMIT, async {
+                        while let Some((sid, at)) = sessions.recv().await {
+                            stream.announce_session(sid, at);
+                        }
+                    })
+                    .await;
+                    return stream
+                        .session_announced
+                        .is_none_or(|at| at.elapsed() >= HERMES_SETTLE_TIME);
+                }
+            },
+            _ = sleep_until(settled_at.unwrap_or(give_up_at)) => return settled_at.is_some(),
+        }
+    }
+}
+
+async fn interrupt_hermes(
+    child: &mut Child,
+    stream: &mut TurnStream<'_>,
+    reader: &mut BufReader<ChildStdout>,
+    line_buf: &mut Vec<u8>,
+) {
+    let pid = child.id().and_then(|id| Pid::from_raw(id as i32));
+    if !pid.is_some_and(|pid| kill_process(pid, Signal::INT).is_ok()) {
+        return;
+    }
+    let _ = timeout(HERMES_INTERRUPT_GRACE, async {
+        while let Ok(Some(line)) = read_line_lossy(reader, line_buf).await {
+            for item in parse_hermes_stream_line(&line) {
+                stream.apply_while_stopping(item);
+            }
+        }
+        let _ = child.wait().await;
+    })
+    .await;
+}
+
+async fn stop_turn(
+    child: &mut Child,
+    stream: &mut TurnStream<'_>,
+    reader: &mut BufReader<ChildStdout>,
+    line_buf: &mut Vec<u8>,
+    stderr_task: JoinHandle<String>,
+    sessions: &mut mpsc::UnboundedReceiver<(String, TokioInstant)>,
+) {
+    if stream.provider != Provider::Hermes {
+        let _ = child.kill().await;
+        return;
+    }
+    let could_stop = wait_until_hermes_can_stop(stream, reader, line_buf, sessions).await;
+    interrupt_hermes(child, stream, reader, line_buf).await;
+    let _ = child.kill().await;
+    let _ = timeout(HERMES_STDERR_LIMIT, stderr_task).await;
+    while let Ok((sid, at)) = sessions.try_recv() {
+        stream.announce_session(sid, at);
+    }
+    if !could_stop {
+        stream.emit(RuntimeEvent::TurnWarning {
+            agent_id: stream.req.agent.id,
+            message: HERMES_STOP_UNCERTAIN.to_string(),
+        });
+    }
+}
+
+fn spawn_error(provider: Provider, req: &TurnRequest, error: std::io::Error) -> String {
+    let program = provider.as_str();
+    let is_missing = error.kind() == std::io::ErrorKind::NotFound && req.lab.root_path.is_dir();
+    if provider == Provider::Hermes && is_missing {
+        return format!(
+            "`{program}` was not found. Install Hermes, or start Agent Lab with its folder on PATH."
+        );
+    }
+    format!("Failed to spawn `{program}`: {error}")
+}
+
 pub(crate) async fn run_cli_turn(
     provider: Provider,
     mut cmd: Command,
     req: &TurnRequest,
+    stdin_text: Option<String>,
     event_tx: &mpsc::UnboundedSender<RuntimeEvent>,
     mut cancel_rx: oneshot::Receiver<()>,
     cli_started: Option<&AtomicBool>,
@@ -353,17 +522,26 @@ pub(crate) async fn run_cli_turn(
     strip_host_hook_env(&mut cmd);
     apply_cli_env_overrides(cmd.as_std_mut());
     cmd.current_dir(&req.lab.root_path);
-    cmd.stdin(Stdio::null());
+    cmd.stdin(if stdin_text.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    });
     // A turn dropped by the manager timeout must not leave the CLI running.
     cmd.kill_on_drop(true);
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("Failed to spawn `{program}`: {e}"))?;
+    let mut child = cmd.spawn().map_err(|e| spawn_error(provider, req, e))?;
     if let Some(flag) = cli_started {
         flag.store(true, Ordering::Release);
+    }
+    if let (Some(text), Some(mut stdin)) = (stdin_text, child.stdin.take()) {
+        tokio::spawn(async move {
+            if let Err(e) = stdin.write_all(text.as_bytes()).await {
+                tracing::warn!("Failed to send the whole prompt to {program}: {e}");
+            }
+        });
     }
     let stdout = child
         .stdout
@@ -374,10 +552,16 @@ pub(crate) async fn run_cli_turn(
         .take()
         .ok_or_else(|| format!("Failed to capture {program} stderr"))?;
 
-    let stderr_task = tokio::spawn(async move {
+    let (session_tx, mut sessions) = mpsc::unbounded_channel();
+    let mut stderr_task = tokio::spawn(async move {
         let mut reader = BufReader::new(stderr).lines();
         let mut buf = String::new();
         while let Ok(Some(line)) = reader.next_line().await {
+            if provider == Provider::Hermes {
+                if let Some(sid) = announced_session(&line) {
+                    let _ = session_tx.send((sid.to_string(), TokioInstant::now()));
+                }
+            }
             if !buf.is_empty() {
                 buf.push('\n');
             }
@@ -389,16 +573,22 @@ pub(crate) async fn run_cli_turn(
     let mut reader = BufReader::new(stdout);
     let mut line_buf: Vec<u8> = Vec::new();
     let mut stream = TurnStream::new(req, provider, event_tx);
+    let parse_line = if provider == Provider::Hermes {
+        parse_hermes_stream_line
+    } else {
+        parse_stream_json_line
+    };
 
     loop {
         tokio::select! {
             _ = &mut cancel_rx => {
-                let _ = child.kill().await;
+                stop_turn(&mut child, &mut stream, &mut reader, &mut line_buf, stderr_task, &mut sessions).await;
                 return Err(TURN_CANCELLED.to_string());
             }
+            Some((sid, at)) = sessions.recv() => stream.announce_session(sid, at),
             line_res = read_line_lossy(&mut reader, &mut line_buf) => match line_res {
                 Ok(Some(line)) => {
-                    for item in parse_stream_json_line(&line) {
+                    for item in parse_line(&line) {
                         stream.apply(item);
                     }
                 }
@@ -418,14 +608,17 @@ pub(crate) async fn run_cli_turn(
             .wait()
             .await
             .map_err(|e| format!("Failed awaiting {program} exit: {e}"))?;
-        Ok::<_, String>((status, stderr_task.await.unwrap_or_default()))
+        Ok::<_, String>((status, (&mut stderr_task).await.unwrap_or_default()))
     };
     let (exit_status, stderr_text) = tokio::select! {
         res = exit => res?,
         _ = &mut cancel_rx => {
-            let _ = child.kill().await;
+            stop_turn(&mut child, &mut stream, &mut reader, &mut line_buf, stderr_task, &mut sessions).await;
             return Err(TURN_CANCELLED.to_string());
         }
     };
+    while let Ok((sid, at)) = sessions.try_recv() {
+        stream.announce_session(sid, at);
+    }
     stream.finish(exit_status, &stderr_text, started.elapsed().as_secs_f64())
 }

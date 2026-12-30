@@ -16,8 +16,8 @@ pub enum Provider {
     Unsupported,
 }
 
-pub const HERMES_CANNOT_RUN: &str =
-    "Hermes agents cannot run yet. This version of Agent Lab can only store and show them.";
+pub const HERMES_DEFAULT_MODEL: &str = "qwen4";
+pub const HERMES_DEFAULT_EFFORT: EffortLevel = EffortLevel::Low;
 pub const UNSUPPORTED_PROVIDER: &str = "This agent's provider is not supported by this version of Agent Lab, so the agent cannot run. Choose another backend in its Config tab or update Agent Lab.";
 pub const HERMES_NO_TERMINAL: &str = "The Terminal tab is not available for Hermes agents.";
 
@@ -60,8 +60,7 @@ impl Provider {
 
     pub fn run_blocker(&self) -> Option<&'static str> {
         match self {
-            Provider::Agy | Provider::Claude => None,
-            Provider::Hermes => Some(HERMES_CANNOT_RUN),
+            Provider::Agy | Provider::Claude | Provider::Hermes => None,
             Provider::Unsupported => Some(UNSUPPORTED_PROVIDER),
         }
     }
@@ -141,6 +140,26 @@ impl PermissionMode {
             PermissionMode::Sandbox => "Autonomous, but shell commands run inside the CLI's OS sandbox (agy --sandbox; claude sandbox.enabled).",
             PermissionMode::Bypass => "Skips all CLI permission checks (--dangerously-skip-permissions). Use with care.",
         }
+    }
+
+    pub fn description_for(&self, provider: Provider) -> &'static str {
+        match (provider, self) {
+            (Provider::Hermes, PermissionMode::Plan | PermissionMode::Sandbox) => {
+                "Hermes cannot enforce this mode, so its turns are refused. Choose another mode."
+            }
+            (Provider::Hermes, PermissionMode::AcceptEdits | PermissionMode::Auto) => {
+                "Edits files and runs commands without asking. Hermes refuses commands it finds dangerous, unless your Hermes settings allow them."
+            }
+            (Provider::Hermes, PermissionMode::Bypass) => {
+                "Runs every command without asking (--yolo). Use with care."
+            }
+            _ => self.description(),
+        }
+    }
+
+    pub fn can_run_on(&self, provider: Provider) -> bool {
+        provider != Provider::Hermes
+            || !matches!(self, PermissionMode::Plan | PermissionMode::Sandbox)
     }
 
     pub fn is_elevated(&self) -> bool {
@@ -374,6 +393,7 @@ impl AgentConfig {
         provider: Provider,
     ) -> Self {
         let (color, shape) = provider.default_avatar();
+        let is_hermes = provider == Provider::Hermes;
         Self {
             id: Uuid::new_v4(),
             lab_id,
@@ -382,9 +402,13 @@ impl AgentConfig {
             role_id: None,
             personality_id: None,
             provider,
-            model: None,
-            permission_mode: PermissionMode::AcceptEdits,
-            effort: None,
+            model: is_hermes.then(|| HERMES_DEFAULT_MODEL.to_string()),
+            permission_mode: if is_hermes {
+                PermissionMode::Bypass
+            } else {
+                PermissionMode::AcceptEdits
+            },
+            effort: is_hermes.then_some(HERMES_DEFAULT_EFFORT),
             system_prompt: String::new(),
             extra_dirs: Vec::new(),
             avatar_color: color,
@@ -624,13 +648,12 @@ mod tests {
     }
 
     #[test]
-    fn hermes_and_unsupported_agents_say_why_they_cannot_run() {
+    fn unsupported_agents_say_why_they_cannot_run_and_hermes_has_no_terminal() {
         for provider in [Provider::Agy, Provider::Claude] {
             assert_eq!(provider.run_blocker(), None);
             assert_eq!(provider.terminal_blocker(), None);
         }
-        let hermes = Provider::Hermes.run_blocker().unwrap();
-        assert!(hermes.contains("Hermes") && hermes.contains("cannot run yet"));
+        assert_eq!(Provider::Hermes.run_blocker(), None);
         let unsupported = Provider::Unsupported.run_blocker().unwrap();
         assert!(unsupported.contains("not supported"));
         assert!(Provider::Hermes.terminal_blocker().is_some());

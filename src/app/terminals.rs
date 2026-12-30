@@ -121,6 +121,7 @@ impl AgentLabApp {
             capability_limits,
             agy_profile_dir,
             task_session: None,
+            hermes: None,
         };
 
         let has_session = agent.session_id.as_deref().is_some_and(|s| !s.is_empty());

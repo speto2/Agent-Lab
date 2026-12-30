@@ -206,6 +206,7 @@ impl AgentLabApp {
                 capability_limits,
                 agy_profile_dir: None,
                 task_session,
+                hermes: None,
             }),
         });
     }

@@ -10,14 +10,14 @@ use uuid::Uuid;
 
 use crate::db::Store;
 use crate::model::{
-    AgentStatus, AgentUsageStats, LabGitStatus, Provider, TaskSession, HERMES_CANNOT_RUN,
-    UNSUPPORTED_PROVIDER,
+    AgentStatus, AgentUsageStats, LabGitStatus, Provider, TaskSession, UNSUPPORTED_PROVIDER,
 };
 use crate::runtime::agy::{
     fetch_agy_mcps, fetch_agy_models, fetch_agy_usage, run_agy_turn_with_root,
 };
 use crate::runtime::capabilities::{default_agy_profile_root, remove_agy_profile_dir};
 use crate::runtime::claude::{fetch_claude_mcps, read_claude_local_stats, run_claude_turn_with};
+use crate::runtime::hermes::run_hermes_turn;
 use crate::runtime::protocol::{
     parse_git_status_porcelain, run_discovery_command, RuntimeEvent, SessionPolicy,
     SessionResetReason, TurnId, TurnOutcome, TurnRequest, TURN_CANCELLED,
@@ -26,6 +26,9 @@ use crate::runtime::protocol::{
 use crate::runtime::scheduler::execute_workflow;
 use crate::runtime::scheduler::{claim_due_workflows, execute_workflow_with_depth, StepExecutor};
 use crate::runtime::turn_slots::TurnSlots;
+
+mod hermes_sessions;
+use hermes_sessions::{hermes_launch, save_hermes_session};
 
 /// Returns `true` when an existing session has been idle at least
 /// `policy.idle_reset_secs` and its last context reached `policy.min_context_tokens`.
@@ -210,6 +213,7 @@ type CliLauncher = Box<
 >;
 
 fn launch_cli_with_profile_root(agy_profile_root: std::path::PathBuf) -> CliLauncher {
+    let hermes_checked = Arc::new(AtomicBool::new(false));
     Box::new(move |req, events, cancel_rx, cli_started| {
         let root = agy_profile_root.clone();
         match req.agent.provider {
@@ -222,7 +226,21 @@ fn launch_cli_with_profile_root(agy_profile_root: std::path::PathBuf) -> CliLaun
                 cancel_rx,
                 Some(cli_started),
             )),
-            Provider::Hermes => Box::pin(async { Err(HERMES_CANNOT_RUN.to_string()) }),
+            Provider::Hermes => {
+                let checked = hermes_checked.clone();
+                Box::pin(async move {
+                    let program = std::path::Path::new("hermes");
+                    run_hermes_turn(
+                        req,
+                        program,
+                        events,
+                        cancel_rx,
+                        Some(&cli_started),
+                        &checked,
+                    )
+                    .await
+                })
+            }
             Provider::Unsupported => Box::pin(async { Err(UNSUPPORTED_PROVIDER.to_string()) }),
         }
     })
@@ -497,7 +515,14 @@ impl TurnRunner {
         }
 
         let policy = self.session_policy();
-        self.apply_session_policy(&mut req, policy, replaces_running);
+        let hermes = if req.agent.provider == Provider::Hermes {
+            let launch = hermes_launch(&self.store, &req)?;
+            Some(self.start_hermes_turn(&mut req, launch, policy, replaces_running)?)
+        } else {
+            self.apply_session_policy(&mut req, policy, replaces_running);
+            None
+        };
+        let keeps_session = hermes.as_ref().is_none_or(|h| h.keeps_session());
 
         // Bridge child events so each one triggers UI repaint
         let (inner_tx, mut inner_rx) = mpsc::unbounded_channel::<RuntimeEvent>();
@@ -505,10 +530,17 @@ impl TurnRunner {
         let repaint_clone = self.repaint_ctx.clone();
         let store_clone = self.store.clone();
         let slots = self.slots.clone();
+        let hermes_turn = hermes.clone();
         let forwarder = tokio::spawn(async move {
             while let Some(ev) = inner_rx.recv().await {
                 if let RuntimeEvent::SessionBound { ref session_id, .. } = ev {
-                    slots.save_session(&store_clone, agent_id, turn_id, session_id);
+                    if !keeps_session {
+                        continue;
+                    }
+                    let is_saved = slots.save_session(&store_clone, agent_id, turn_id, session_id);
+                    if let Some(hermes) = hermes_turn.as_ref().filter(|_| is_saved) {
+                        save_hermes_session(&store_clone, agent_id, &hermes.bound(session_id));
+                    }
                 }
                 let _ = ui_tx.send(ev);
                 if let Ok(guard) = repaint_clone.lock() {
@@ -536,7 +568,7 @@ impl TurnRunner {
 
         let _ = forwarder.await;
 
-        let outcome = match result {
+        let mut outcome = match result {
             Ok(outcome) => outcome,
             Err(err) => {
                 if cli_started.load(Ordering::Acquire) {
@@ -546,8 +578,19 @@ impl TurnRunner {
             }
         };
 
-        if let Some(ref sid) = outcome.session_id {
-            self.slots.save_session(&self.store, agent_id, turn_id, sid);
+        if !keeps_session {
+            outcome.session_id = None;
+        }
+        let is_saved = outcome
+            .session_id
+            .as_deref()
+            .is_some_and(|sid| self.slots.save_session(&self.store, agent_id, turn_id, sid));
+        if let Some(hermes) = hermes {
+            let (usage, session) = hermes.completed(&outcome);
+            outcome.usage = usage;
+            if is_saved {
+                save_hermes_session(&self.store, agent_id, &session);
+            }
         }
 
         // Update persistent usage stats

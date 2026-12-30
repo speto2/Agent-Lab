@@ -62,12 +62,6 @@ pub fn agy_settings_json(denies: &[String]) -> Option<String> {
 pub fn build_agy_args(req: &TurnRequest) -> Vec<OsString> {
     let mut args: Vec<OsString> = vec!["--output-format".into(), "stream-json".into()];
 
-    let has_session = req
-        .agent
-        .session_id
-        .as_deref()
-        .is_some_and(|s| !s.is_empty());
-
     if let Some(sid) = req.agent.session_id.as_deref().filter(|s| !s.is_empty()) {
         args.push("--conversation".into());
         args.push(sid.into());
@@ -82,58 +76,51 @@ pub fn build_agy_args(req: &TurnRequest) -> Vec<OsString> {
     let browser_hint = (req.agent.browser_access == BrowserAccess::Attach
         && req.browser_mcp.is_some())
     .then_some(BROWSER_ATTACH_PROMPT_HINT);
-    let sys = req.agent.system_prompt.trim();
-    let prompt_text = if req.raw_prompt {
-        req.prompt.clone()
-    } else if (!has_session || req.force_system_prompt)
-        && (!sys.is_empty() || browser_hint.is_some())
-    {
-        let mut sections = Vec::new();
-        if !sys.is_empty() {
-            sections.push(format!("[System Persona & Instructions]\n{sys}"));
-        }
-        if let Some(hint) = browser_hint {
-            sections.push(format!("[Browser Access]\n{hint}"));
-        }
-        format!(
-            "{}\n\n[User Request]\n{}",
-            sections.join("\n\n"),
-            req.prompt
-        )
-    } else if has_session {
-        let mut headers = Vec::new();
-        if let Some(reminder) = req
-            .behavior_reminder
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            headers.push(format!("[Active Role & Personality]\n{reminder}"));
-        }
-        if let Some(reminder) = req
-            .worker_reminder
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            headers.push(format!("[Agent Lab]\n{reminder}"));
-        }
-        if let Some(hint) = browser_hint {
-            headers.push(format!("[Browser Access]\n{hint}"));
-        }
-        if headers.is_empty() {
-            req.prompt.clone()
-        } else {
-            format!("{}\n\n[User Request]\n{}", headers.join("\n\n"), req.prompt)
-        }
-    } else {
-        req.prompt.clone()
-    };
+    let browser_note = browser_hint.map(|hint| format!("[Browser Access]\n{hint}"));
+    let prompt_text = prompt_with_headers(req, browser_note);
     // `-p` / `--print` takes the prompt as its value in `agy`, so place it
     // directly before the prompt instead of before other flags.
     args.push("-p".into());
     args.push(prompt_text.into());
     args
+}
+
+pub(crate) fn prompt_with_headers(req: &TurnRequest, note: Option<String>) -> String {
+    if req.raw_prompt {
+        return req.prompt.clone();
+    }
+    let has_session = req
+        .agent
+        .session_id
+        .as_deref()
+        .is_some_and(|s| !s.is_empty());
+    let sys = req.agent.system_prompt.trim();
+    let sends_instructions = (!has_session || req.force_system_prompt) && !sys.is_empty();
+    let sends_reminders = has_session && !(req.force_system_prompt && note.is_some());
+
+    let mut sections = Vec::new();
+    if sends_instructions {
+        sections.push(format!("[System Persona & Instructions]\n{sys}"));
+    } else if sends_reminders {
+        let reminders = [
+            ("Active Role & Personality", &req.behavior_reminder),
+            ("Agent Lab", &req.worker_reminder),
+        ];
+        for (title, reminder) in reminders {
+            if let Some(text) = reminder.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                sections.push(format!("[{title}]\n{text}"));
+            }
+        }
+    }
+    sections.extend(note);
+    if sections.is_empty() {
+        return req.prompt.clone();
+    }
+    format!(
+        "{}\n\n[User Request]\n{}",
+        sections.join("\n\n"),
+        req.prompt
+    )
 }
 
 /// Builds the `agy` argument list for an interactive (TUI) session in the
@@ -278,6 +265,7 @@ pub async fn run_agy_turn_with_program(
         Provider::Agy,
         cmd,
         &req,
+        None,
         &event_tx,
         cancel_rx,
         cli_started.as_deref(),

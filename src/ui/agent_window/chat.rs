@@ -234,6 +234,10 @@ fn show_chat_empty_state(ui: &mut egui::Ui, agent: &AgentConfig, role_name: &str
                     );
                     let (note, color) = match agent.provider.run_blocker() {
                         Some(reason) => (reason.to_string(), pal.color_warn),
+                        None if agent.provider == crate::model::Provider::Hermes => (
+                            "Ready on your own model server through Hermes. The first message can take a minute while the model loads.".to_string(),
+                            pal.text_secondary,
+                        ),
                         None => (
                             format!(
                                 "Ready on local {} subscription — no API keys required.",

@@ -1,7 +1,8 @@
 use agent_lab::db::Store;
 use agent_lab::model::{
     AgentConfig, AgentStatus, AgentUsageStats, AgyQuotaSnapshot, ClaudeDailyActivity,
-    ClaudeRateLimitWindow, ClaudeUsageSnapshot, Lab, Provider, QuotaBucket, QuotaGroup,
+    ClaudeRateLimitWindow, ClaudeUsageSnapshot, EffortLevel, Lab, PermissionMode, Provider,
+    QuotaBucket, QuotaGroup,
 };
 use agent_lab::remote::auth::{PairedDevice, PairingCode, PairingStatus};
 use agent_lab::remote::RemoteStatus;
@@ -6245,14 +6246,18 @@ fn sidebar_uses_only_available_font_glyphs_and_never_overlaps_long_lab_names() {
 }
 
 fn agent_tab_text(agent: &AgentConfig, lab: &Lab, active_tab: AgentTab) -> String {
-    let ctx = egui::Context::default();
-    let stats = AgentUsageStats::empty(agent.id);
-    let labs = [lab.clone()];
     let mut win_state = AgentWindowState {
         active_tab,
         ..Default::default()
     };
-    frame_texts(&ctx, |ctx| {
+    agent_window_text(agent, lab, &mut win_state)
+}
+
+fn agent_window_text(agent: &AgentConfig, lab: &Lab, win_state: &mut AgentWindowState) -> String {
+    let ctx = egui::Context::default();
+    let stats = AgentUsageStats::empty(agent.id);
+    let labs = [lab.clone()];
+    let mut show = |ctx: &egui::Context| {
         let _ = show_agent_window(
             ctx,
             agent,
@@ -6264,43 +6269,144 @@ fn agent_tab_text(agent: &AgentConfig, lab: &Lab, active_tab: AgentTab) -> Strin
             None,
             &[],
             None,
-            &mut win_state,
+            win_state,
             None,
             &[],
             &[],
             &[],
             &[],
         );
-    })
-    .join("\n")
+    };
+    let mut texts = frame_texts(&ctx, &mut show);
+    let window = egui::Id::new(("agent_win", agent.id));
+    let center = ctx.memory(|m| m.area_rect(window)).unwrap().center();
+    for _ in 0..12 {
+        let events = vec![
+            egui::Event::PointerMoved(center),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, -200.0),
+                modifiers: egui::Modifiers::default(),
+            },
+        ];
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1400.0, 900.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let out = ctx.run(raw_input, &mut show);
+        texts.extend(rendered_texts(&out.shapes));
+    }
+    texts.join("\n")
 }
 
 #[test]
-fn hermes_and_unsupported_agents_are_shown_with_the_reason_they_cannot_run() {
+fn unsupported_agents_are_shown_with_the_reason_they_cannot_run() {
     let _theme = theme_guard();
     let lab = Lab::new("Main", PathBuf::from("/tmp"), [0.0, 0.0]);
-    for provider in [Provider::Hermes, Provider::Unsupported] {
-        let agent = AgentConfig::new(lab.id, "Hera", "Engineer", provider);
-        let reason = provider.run_blocker().unwrap();
+    let provider = Provider::Unsupported;
+    let agent = AgentConfig::new(lab.id, "Hera", "Engineer", provider);
+    let reason = provider.run_blocker().unwrap();
 
-        let chat = agent_tab_text(&agent, &lab, AgentTab::Chat);
-        assert!(chat.contains(provider.short_badge()), "{chat}");
-        assert!(chat.contains(reason), "{chat}");
-        assert!(!chat.contains("subscription"), "{chat}");
+    let chat = agent_tab_text(&agent, &lab, AgentTab::Chat);
+    assert!(chat.contains(provider.short_badge()), "{chat}");
+    assert!(chat.contains(reason), "{chat}");
+    assert!(!chat.contains("subscription"), "{chat}");
 
-        let config = agent_tab_text(&agent, &lab, AgentTab::Config);
-        assert!(config.contains(provider.label()), "{config}");
-        assert!(config.contains(reason), "{config}");
+    let config = agent_tab_text(&agent, &lab, AgentTab::Config);
+    assert!(config.contains(provider.label()), "{config}");
+    assert!(config.contains(reason), "{config}");
 
-        let terminal = agent_tab_text(&agent, &lab, AgentTab::Terminal);
-        let note = provider.terminal_blocker().unwrap();
-        assert!(terminal.contains(note), "{terminal}");
-        assert!(!terminal.contains("Start Terminal"), "{terminal}");
+    assert_no_terminal_and_no_quota(&agent, &lab);
+}
 
-        let usage = agent_tab_text(&agent, &lab, AgentTab::Usage);
-        assert!(usage.contains("No subscription quota"), "{usage}");
-        assert!(!usage.contains("ANTIGRAVITY"), "{usage}");
-        assert!(!usage.contains("CLAUDE CODE"), "{usage}");
+fn assert_no_terminal_and_no_quota(agent: &AgentConfig, lab: &Lab) {
+    let terminal = agent_tab_text(agent, lab, AgentTab::Terminal);
+    let note = agent.provider.terminal_blocker().unwrap();
+    assert!(terminal.contains(note), "{terminal}");
+    assert!(!terminal.contains("Start Terminal"), "{terminal}");
+
+    let usage = agent_tab_text(agent, lab, AgentTab::Usage);
+    assert!(usage.contains("No subscription quota"), "{usage}");
+    assert!(!usage.contains("ANTIGRAVITY"), "{usage}");
+    assert!(!usage.contains("CLAUDE CODE"), "{usage}");
+}
+
+#[test]
+fn hermes_agents_are_described_by_what_hermes_really_does() {
+    let _theme = theme_guard();
+    let lab = Lab::new("Main", PathBuf::from("/tmp"), [0.0, 0.0]);
+    let mut agent = AgentConfig::new(lab.id, "Hera", "Engineer", Provider::Hermes);
+
+    let chat = agent_tab_text(&agent, &lab, AgentTab::Chat);
+    assert!(chat.contains("HERMES"), "{chat}");
+    assert!(chat.contains("your own model server"), "{chat}");
+    assert!(!chat.contains("subscription"), "{chat}");
+
+    let config = agent_tab_text(&agent, &lab, AgentTab::Config);
+    for expected in [
+        "Hermes Agent (hermes)",
+        "qwen4",
+        "Low",
+        "--yolo",
+        "share one Hermes profile",
+        "Browser Access is not available",
+        "does not keep an agent inside its folders",
+    ] {
+        assert!(config.contains(expected), "{expected}: {config}");
+    }
+    for absent in [
+        "CLI Default",
+        "Capabilities:",
+        "Browser Access:",
+        "Start fresh session",
+    ] {
+        assert!(!config.contains(absent), "{absent}: {config}");
+    }
+
+    agent.session_id = Some("local-1".to_string());
+    let config = agent_tab_text(&agent, &lab, AgentTab::Config);
+    assert!(config.contains("Start fresh session"), "{config}");
+    assert!(!config.contains("starts a fresh session"), "{config}");
+
+    let usage = agent_tab_text(&agent, &lab, AgentTab::Usage);
+    assert!(usage.contains("Not reported"), "{usage}");
+    assert!(usage.contains("Unknown"), "{usage}");
+    assert_no_terminal_and_no_quota(&agent, &lab);
+}
+
+#[test]
+fn a_hermes_change_that_ends_the_session_is_announced_before_saving() {
+    let _theme = theme_guard();
+    let lab = Lab::new("Main", PathBuf::from("/tmp"), [0.0, 0.0]);
+    let mut agent = AgentConfig::new(lab.id, "Hera", "Engineer", Provider::Hermes);
+    agent.session_id = Some("local-1".to_string());
+    type Change = (bool, fn(&mut AgentConfig));
+    let changes: [Change; 5] = [
+        (true, |a| a.model = Some("glimmer".into())),
+        (true, |a| a.effort = Some(EffortLevel::High)),
+        (true, |a| a.permission_mode = PermissionMode::Auto),
+        (false, |a| a.model = None),
+        (false, |a| a.name = "Rhea".into()),
+    ];
+    for (is_announced, change) in changes {
+        let mut draft = agent.clone();
+        change(&mut draft);
+        let mut win_state = AgentWindowState {
+            active_tab: AgentTab::Config,
+            config_baseline: Some(agent.clone()),
+            config_draft: Some(draft),
+            ..Default::default()
+        };
+        let text = agent_window_text(&agent, &lab, &mut win_state);
+        assert_eq!(
+            text.contains("starts a fresh session with the next message"),
+            is_announced,
+            "{text}"
+        );
     }
 }
 

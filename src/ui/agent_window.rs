@@ -2,6 +2,7 @@ mod actions;
 mod chat;
 mod composer;
 mod config;
+mod hermes;
 mod memory;
 mod status;
 mod terminal;

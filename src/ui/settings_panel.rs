@@ -9,6 +9,7 @@ use crate::remote::RemoteStatus;
 use crate::runtime::browser::{
     agy_register_command_display, chrome_launch_command, default_browser_profile_dir,
 };
+use crate::runtime::hermes::is_hermes_provider_name;
 use crate::ui::theme::{self, AppSettings, ThemeConfig, TypographyConfig, UiDensity};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -603,6 +604,49 @@ fn show_typography_tab(
         });
 }
 
+fn show_hermes_section(
+    ui: &mut egui::Ui,
+    settings: &mut AppSettings,
+    pal: &theme::ThemePalette,
+    section_size: f32,
+    hint_size: f32,
+    app_changed: &mut bool,
+) {
+    ui.label(
+        RichText::new("HERMES")
+            .monospace()
+            .size(section_size)
+            .strong()
+            .color(pal.text_muted),
+    );
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        ui.label("Provider Name");
+        let name = egui::TextEdit::singleline(&mut settings.hermes_provider)
+            .desired_width(150.0)
+            .hint_text("Name in your Hermes settings");
+        *app_changed |= ui.add(name).changed();
+    });
+    let name = settings.hermes_provider.trim();
+    if !name.is_empty() && !is_hermes_provider_name(name) {
+        ui.label(
+            RichText::new("A provider name has no spaces and does not start with a dash.")
+                .size(hint_size)
+                .color(pal.color_warn),
+        );
+    }
+    ui.label(
+        RichText::new(
+            "The model server that Hermes agents use. Hermes keeps its address and API key; Agent Lab never reads them. If the address starts with http://, prompts and code travel unencrypted.",
+        )
+        .size(hint_size)
+        .color(pal.text_muted),
+    );
+    ui.add_space(10.0);
+    ui.separator();
+    ui.add_space(8.0);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn show_workspace_tab(
     ui: &mut egui::Ui,
@@ -888,6 +932,8 @@ fn show_workspace_tab(
     ui.add_space(10.0);
     ui.separator();
     ui.add_space(8.0);
+
+    show_hermes_section(ui, settings, pal, section_size, hint_size, app_changed);
 
     ui.label(
         RichText::new("BROWSER (CHROME CDP)")

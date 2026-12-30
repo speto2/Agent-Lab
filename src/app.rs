@@ -18,7 +18,7 @@ use crate::model::{
     ActivityEntry, AgentConfig, AgentStatus, AgentUsageStats, AgyQuotaSnapshot, BehaviorPreset,
     BrowserAccess, CapabilityState, ChatMessage, ClaudeRateLimitWindow, ClaudeUsageSnapshot,
     DiscoveredMcp, Lab, LabGitStatus, LabLink, MemoryEntry, MemorySource, ModelOption, PresetKind,
-    ToolCallRecord, Workflow, WorkflowRun,
+    Provider, ToolCallRecord, Workflow, WorkflowRun,
 };
 use crate::runtime::cdp::{self, BrowserConnectionStatus, BrowserTarget};
 use crate::runtime::scheduler::compute_next_run;
@@ -66,6 +66,9 @@ pub fn sends_prompt_unchanged(
     prompt: &str,
     catalog: Option<&SlashCatalog>,
 ) -> bool {
+    if agent.provider == Provider::Hermes {
+        return false;
+    }
     let Some(name) = slash_invocation(prompt, &[]) else {
         return false;
     };
@@ -105,6 +108,7 @@ pub fn runtime_event_turn(ev: &RuntimeEvent) -> Option<TurnId> {
         | RuntimeEvent::TextDelta { turn_id, .. }
         | RuntimeEvent::ToolStarted { turn_id, .. }
         | RuntimeEvent::ToolFinished { turn_id, .. }
+        | RuntimeEvent::ToolDenied { turn_id, .. }
         | RuntimeEvent::SubAgentSpawned { turn_id, .. }
         | RuntimeEvent::PermissionBlocked { turn_id, .. }
         | RuntimeEvent::TurnCompleted { turn_id, .. }
@@ -135,6 +139,7 @@ pub fn runtime_event_agent(ev: &RuntimeEvent) -> Option<Uuid> {
         | RuntimeEvent::TextDelta { agent_id, .. }
         | RuntimeEvent::ToolStarted { agent_id, .. }
         | RuntimeEvent::ToolFinished { agent_id, .. }
+        | RuntimeEvent::ToolDenied { agent_id, .. }
         | RuntimeEvent::SubAgentSpawned { agent_id, .. }
         | RuntimeEvent::PermissionBlocked { agent_id, .. }
         | RuntimeEvent::TurnCompleted { agent_id, .. }
