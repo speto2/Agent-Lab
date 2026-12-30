@@ -534,7 +534,7 @@ impl Store {
                 lab_id=excluded.lab_id,
                 name=excluded.name,
                 role=excluded.role,
-                provider=excluded.provider,
+                provider=CASE WHEN excluded.provider = ?22 THEN agents.provider ELSE excluded.provider END,
                 model=excluded.model,
                 permission_mode=excluded.permission_mode,
                 effort=excluded.effort,
@@ -572,6 +572,7 @@ impl Store {
                 agent.browser_access.as_str(),
                 agent.avatar_image.as_ref().map(|img| img.png.as_ref()),
                 agent.capability_profile_id,
+                Provider::Unsupported.as_str(),
             ],
         )?;
         Ok(())

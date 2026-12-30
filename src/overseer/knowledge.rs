@@ -179,7 +179,9 @@ pub fn effective_system_prompt(
         (AgentKind::Worker, _) => None,
         // `claude` loads CLAUDE.md and the skill from the Command Lab folder.
         (AgentKind::EnvOverseer, Provider::Claude) => None,
-        (AgentKind::EnvOverseer, Provider::Agy) => Some(env_pack()),
+        (AgentKind::EnvOverseer, Provider::Agy | Provider::Hermes | Provider::Unsupported) => {
+            Some(env_pack())
+        }
         (AgentKind::LabOverseer, _) => Some(lab_pack()),
     };
     match pack {

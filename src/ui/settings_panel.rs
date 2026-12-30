@@ -380,6 +380,16 @@ fn show_theme_tab(
             }
             ui.end_row();
 
+            ui.label("Hermes Provider");
+            if ui
+                .color_edit_button_srgb(&mut config.color_hermes)
+                .changed()
+            {
+                config.preset_name = "Custom".to_string();
+                *changed = true;
+            }
+            ui.end_row();
+
             ui.label("Running / Active");
             if ui
                 .color_edit_button_srgb(&mut config.color_running)

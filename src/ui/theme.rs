@@ -10,6 +10,7 @@ pub const APP_SETTINGS_KEY: &str = "app_settings_json";
 
 pub const DEFAULT_COLOR_AGY: [u8; 3] = [92, 156, 230];
 pub const DEFAULT_COLOR_CLAUDE: [u8; 3] = [217, 138, 78];
+pub const DEFAULT_COLOR_HERMES: [u8; 3] = [207, 120, 176];
 pub const DEFAULT_COLOR_RUNNING: [u8; 3] = [56, 193, 114];
 pub const DEFAULT_COLOR_WARN: [u8; 3] = [214, 166, 64];
 pub const DEFAULT_COLOR_ERROR: [u8; 3] = [214, 99, 99];
@@ -20,6 +21,9 @@ fn default_color_agy() -> [u8; 3] {
 }
 fn default_color_claude() -> [u8; 3] {
     DEFAULT_COLOR_CLAUDE
+}
+fn default_color_hermes() -> [u8; 3] {
+    DEFAULT_COLOR_HERMES
 }
 fn default_color_running() -> [u8; 3] {
     DEFAULT_COLOR_RUNNING
@@ -50,6 +54,8 @@ pub struct ThemeConfig {
     pub color_agy: [u8; 3],
     #[serde(default = "default_color_claude")]
     pub color_claude: [u8; 3],
+    #[serde(default = "default_color_hermes")]
+    pub color_hermes: [u8; 3],
     #[serde(default = "default_color_running")]
     pub color_running: [u8; 3],
     #[serde(default = "default_color_warn")]
@@ -235,6 +241,7 @@ impl ThemeConfig {
             accent_color: None,
             color_agy: DEFAULT_COLOR_AGY,
             color_claude: DEFAULT_COLOR_CLAUDE,
+            color_hermes: DEFAULT_COLOR_HERMES,
             color_running: DEFAULT_COLOR_RUNNING,
             color_warn: DEFAULT_COLOR_WARN,
             color_error: DEFAULT_COLOR_ERROR,
@@ -255,6 +262,7 @@ impl ThemeConfig {
             accent_color: None,
             color_agy: DEFAULT_COLOR_AGY,
             color_claude: DEFAULT_COLOR_CLAUDE,
+            color_hermes: DEFAULT_COLOR_HERMES,
             color_running: DEFAULT_COLOR_RUNNING,
             color_warn: DEFAULT_COLOR_WARN,
             color_error: DEFAULT_COLOR_ERROR,
@@ -275,6 +283,7 @@ impl ThemeConfig {
             accent_color: None,
             color_agy: DEFAULT_COLOR_AGY,
             color_claude: DEFAULT_COLOR_CLAUDE,
+            color_hermes: DEFAULT_COLOR_HERMES,
             color_running: DEFAULT_COLOR_RUNNING,
             color_warn: DEFAULT_COLOR_WARN,
             color_error: DEFAULT_COLOR_ERROR,
@@ -287,6 +296,7 @@ impl ThemeConfig {
         self.accent_color = None;
         self.color_agy = DEFAULT_COLOR_AGY;
         self.color_claude = DEFAULT_COLOR_CLAUDE;
+        self.color_hermes = DEFAULT_COLOR_HERMES;
         self.color_running = DEFAULT_COLOR_RUNNING;
         self.color_warn = DEFAULT_COLOR_WARN;
         self.color_error = DEFAULT_COLOR_ERROR;
@@ -357,6 +367,7 @@ impl ThemeConfig {
         // Semantic tokens tuned for dark-adapted eyes (clear hue separation, no neon glare)
         let color_agy = rgb(self.color_agy);
         let color_claude = rgb(self.color_claude);
+        let color_hermes = rgb(self.color_hermes);
         let color_idle = Color32::from_rgb(104, 119, 112);
         let color_thinking = Color32::from_rgb(79, 168, 200);
         let color_running = rgb(self.color_running);
@@ -391,6 +402,7 @@ impl ThemeConfig {
             accent_brand,
             color_agy,
             color_claude,
+            color_hermes,
             color_idle,
             color_thinking,
             color_running,
@@ -428,6 +440,7 @@ pub struct ThemePalette {
     pub accent_brand: Color32,
     pub color_agy: Color32,
     pub color_claude: Color32,
+    pub color_hermes: Color32,
     pub color_idle: Color32,
     pub color_thinking: Color32,
     pub color_running: Color32,
@@ -647,6 +660,8 @@ pub fn provider_color(p: Provider) -> Color32 {
     match p {
         Provider::Agy => pal.color_agy,
         Provider::Claude => pal.color_claude,
+        Provider::Hermes => pal.color_hermes,
+        Provider::Unsupported => pal.text_muted,
     }
 }
 

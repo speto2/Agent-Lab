@@ -6243,3 +6243,95 @@ fn sidebar_uses_only_available_font_glyphs_and_never_overlaps_long_lab_names() {
         );
     }
 }
+
+fn agent_tab_text(agent: &AgentConfig, lab: &Lab, active_tab: AgentTab) -> String {
+    let ctx = egui::Context::default();
+    let stats = AgentUsageStats::empty(agent.id);
+    let labs = [lab.clone()];
+    let mut win_state = AgentWindowState {
+        active_tab,
+        ..Default::default()
+    };
+    frame_texts(&ctx, |ctx| {
+        let _ = show_agent_window(
+            ctx,
+            agent,
+            &labs,
+            &AgentStatus::Idle,
+            &[],
+            &[],
+            &stats,
+            None,
+            &[],
+            None,
+            &mut win_state,
+            None,
+            &[],
+            &[],
+            &[],
+            &[],
+        );
+    })
+    .join("\n")
+}
+
+#[test]
+fn hermes_and_unsupported_agents_are_shown_with_the_reason_they_cannot_run() {
+    let _theme = theme_guard();
+    let lab = Lab::new("Main", PathBuf::from("/tmp"), [0.0, 0.0]);
+    for provider in [Provider::Hermes, Provider::Unsupported] {
+        let agent = AgentConfig::new(lab.id, "Hera", "Engineer", provider);
+        let reason = provider.run_blocker().unwrap();
+
+        let chat = agent_tab_text(&agent, &lab, AgentTab::Chat);
+        assert!(chat.contains(provider.short_badge()), "{chat}");
+        assert!(chat.contains(reason), "{chat}");
+        assert!(!chat.contains("subscription"), "{chat}");
+
+        let config = agent_tab_text(&agent, &lab, AgentTab::Config);
+        assert!(config.contains(provider.label()), "{config}");
+        assert!(config.contains(reason), "{config}");
+
+        let terminal = agent_tab_text(&agent, &lab, AgentTab::Terminal);
+        let note = provider.terminal_blocker().unwrap();
+        assert!(terminal.contains(note), "{terminal}");
+        assert!(!terminal.contains("Start Terminal"), "{terminal}");
+
+        let usage = agent_tab_text(&agent, &lab, AgentTab::Usage);
+        assert!(usage.contains("No subscription quota"), "{usage}");
+        assert!(!usage.contains("ANTIGRAVITY"), "{usage}");
+        assert!(!usage.contains("CLAUDE CODE"), "{usage}");
+    }
+}
+
+#[test]
+fn hermes_is_not_offered_to_agents_of_other_providers() {
+    use agent_lab::ui::lab_dialog::{
+        show_add_agent_dialog, show_lab_dialog, AddAgentDialogState, LabDialogState,
+    };
+
+    let _theme = theme_guard();
+    let lab = Lab::new("Main", PathBuf::from("/tmp"), [0.0, 0.0]);
+    let ctx = egui::Context::default();
+    let mut add = AddAgentDialogState::new(lab.id);
+    let add_texts = frame_texts(&ctx, |ctx| {
+        let _ = show_add_agent_dialog(ctx, &mut add, std::slice::from_ref(&lab), &[], &[], &[]);
+    })
+    .join("\n");
+    assert!(add_texts.contains("Claude Code"), "{add_texts}");
+    assert!(!add_texts.contains("Hermes"), "{add_texts}");
+
+    let ctx = egui::Context::default();
+    let mut new_lab = LabDialogState::new_lab([0.0, 0.0], PathBuf::from("/tmp"));
+    let lab_texts = frame_texts(&ctx, |ctx| {
+        let _ = show_lab_dialog(ctx, &mut new_lab, &[], true, &[]);
+    })
+    .join("\n");
+    assert!(lab_texts.contains("Claude Code"), "{lab_texts}");
+    assert!(!lab_texts.contains("Hermes"), "{lab_texts}");
+
+    let agent = AgentConfig::new(lab.id, "Atlas", "Engineer", Provider::Claude);
+    let config = agent_tab_text(&agent, &lab, AgentTab::Config);
+    assert!(config.contains("Antigravity (agy)"), "{config}");
+    assert!(!config.contains("Hermes"), "{config}");
+}

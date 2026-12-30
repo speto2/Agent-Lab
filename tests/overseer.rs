@@ -942,6 +942,13 @@ fn environment_overseer_can_build_and_configure_the_environment() {
         )
         .0
     ));
+    assert!(rejected(
+        &fx.run(
+            eo,
+            r#"{"action":"CreateAgent","lab":"Docs","name":"X","provider":"hermes"}"#
+        )
+        .0
+    ));
 
     let (o, _) = fx.run(
         eo,

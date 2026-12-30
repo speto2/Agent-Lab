@@ -368,6 +368,7 @@ impl CapabilityState {
         match agent.provider {
             Provider::Claude => Some(profile.limits(&self.catalog)),
             Provider::Agy => Some(profile.agy_limits(&self.agy_catalog)),
+            Provider::Hermes | Provider::Unsupported => None,
         }
     }
 }

@@ -425,6 +425,9 @@ pub(super) fn show_usage_tab(
                         );
                     }
                 }
+                Provider::Hermes | Provider::Unsupported => {
+                    ui.label(RichText::new("No subscription quota").color(pal.text_muted));
+                }
             }
         });
 }

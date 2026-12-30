@@ -35,6 +35,10 @@ impl AgentLabApp {
             return None;
         }
         let agent = self.agents.iter().find(|a| a.id == agent_id)?.clone();
+        if let Some(reason) = agent.provider.terminal_blocker() {
+            self.push_system_message(agent_id, reason.to_string());
+            return None;
+        }
         let lab = self.labs.iter().find(|l| l.id == agent.lab_id)?.clone();
         let labs_map: HashMap<Uuid, Lab> = self.labs.iter().map(|l| (l.id, l.clone())).collect();
         let linked_dirs = resolve_linked_dirs(lab.id, &labs_map, &self.links);
@@ -127,6 +131,7 @@ impl AgentLabApp {
                 ("claude", args, fresh)
             }
             crate::model::Provider::Agy => ("agy", build_agy_interactive_args(&req), None),
+            crate::model::Provider::Hermes | crate::model::Provider::Unsupported => return None,
         };
 
         Some(PreparedTerminal {

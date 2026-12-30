@@ -247,6 +247,13 @@ pub(super) fn show_config_tab(
                                 Provider::Claude,
                                 "Claude Code",
                             );
+                            if agent.provider.run_blocker().is_some() {
+                                ui.selectable_value(
+                                    &mut draft.provider,
+                                    agent.provider,
+                                    agent.provider.label(),
+                                );
+                            }
                         });
                         ui.end_row();
 
@@ -297,6 +304,7 @@ pub(super) fn show_config_tab(
                                             }
                                         }
                                     }
+                                    Provider::Hermes | Provider::Unsupported => {}
                                 }
                             });
                         ui.end_row();
@@ -339,6 +347,14 @@ pub(super) fn show_config_tab(
                         }
                         ui.end_row();
                     });
+                if let Some(reason) = draft.provider.run_blocker() {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(reason)
+                            .size(typo.scaled_ui(11.0))
+                            .color(pal.color_warn),
+                    );
+                }
                 show_profile_notes(ui, agent, draft, &capabilities, busy, actions);
             });
 
@@ -521,6 +537,7 @@ fn show_profile_notes(
         Provider::Agy => {
             profile.agy_left_out_mentions(&capabilities.agy_catalog, &draft.system_prompt)
         }
+        Provider::Hermes | Provider::Unsupported => Default::default(),
     };
     if !missing.is_empty() {
         let names: Vec<&str> = missing.iter().map(String::as_str).collect();

@@ -232,14 +232,17 @@ fn show_chat_empty_state(ui: &mut egui::Ui, agent: &AgentConfig, role_name: &str
                             .strong()
                             .color(pal.text_primary),
                     );
-                    ui.label(
-                        RichText::new(format!(
-                            "Ready on local {} subscription — no API keys required.",
-                            agent.provider.label()
-                        ))
-                        .size(typo.scaled_ui(11.5))
-                        .color(pal.text_secondary),
-                    );
+                    let (note, color) = match agent.provider.run_blocker() {
+                        Some(reason) => (reason.to_string(), pal.color_warn),
+                        None => (
+                            format!(
+                                "Ready on local {} subscription — no API keys required.",
+                                agent.provider.label()
+                            ),
+                            pal.text_secondary,
+                        ),
+                    };
+                    ui.label(RichText::new(note).size(typo.scaled_ui(11.5)).color(color));
                 });
             });
             ui.add_space(10.0);

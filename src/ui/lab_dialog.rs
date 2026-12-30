@@ -738,6 +738,7 @@ pub fn show_add_agent_dialog(
                                                 }
                                             }
                                         }
+                                        Provider::Hermes | Provider::Unsupported => {}
                                     }
                                 });
                             ui.end_row();

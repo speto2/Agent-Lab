@@ -9,7 +9,10 @@ use tokio::time::{interval, timeout, Duration};
 use uuid::Uuid;
 
 use crate::db::Store;
-use crate::model::{AgentStatus, AgentUsageStats, LabGitStatus, Provider, TaskSession};
+use crate::model::{
+    AgentStatus, AgentUsageStats, LabGitStatus, Provider, TaskSession, HERMES_CANNOT_RUN,
+    UNSUPPORTED_PROVIDER,
+};
 use crate::runtime::agy::{
     fetch_agy_mcps, fetch_agy_models, fetch_agy_usage, run_agy_turn_with_root,
 };
@@ -219,6 +222,8 @@ fn launch_cli_with_profile_root(agy_profile_root: std::path::PathBuf) -> CliLaun
                 cancel_rx,
                 Some(cli_started),
             )),
+            Provider::Hermes => Box::pin(async { Err(HERMES_CANNOT_RUN.to_string()) }),
+            Provider::Unsupported => Box::pin(async { Err(UNSUPPORTED_PROVIDER.to_string()) }),
         }
     })
 }
@@ -486,6 +491,9 @@ impl TurnRunner {
             return Err("This agent has an interactive terminal session open. \
                         Stop the terminal before sending headless turns."
                 .to_string());
+        }
+        if let Some(reason) = req.agent.provider.run_blocker() {
+            return Err(reason.to_string());
         }
 
         let policy = self.session_policy();
@@ -1020,6 +1028,7 @@ fn spawn_slash_scan(
                 crate::runtime::slash::scan_claude_commands(&home.join(".claude"), &lab_root)
             }
             Provider::Agy => crate::runtime::slash::scan_agy_commands(&home, &lab_root),
+            Provider::Hermes | Provider::Unsupported => Vec::new(),
         })
         .await;
         let commands = match scan {

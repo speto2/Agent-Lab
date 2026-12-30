@@ -12,13 +12,22 @@ use crate::model::{
 pub enum Provider {
     Agy,
     Claude,
+    Hermes,
+    Unsupported,
 }
+
+pub const HERMES_CANNOT_RUN: &str =
+    "Hermes agents cannot run yet. This version of Agent Lab can only store and show them.";
+pub const UNSUPPORTED_PROVIDER: &str = "This agent's provider is not supported by this version of Agent Lab, so the agent cannot run. Choose another backend in its Config tab or update Agent Lab.";
+pub const HERMES_NO_TERMINAL: &str = "The Terminal tab is not available for Hermes agents.";
 
 impl Provider {
     pub fn label(&self) -> &'static str {
         match self {
             Provider::Agy => "Antigravity (agy)",
             Provider::Claude => "Claude Code (claude)",
+            Provider::Hermes => "Hermes Agent (hermes)",
+            Provider::Unsupported => "Unsupported provider",
         }
     }
 
@@ -26,6 +35,8 @@ impl Provider {
         match self {
             Provider::Agy => "AGY",
             Provider::Claude => "CLAUDE",
+            Provider::Hermes => "HERMES",
+            Provider::Unsupported => "UNSUPPORTED",
         }
     }
 
@@ -33,13 +44,42 @@ impl Provider {
         match self {
             Provider::Agy => "agy",
             Provider::Claude => "claude",
+            Provider::Hermes => "hermes",
+            Provider::Unsupported => "unsupported",
+        }
+    }
+
+    pub fn avatar_letter(&self) -> &'static str {
+        match self {
+            Provider::Agy => "A",
+            Provider::Claude => "C",
+            Provider::Hermes => "H",
+            Provider::Unsupported => "?",
+        }
+    }
+
+    pub fn run_blocker(&self) -> Option<&'static str> {
+        match self {
+            Provider::Agy | Provider::Claude => None,
+            Provider::Hermes => Some(HERMES_CANNOT_RUN),
+            Provider::Unsupported => Some(UNSUPPORTED_PROVIDER),
+        }
+    }
+
+    pub fn terminal_blocker(&self) -> Option<&'static str> {
+        match self {
+            Provider::Agy | Provider::Claude => None,
+            Provider::Hermes => Some(HERMES_NO_TERMINAL),
+            Provider::Unsupported => Some(UNSUPPORTED_PROVIDER),
         }
     }
 
     pub fn from_str_lossy(s: &str) -> Self {
         match s.to_lowercase().as_str() {
             "claude" | "claude-code" => Provider::Claude,
-            _ => Provider::Agy,
+            "agy" | "antigravity" => Provider::Agy,
+            "hermes" => Provider::Hermes,
+            _ => Provider::Unsupported,
         }
     }
 
@@ -47,6 +87,8 @@ impl Provider {
         match self {
             Provider::Agy => ([96, 165, 250], AvatarShape::Hexagon),
             Provider::Claude => ([251, 146, 60], AvatarShape::RoundedSquare),
+            Provider::Hermes => ([244, 114, 182], AvatarShape::Diamond),
+            Provider::Unsupported => ([148, 163, 184], AvatarShape::Circle),
         }
     }
 }
@@ -561,6 +603,56 @@ mod tests {
             let expected = matches!(mode, PermissionMode::Plan | PermissionMode::Sandbox)
                 .then_some(AGY_READ_ONLY_WARNING);
             assert_eq!(mode.agy_write_warning(Provider::Agy), expected);
+        }
+    }
+
+    #[test]
+    fn provider_names_round_trip_and_an_unknown_one_is_unsupported() {
+        for provider in [
+            Provider::Agy,
+            Provider::Claude,
+            Provider::Hermes,
+            Provider::Unsupported,
+        ] {
+            assert_eq!(Provider::from_str_lossy(provider.as_str()), provider);
+        }
+        assert_eq!(Provider::from_str_lossy("claude-code"), Provider::Claude);
+        assert_eq!(Provider::from_str_lossy("Antigravity"), Provider::Agy);
+        for unknown in ["", "gemini", "agy2", "hermes-next"] {
+            assert_eq!(Provider::from_str_lossy(unknown), Provider::Unsupported);
+        }
+    }
+
+    #[test]
+    fn hermes_and_unsupported_agents_say_why_they_cannot_run() {
+        for provider in [Provider::Agy, Provider::Claude] {
+            assert_eq!(provider.run_blocker(), None);
+            assert_eq!(provider.terminal_blocker(), None);
+        }
+        let hermes = Provider::Hermes.run_blocker().unwrap();
+        assert!(hermes.contains("Hermes") && hermes.contains("cannot run yet"));
+        let unsupported = Provider::Unsupported.run_blocker().unwrap();
+        assert!(unsupported.contains("not supported"));
+        assert!(Provider::Hermes.terminal_blocker().is_some());
+        assert!(Provider::Unsupported.terminal_blocker().is_some());
+    }
+
+    #[test]
+    fn every_provider_has_its_own_identity() {
+        let all = [
+            Provider::Agy,
+            Provider::Claude,
+            Provider::Hermes,
+            Provider::Unsupported,
+        ];
+        for (i, a) in all.iter().enumerate() {
+            for b in &all[i + 1..] {
+                assert_ne!(a.label(), b.label());
+                assert_ne!(a.short_badge(), b.short_badge());
+                assert_ne!(a.avatar_letter(), b.avatar_letter());
+                assert_ne!(a.default_avatar().0, b.default_avatar().0);
+                assert_ne!(a.default_avatar().1, b.default_avatar().1);
+            }
         }
     }
 }

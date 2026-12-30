@@ -1024,3 +1024,91 @@ async fn cleanup_with_wait_pid_waits_until_process_exits() {
     drop(handle);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn a_provider_that_cannot_run_starts_no_cli_and_keeps_the_session() {
+    for provider in [Provider::Hermes, Provider::Unsupported] {
+        let mut bench = bench();
+        let agent = AgentConfig {
+            provider,
+            session_id: Some("keep-me".to_string()),
+            ..bench.request.agent.clone()
+        };
+        bench.runner.store.upsert_agent(&agent).unwrap();
+        bench.request.agent = agent;
+        let request = TurnRequest {
+            turn_id: TurnId::fresh(),
+            task_session: Some(TaskSession::Fresh),
+            ..bench.request.clone()
+        };
+        let turn = request.turn_id;
+
+        let result = bench.runner.run_turn(request).await;
+
+        let reason = provider.run_blocker().unwrap();
+        assert_eq!(result.unwrap_err(), reason);
+        assert!(bench.clis.try_recv().is_err(), "a CLI was started");
+        let events = bench.seen_events();
+        assert_eq!(failures(&events), vec![(turn, reason)]);
+        assert!(events.iter().any(|ev| matches!(
+            ev,
+            RuntimeEvent::TurnFailed {
+                cli_started: false,
+                ..
+            }
+        )));
+        let stored = bench.runner.store.load_all_agents().unwrap();
+        assert_eq!(stored[0].session_id.as_deref(), Some("keep-me"));
+    }
+}
+
+#[tokio::test]
+async fn the_real_launcher_refuses_providers_that_cannot_run() {
+    let launch = launch_cli_with_profile_root(PathBuf::from("/tmp/manager-test-agy-profiles"));
+    for provider in [Provider::Hermes, Provider::Unsupported] {
+        let mut request = bench().request;
+        request.agent.provider = provider;
+        let (events, _rx) = mpsc::unbounded_channel();
+        let (_cancel, cancel_rx) = oneshot::channel();
+        let started = Arc::new(AtomicBool::new(false));
+
+        let result = launch(request, events, cancel_rx, started.clone()).await;
+
+        assert_eq!(result.unwrap_err(), provider.run_blocker().unwrap());
+        assert!(!started.load(Ordering::Acquire));
+    }
+}
+
+#[tokio::test]
+async fn a_workflow_step_of_a_provider_that_cannot_run_fails_with_the_reason() {
+    use crate::model::{RunStatus, Workflow, WorkflowStep};
+
+    let mut bench = bench();
+    let agent = AgentConfig {
+        provider: Provider::Hermes,
+        ..bench.request.agent.clone()
+    };
+    let store = bench.runner.store.clone();
+    store.upsert_agent(&agent).unwrap();
+    let mut workflow = Workflow::new("Nightly");
+    workflow.steps.push(WorkflowStep::new(1, agent.id, "go"));
+    let (event_tx, _events) = mpsc::unbounded_channel();
+
+    let run = execute_workflow_with_depth(
+        workflow,
+        String::new(),
+        "Manual".to_string(),
+        0,
+        store,
+        bench.runner.clone(),
+        event_tx,
+    )
+    .await;
+
+    assert_eq!(run.status, RunStatus::Failed);
+    assert_eq!(
+        run.step_runs[0].error.as_deref(),
+        Provider::Hermes.run_blocker()
+    );
+    assert!(bench.clis.try_recv().is_err(), "a CLI was started");
+}
