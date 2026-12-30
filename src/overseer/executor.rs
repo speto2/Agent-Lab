@@ -14,7 +14,7 @@ use crate::db::Store;
 use crate::model::{
     find_preset, AgentConfig, AgentKind, AgentStatus, BehaviorPreset, CapabilityProfile,
     EffortLevel, Lab, LabLink, LinkKind, MemorySource, PermissionMode, PresetKind, Provider,
-    TaskSession, Workflow, WorkflowStep, WorkflowTrigger,
+    TaskSession, Workflow, WorkflowStep, WorkflowTrigger, HERMES_DEFAULT_MODEL,
 };
 use crate::overseer::actions::{parse_actions, OverseerAction, TriggerSpec};
 use crate::overseer::guard::DispatchGuard;
@@ -293,15 +293,54 @@ fn standard_lab_idx(world: &OverseerWorld<'_>, key: &str) -> Result<usize, Strin
     Ok(i)
 }
 
+const HERMES_NO_OVERSEER: &str =
+    "overseers cannot run on hermes, because it has no read-only mode (use \"claude\" or \"agy\")";
+const HERMES_NO_PROFILE: &str = "hermes agents cannot use a capability profile (use \"\" for Full)";
+const HERMES_SWITCH_NEEDS_EO: &str = "only the Environment Overseer can switch a worker to or from hermes, because that changes its permission mode";
+
 // --- Field parsing (strict: a typo is an error, not a silent default) ---
 
 fn parse_provider(s: &str) -> Result<Provider, String> {
     match s.trim().to_lowercase().as_str() {
         "claude" | "claude-code" => Ok(Provider::Claude),
         "agy" | "antigravity" => Ok(Provider::Agy),
+        "hermes" => Ok(Provider::Hermes),
         other => Err(format!(
-            "unknown provider \"{other}\" (use \"claude\" or \"agy\")"
+            "unknown provider \"{other}\" (use \"claude\", \"agy\" or \"hermes\")"
         )),
+    }
+}
+
+fn check_hermes_limits(agent: &AgentConfig) -> Result<(), String> {
+    if agent.provider != Provider::Hermes {
+        return Ok(());
+    }
+    if agent.is_overseer() {
+        return Err(HERMES_NO_OVERSEER.to_string());
+    }
+    if !agent.permission_mode.can_run_on(Provider::Hermes) {
+        return Err(agent
+            .permission_mode
+            .description_for(Provider::Hermes)
+            .to_string());
+    }
+    if agent.capability_profile_id.is_some() {
+        return Err(HERMES_NO_PROFILE.to_string());
+    }
+    Ok(())
+}
+
+fn model_or_default(model: &str, provider: Provider) -> Option<String> {
+    let default = (provider == Provider::Hermes).then(|| HERMES_DEFAULT_MODEL.to_string());
+    Some(model.to_string())
+        .filter(|m| !m.trim().is_empty())
+        .or(default)
+}
+
+fn switch_provider(agent: &mut AgentConfig, next: Provider) {
+    let previous = std::mem::replace(&mut agent.provider, next);
+    if previous != next && [previous, next].contains(&Provider::Hermes) {
+        agent.adopt_provider_defaults();
     }
 }
 
@@ -452,6 +491,9 @@ fn run(
                 Some(p) => parse_provider(p)?,
                 None => Provider::Claude,
             };
+            if provider == Provider::Hermes {
+                return Err(HERMES_NO_OVERSEER.to_string());
+            }
             let pos = match world.labs.iter().rev().find(|l| !l.is_command()) {
                 Some(last) => [
                     last.canvas_pos[0] + last.canvas_size[0] + 90.0,
@@ -541,7 +583,7 @@ fn run(
             if let Some(p) = personality {
                 apply_personality_str(&mut agent, p, world.custom_presets)?;
             }
-            agent.model = model.clone().filter(|m| !m.trim().is_empty());
+            agent.model = model_or_default(model.as_deref().unwrap_or_default(), provider);
             if let Some(p) = permission_mode {
                 agent.permission_mode = parse_permission(p)?;
             }
@@ -554,10 +596,12 @@ fn run(
             if let Some(p) = profile {
                 agent.capability_profile_id = parse_profile(p, world.profiles)?;
             }
+            check_hermes_limits(&agent)?;
             if agent.permission_mode.is_elevated() && !approved {
                 return Ok(Step::Pending(format!(
-                    "creates \"{}\" with permission mode bypass",
-                    agent.name
+                    "creates \"{}\" on {} with permission mode bypass",
+                    agent.name,
+                    provider.as_str()
                 )));
             }
             db(world.store.upsert_agent(&agent))?;
@@ -606,10 +650,15 @@ fn run(
                 apply_personality_str(&mut updated, p, world.custom_presets)?;
             }
             if let Some(p) = provider {
-                updated.provider = parse_provider(p)?;
+                switch_provider(&mut updated, parse_provider(p)?);
+            }
+            let is_hermes_switch = updated.provider != existing.provider
+                && [updated.provider, existing.provider].contains(&Provider::Hermes);
+            if is_hermes_switch && actor.kind == AgentKind::LabOverseer {
+                return Err(HERMES_SWITCH_NEEDS_EO.to_string());
             }
             if let Some(m) = model {
-                updated.model = Some(m.clone()).filter(|m| !m.trim().is_empty());
+                updated.model = model_or_default(m, updated.provider);
             }
             if let Some(p) = permission_mode {
                 updated.permission_mode = parse_permission(p)?;
@@ -623,16 +672,24 @@ fn run(
             if let Some(p) = profile {
                 updated.capability_profile_id = parse_profile(p, world.profiles)?;
             }
+            if is_hermes_switch || permission_mode.is_some() || profile.is_some() {
+                check_hermes_limits(&updated)?;
+            }
             // Same merge as a Config-tab save, with the live agent as baseline
             // so a permission change here is applied, not dropped.
             let merged =
                 crate::app::merge_saved_agent(&existing, updated, Some(&existing), world.labs);
-            let to_bypass =
-                merged.permission_mode.is_elevated() && !existing.permission_mode.is_elevated();
+            let to_bypass = merged.permission_mode.is_elevated()
+                && (is_hermes_switch || !existing.permission_mode.is_elevated());
             if to_bypass && !approved {
                 return Ok(Step::Pending(format!(
-                    "switches \"{}\" to permission mode bypass",
-                    existing.name
+                    "switches \"{}\"{} to permission mode bypass",
+                    existing.name,
+                    if is_hermes_switch {
+                        format!(" to {}", merged.provider.as_str())
+                    } else {
+                        String::new()
+                    }
                 )));
             }
             db(world.store.upsert_agent(&merged))?;

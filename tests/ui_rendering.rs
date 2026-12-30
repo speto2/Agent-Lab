@@ -6815,3 +6815,45 @@ fn the_hermes_server_address_is_optional_and_a_bad_one_is_named() {
         assert_eq!(text.contains(PROBLEM), is_bad, "{address}: {text}");
     }
 }
+
+#[test]
+fn the_workflow_editor_explains_a_mode_that_hermes_refuses() {
+    let _theme = theme_guard();
+    let lab = Lab::new("Main", PathBuf::from("/tmp"), [0.0, 0.0]);
+    let refused = PermissionMode::Plan.description_for(Provider::Hermes);
+    for (provider, mode, is_explained) in [
+        (Provider::Hermes, Some(PermissionMode::Plan), true),
+        (Provider::Hermes, Some(PermissionMode::Sandbox), true),
+        (Provider::Hermes, Some(PermissionMode::Auto), false),
+        (Provider::Hermes, None, false),
+        (Provider::Claude, Some(PermissionMode::Plan), false),
+    ] {
+        let agent = AgentConfig::new(lab.id, "Hera", "Engineer", provider);
+        let mut workflow = agent_lab::model::Workflow::new("Nightly");
+        let mut step = agent_lab::model::WorkflowStep::new(0, agent.id, "go");
+        step.permission_override = mode;
+        workflow.steps.push(step);
+        let mut state = agent_lab::ui::workflow_panel::WorkflowPanelState {
+            selected_id: Some(workflow.id),
+            draft: Some(workflow.clone()),
+            ..Default::default()
+        };
+        let (labs, agents, workflows) = ([lab.clone()], [agent], [workflow]);
+        let text = frame_texts(&egui::Context::default(), |ctx| {
+            let _ = agent_lab::ui::workflow_panel::show_workflow_panel(
+                ctx,
+                &mut state,
+                &workflows,
+                &[],
+                &labs,
+                &agents,
+            );
+        })
+        .join("\n");
+        assert_eq!(
+            text.contains(refused),
+            is_explained,
+            "{provider:?} {mode:?}: {text}"
+        );
+    }
+}

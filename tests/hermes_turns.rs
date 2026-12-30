@@ -1344,34 +1344,95 @@ async fn a_hermes_that_never_announced_a_session_does_not_block_the_queue() {
     assert_eq!(input_tokens(&desk.turn("go").await), 1000);
 }
 
+impl Desk {
+    async fn run_workflow(
+        &mut self,
+        steps: Vec<agent_lab::model::WorkflowStep>,
+    ) -> (agent_lab::model::WorkflowRun, Vec<RuntimeEvent>) {
+        let mut workflow = agent_lab::model::Workflow::new("Nightly");
+        workflow.steps = steps;
+        self.store.upsert_workflow(&workflow).unwrap();
+        self.runtime.send(RuntimeCommand::TriggerWorkflow {
+            workflow_id: workflow.id,
+            initial_input: "start".to_string(),
+            trigger_source: "test".to_string(),
+            origin_depth: 0,
+        });
+        let is_last = |ev: &RuntimeEvent| matches!(ev, RuntimeEvent::WorkflowRunUpdated(run) if run.status.is_terminal());
+        let mut events = self.collect_until(is_last).await;
+        let Some(RuntimeEvent::WorkflowRunUpdated(run)) = events.pop() else {
+            unreachable!()
+        };
+        (run, events)
+    }
+}
+
 #[tokio::test]
 async fn a_workflow_step_waits_for_a_chat_turn_in_another_lab() {
-    use agent_lab::model::{RunStatus, Workflow, WorkflowStep};
+    use agent_lab::model::{RunStatus, WorkflowStep};
 
     let mut desk = Desk::new("home-server");
     let (lab, worker) = desk.worker_in_new_lab(Provider::Hermes, "qwen4");
-    let mut workflow = Workflow::new("Nightly");
-    workflow.steps.push(WorkflowStep::new(0, worker.id, "go"));
-    desk.store.upsert_workflow(&workflow).unwrap();
     let chat = desk.send("TAKES_A_MOMENT", |_| {});
     wait_for_file(&desk.lab.root_path.join(".fake-hermes/started.0")).await;
-    desk.runtime.send(RuntimeCommand::TriggerWorkflow {
-        workflow_id: workflow.id,
-        initial_input: String::new(),
-        trigger_source: "test".to_string(),
-        origin_depth: 0,
-    });
-    let events = desk
-        .collect_until(
-            |ev| matches!(ev, RuntimeEvent::WorkflowRunUpdated(run) if run.status.is_terminal()),
-        )
-        .await;
+    let steps = vec![WorkflowStep::new(0, worker.id, "go")];
+    let (run, events) = desk.run_workflow(steps).await;
     assert!(completed(&events).contains(&chat));
-    let status = events.iter().rev().find_map(|ev| match ev {
-        RuntimeEvent::WorkflowRunUpdated(run) => Some(run.status),
-        _ => None,
-    });
-    assert_eq!(status, Some(RunStatus::Succeeded));
+    assert_eq!(run.status, RunStatus::Succeeded);
     let times = run_times(&[&desk.lab, &lab]);
     assert!(times[0].1 <= times[1].0, "{times:?}");
+}
+
+#[tokio::test]
+async fn workflow_steps_hand_the_output_of_one_hermes_agent_to_the_next() {
+    use agent_lab::model::{RunStatus, WorkflowStep};
+
+    let mut desk = Desk::new("home-server");
+    let (lab, second) = desk.worker_in_new_lab(Provider::Hermes, "glimmer");
+    let steps = vec![
+        WorkflowStep::new(0, desk.agent.id, "TWO_TOOLS {{input}}"),
+        WorkflowStep::new(1, second.id, "check: {{prev.output}}"),
+    ];
+    let (run, _) = desk.run_workflow(steps).await;
+    assert_eq!(run.status, RunStatus::Succeeded, "{run:?}");
+    let first_output = run.step_runs[0].output.trim();
+    assert!(first_output.ends_with("Done."), "{first_output}");
+    assert!(recorded(&desk.lab.root_path, "prompt", 0).contains("TWO_TOOLS start"));
+    let prompt = recorded(&lab.root_path, "prompt", 0);
+    assert!(
+        prompt.contains(&format!("check: {first_output}")),
+        "{prompt}"
+    );
+}
+
+#[tokio::test]
+async fn a_workflow_step_with_its_own_mode_keeps_the_session_and_plan_is_refused() {
+    use agent_lab::model::{RunStatus, WorkflowStep};
+
+    let mut desk = Desk::new("home-server");
+    desk.turn("go").await;
+    let session = desk.session();
+    assert!(session.is_some());
+    let step_in = |mode| {
+        let mut step = WorkflowStep::new(0, desk.agent.id, "go");
+        step.permission_override = Some(mode);
+        vec![step]
+    };
+    let (auto, plan) = (step_in(PermissionMode::Auto), step_in(PermissionMode::Plan));
+
+    let (run, _) = desk.run_workflow(auto).await;
+    assert_eq!(run.status, RunStatus::Succeeded, "{run:?}");
+    let args = recorded_args(&desk.lab.root_path, 1);
+    assert!(
+        !args.iter().any(|a| a == "--yolo" || a == "--resume"),
+        "{args:?}"
+    );
+    assert_eq!(desk.session(), session);
+
+    let (run, _) = desk.run_workflow(plan).await;
+    assert_eq!(run.status, RunStatus::Failed);
+    let error = run.step_runs[0].error.as_deref().unwrap();
+    assert!(error.contains("cannot enforce Plan"), "{error}");
+    assert!(!desk.lab.root_path.join(".fake-hermes/args.2").exists());
+    assert_eq!(desk.session(), session);
 }

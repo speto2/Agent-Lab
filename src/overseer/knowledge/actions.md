@@ -10,7 +10,8 @@ Names or ids: wherever a field names a Lab, agent or workflow, give its exact
 name or its id from the snapshot. A name that matches nothing, or more than
 one thing, is rejected. Prefer ids when names repeat.
 
-Field values: `provider` is `"claude"` or `"agy"`. `permission_mode` is one of
+Field values: `provider` is `"claude"`, `"agy"` or `"hermes"` (workers only,
+see "Hermes workers" below). `permission_mode` is one of
 `"plan"`, `"accept_edits"`, `"auto"`, `"sandbox"`, `"bypass"`. `effort` is one
 of `"low"`, `"medium"`, `"high"`, `"xhigh"`, `"max"`. Built-in `role` presets
 are `"Researcher"`, `"Engineer"`, `"Reviewer"`, `"Architect"`, `"Debugger"`,
@@ -116,6 +117,28 @@ More examples, one per action:
 ```agentlab-actions
 {"action": "ReportToOverseer", "summary": "Backend CI is green again; Tester fixed two flaky tests."}
 ```
+
+## Hermes workers
+
+A `hermes` agent runs a local model on the user's own server and uses no
+subscription. Give it small, clear tasks.
+
+- Only one Hermes turn runs at a time, across all Labs. The others wait.
+- Loading or switching a model takes up to 3 minutes. Keep one model per Lab:
+  `qwen4` (the default) or `glimmer`.
+- A worker with status `Waiting for ...` or `Loading ...` already has its task:
+  do not send the task again. Nothing is wrong.
+- It has no read-only mode and no sandbox: `plan` and `sandbox` are refused. In
+  `accept_edits` and `auto` it edits files and runs commands without asking;
+  only commands Hermes finds dangerous are refused. For read-only work use
+  `claude`.
+- The default is `bypass` with effort `low`, also when you leave out
+  `permission_mode`. So creating a Hermes worker, or switching an agent to
+  `hermes`, waits for the user's approval unless you name `accept_edits` or
+  `auto`.
+- Changing its model, effort or permission mode starts a fresh session.
+- It cannot use a `profile`, and its context size is unknown.
+- Overseers cannot run on `hermes`. Only the EO can switch a worker to or from it.
 
 ## How results come back
 

@@ -339,7 +339,7 @@ fn overseer_prompt_puts_feedback_and_snapshot_before_the_request() {
 // --- Phase 3: action protocol, validation and executor ---
 
 use agent_lab::db::Store;
-use agent_lab::model::AgentKind;
+use agent_lab::model::{AgentKind, EffortLevel, PermissionMode};
 use agent_lab::overseer::actions::{final_reply, parse_actions, OverseerAction};
 use agent_lab::overseer::executor::{
     execute_action, process_reply, ActionOutcome, Effect, OverseerWorld,
@@ -939,20 +939,6 @@ fn environment_overseer_can_build_and_configure_the_environment() {
         &fx.run(
             eo,
             r#"{"action":"CreateAgent","lab":"Docs","name":"X","provider":"gpt"}"#
-        )
-        .0
-    ));
-    assert!(rejected(
-        &fx.run(
-            eo,
-            r#"{"action":"CreateAgent","lab":"Docs","name":"X","provider":"hermes"}"#
-        )
-        .0
-    ));
-    assert!(rejected(
-        &fx.run(
-            eo,
-            r#"{"action":"EditAgent","agent":"Writer","provider":"hermes"}"#
         )
         .0
     ));
@@ -2497,4 +2483,312 @@ fn runtime_manager_trigger_workflow_command_propagates_origin_depth() {
         std::thread::sleep(Duration::from_millis(10));
     }
     assert_eq!(seen_depth, Some(6));
+}
+
+impl Fx {
+    fn run_approved(&mut self, actor: Uuid, json: &str) -> ActionOutcome {
+        let action: OverseerAction = serde_json::from_str(json).unwrap();
+        let (mut w, g) = self.world();
+        execute_action(&mut w, g, actor, &action, true, Instant::now()).0
+    }
+
+    fn agent(&self, name: &str) -> Option<&AgentConfig> {
+        self.agents.iter().find(|a| a.name == name)
+    }
+
+    fn change(&mut self, name: &str, change: impl FnOnce(&mut AgentConfig)) {
+        let agent = self.agents.iter_mut().find(|a| a.name == name).unwrap();
+        change(agent);
+        self.store.upsert_agent(agent).unwrap();
+    }
+
+    fn overseer(&self, kind: AgentKind) -> Uuid {
+        self.agents.iter().find(|a| a.kind == kind).unwrap().id
+    }
+
+    fn lab_overseer_of(&self, worker: &str) -> Uuid {
+        let lab = self.agent(worker).unwrap().lab_id;
+        let is_lo = |a: &&AgentConfig| a.lab_id == lab && a.kind == AgentKind::LabOverseer;
+        self.agents.iter().find(is_lo).unwrap().id
+    }
+}
+
+fn rejection(o: &ActionOutcome) -> &str {
+    match o {
+        ActionOutcome::Rejected(why) => why,
+        other => panic!("not rejected: {other:?}"),
+    }
+}
+
+fn assert_waits_for_bypass(o: &ActionOutcome) {
+    assert!(
+        matches!(o, ActionOutcome::Pending(why) if why.contains("bypass")),
+        "{o:?}"
+    );
+}
+
+#[test]
+fn a_created_hermes_worker_gets_its_defaults_only_after_approval() {
+    let mut fx = Fx::new();
+    let eo = fx.overseer(AgentKind::EnvOverseer);
+    for mode in ["", r#","permission_mode":"bypass""#] {
+        let name = format!("Hera{}", mode.len());
+        let json = format!(
+            r#"{{"action":"CreateAgent","lab":"Backend","name":"{name}","provider":"hermes"{mode}}}"#
+        );
+        assert_waits_for_bypass(&fx.run(eo, &json).0);
+        assert!(fx.agent(&name).is_none());
+
+        let o = fx.run_approved(eo, &json);
+        assert!(matches!(o, ActionOutcome::Applied(_)), "{o:?}");
+        let agent = fx.agent(&name).unwrap();
+        assert_eq!(agent.provider, Provider::Hermes);
+        assert_eq!(agent.kind, AgentKind::Worker);
+        assert_eq!(agent.model.as_deref(), Some("qwen4"));
+        assert_eq!(agent.effort, Some(EffortLevel::Low));
+        assert_eq!(agent.permission_mode, PermissionMode::Bypass);
+    }
+
+    let json = r#"{"action":"CreateAgent","lab":"Backend","name":"Gli","provider":"hermes","model":"glimmer","effort":"high","permission_mode":"auto"}"#;
+    let (o, _) = fx.run(eo, json);
+    assert!(matches!(o, ActionOutcome::Applied(_)), "{o:?}");
+    let agent = fx.agent("Gli").unwrap();
+    assert_eq!(agent.model.as_deref(), Some("glimmer"));
+    assert_eq!(agent.effort, Some(EffortLevel::High));
+    assert_eq!(agent.permission_mode, PermissionMode::Auto);
+}
+
+#[test]
+fn switching_an_agent_to_hermes_waits_for_approval_from_every_mode() {
+    for (mode, named) in PermissionMode::ALL
+        .into_iter()
+        .flat_map(|m| [(m, ""), (m, r#","permission_mode":"bypass""#)])
+    {
+        let mut fx = Fx::new();
+        let eo = fx.overseer(AgentKind::EnvOverseer);
+        fx.change("Builder", |a| {
+            a.permission_mode = mode;
+            a.model = Some("opus".to_string());
+            a.session_id = Some("old".to_string());
+            a.capability_profile_id = Some("lean".to_string());
+        });
+        let json = format!(
+            r#"{{"action":"EditAgent","agent":"Builder","role":"Local","provider":"hermes"{named}}}"#
+        );
+        assert_waits_for_bypass(&fx.run(eo, &json).0);
+        let agent = fx.agent("Builder").unwrap();
+        assert_eq!(
+            (agent.provider, agent.permission_mode),
+            (Provider::Claude, mode)
+        );
+        assert_eq!(fx.store.load_all_agents().unwrap().len(), fx.agents.len());
+
+        let o = fx.run_approved(eo, &json);
+        assert!(matches!(o, ActionOutcome::Applied(_)), "{o:?}");
+        let agent = fx.agent("Builder").unwrap();
+        assert_eq!(agent.provider, Provider::Hermes);
+        assert_eq!(agent.permission_mode, PermissionMode::Bypass);
+        assert_eq!(agent.model.as_deref(), Some("qwen4"));
+        assert_eq!(agent.effort, Some(EffortLevel::Low));
+        assert_eq!(agent.session_id, None);
+        assert_eq!(agent.capability_profile_id, None);
+    }
+}
+
+#[test]
+fn a_hermes_worker_is_edited_within_its_limits() {
+    let mut fx = Fx::new();
+    let eo = fx.overseer(AgentKind::EnvOverseer);
+    let json = r#"{"action":"EditAgent","agent":"Builder","provider":"hermes","permission_mode":"accept_edits"}"#;
+    let (o, _) = fx.run(eo, json);
+    assert!(matches!(o, ActionOutcome::Applied(_)), "{o:?}");
+
+    fx.profiles = vec![CapabilityProfile::new("Lean")];
+    for (field, reason) in [
+        (r#""permission_mode":"plan""#, "cannot enforce"),
+        (r#""permission_mode":"sandbox""#, "cannot enforce"),
+        (r#""profile":"Lean""#, "capability profile"),
+    ] {
+        let edit = format!(r#"{{"action":"EditAgent","agent":"Builder",{field}}}"#);
+        let create = format!(
+            r#"{{"action":"CreateAgent","lab":"Backend","name":"X","provider":"hermes",{field}}}"#
+        );
+        for json in [edit, create] {
+            let (o, _) = fx.run(eo, &json);
+            assert!(rejection(&o).contains(reason), "{json}: {o:?}");
+        }
+    }
+
+    let json =
+        r#"{"action":"EditAgent","agent":"Builder","model":"","profile":"","provider":"hermes"}"#;
+    let (o, _) = fx.run(eo, json);
+    assert!(matches!(o, ActionOutcome::Applied(_)), "{o:?}");
+    let agent = fx.agent("Builder").unwrap();
+    assert_eq!(agent.model.as_deref(), Some("qwen4"));
+    assert_eq!(agent.permission_mode, PermissionMode::AcceptEdits);
+
+    let json = r#"{"action":"EditAgent","agent":"Builder","permission_mode":"bypass"}"#;
+    assert_waits_for_bypass(&fx.run(eo, json).0);
+}
+
+#[test]
+fn leaving_hermes_does_not_take_its_bypass_along() {
+    let mut fx = Fx::new();
+    let eo = fx.overseer(AgentKind::EnvOverseer);
+    let to_hermes = r#"{"action":"EditAgent","agent":"Builder","provider":"hermes"}"#;
+    fx.run_approved(eo, to_hermes);
+    assert_eq!(fx.agent("Builder").unwrap().provider, Provider::Hermes);
+    let json = r#"{"action":"EditAgent","agent":"Builder","provider":"claude","permission_mode":"bypass"}"#;
+    assert_waits_for_bypass(&fx.run(eo, json).0);
+    let json = r#"{"action":"EditAgent","agent":"Builder","provider":"claude"}"#;
+    let (o, _) = fx.run(eo, json);
+    assert!(matches!(o, ActionOutcome::Applied(_)), "{o:?}");
+    let agent = fx.agent("Builder").unwrap();
+    assert_eq!(agent.permission_mode, PermissionMode::AcceptEdits);
+    assert_eq!((agent.model.clone(), agent.effort), (None, None));
+}
+
+#[test]
+fn switching_between_claude_and_agy_works_as_before() {
+    let mut fx = Fx::new();
+    let eo = fx.overseer(AgentKind::EnvOverseer);
+    fx.change("Builder", |a| {
+        a.permission_mode = PermissionMode::Bypass;
+        a.effort = Some(EffortLevel::High);
+    });
+    let json = r#"{"action":"EditAgent","agent":"Builder","provider":"agy"}"#;
+    let (o, _) = fx.run(eo, json);
+    assert!(matches!(o, ActionOutcome::Applied(_)), "{o:?}");
+    let agent = fx.agent("Builder").unwrap();
+    assert_eq!(agent.permission_mode, PermissionMode::Bypass);
+    assert_eq!(agent.effort, Some(EffortLevel::High));
+}
+
+#[test]
+fn overseers_cannot_run_on_hermes_and_lab_overseers_cannot_switch_to_it() {
+    let mut fx = Fx::new();
+    let eo = fx.overseer(AgentKind::EnvOverseer);
+    let lo = fx.lab_overseer_of("Builder");
+    let root = fx.root.display().to_string();
+    let labs = fx.labs.len();
+    for json in [
+        format!(
+            r#"{{"action":"CreateLab","name":"New","root_path":"{root}","lo_provider":"hermes"}}"#
+        ),
+        format!(r#"{{"action":"EditAgent","agent":"{lo}","provider":"hermes"}}"#),
+        format!(
+            r#"{{"action":"EditAgent","agent":"{lo}","provider":"hermes","permission_mode":"auto"}}"#
+        ),
+    ] {
+        let o = fx.run(eo, &json).0;
+        assert!(
+            rejection(&o).contains("overseers cannot run on hermes"),
+            "{o:?}"
+        );
+        let o = fx.run_approved(eo, &json);
+        assert!(
+            rejection(&o).contains("overseers cannot run on hermes"),
+            "{o:?}"
+        );
+    }
+    assert_eq!(fx.labs.len(), labs);
+
+    let to_hermes = r#"{"action":"EditAgent","agent":"Builder","provider":"hermes"}"#;
+    let o = fx.run(lo, to_hermes).0;
+    assert!(rejection(&o).contains("Environment Overseer"), "{o:?}");
+    fx.run_approved(eo, to_hermes);
+    let away = r#"{"action":"EditAgent","agent":"Builder","provider":"claude"}"#;
+    let o = fx.run(lo, away).0;
+    assert!(rejection(&o).contains("Environment Overseer"), "{o:?}");
+    let model = r#"{"action":"EditAgent","agent":"Builder","model":"glimmer"}"#;
+    let (o, _) = fx.run(lo, model);
+    assert!(matches!(o, ActionOutcome::Applied(_)), "{o:?}");
+    assert_eq!(
+        fx.agent("Builder").unwrap().permission_mode,
+        PermissionMode::Bypass
+    );
+}
+
+#[test]
+fn an_unknown_provider_is_answered_with_all_three_names() {
+    let mut fx = Fx::new();
+    let eo = fx.overseer(AgentKind::EnvOverseer);
+    let json = r#"{"action":"CreateAgent","lab":"Backend","name":"X","provider":"gpt"}"#;
+    let o = fx.run(eo, json).0;
+    for name in ["\"claude\"", "\"agy\"", "\"hermes\""] {
+        assert!(rejection(&o).contains(name), "{o:?}");
+    }
+}
+
+#[test]
+fn a_waiting_or_loading_hermes_worker_is_shown_and_gets_no_second_task() {
+    let mut fx = Fx::new();
+    let eo = fx.overseer(AgentKind::EnvOverseer);
+    let lo = fx.lab_overseer_of("Builder");
+    fx.run_approved(
+        eo,
+        r#"{"action":"EditAgent","agent":"Builder","provider":"hermes"}"#,
+    );
+    let builder = fx.agent("Builder").unwrap().id;
+    let model = "qwen4".to_string();
+    let waiting = AgentStatus::Waiting {
+        model: model.clone(),
+        place: 2,
+        held_until: None,
+    };
+    for (status, shown) in [
+        (waiting, "Waiting for qwen4 #2"),
+        (AgentStatus::Loading { model }, "Loading qwen4"),
+    ] {
+        fx.statuses.insert(builder, status);
+        let input = SnapshotInput {
+            labs: &fx.labs,
+            agents: &fx.agents,
+            links: &[],
+            workflows: &[],
+            statuses: &fx.statuses,
+            messages: &HashMap::new(),
+            scheduler_enabled: false,
+            theme_name: "Phosphor CRT",
+            auto_watch_default: false,
+            custom_presets: &[],
+            usage_stats: &HashMap::new(),
+            profiles: &[],
+            memory: &[],
+            memory_auto_prune: true,
+        };
+        let lab_id = fx.agent("Builder").unwrap().lab_id;
+        for text in [
+            build_env_snapshot(&input),
+            build_lab_snapshot(lab_id, &input),
+        ] {
+            assert!(text.contains("hermes") && text.contains(shown), "{text}");
+        }
+        for actor in [eo, lo] {
+            let json = r#"{"action":"SendTask","target":"Builder","prompt":"go"}"#;
+            let o = fx.run(actor, json).0;
+            assert!(rejection(&o).contains("is busy"), "{o:?}");
+        }
+    }
+}
+
+#[test]
+fn overseer_instructions_explain_hermes_and_its_limits() {
+    let on_one_line = |pack: String| pack.split_whitespace().collect::<Vec<_>>().join(" ");
+    let eo = on_one_line(agent_lab::overseer::knowledge::env_pack());
+    let lo = on_one_line(agent_lab::overseer::knowledge::lab_pack());
+    for pack in [&eo, &lo] {
+        for expected in [
+            "`\"claude\"`, `\"agy\"` or `\"hermes\"`",
+            "Only one Hermes turn runs at a time",
+            "no read-only mode",
+            "starts a fresh session",
+            "Keep one model per Lab",
+            "do not send the task again",
+            "Overseers cannot run on `hermes`",
+        ] {
+            assert!(pack.contains(expected), "{expected}");
+        }
+    }
+    assert!(eo.contains("Send its first task only after"));
 }
