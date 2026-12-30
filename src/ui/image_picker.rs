@@ -172,15 +172,15 @@ pub fn show_image_picker(
     let mut cancelled = false;
     let mut imported: Option<AvatarImage> = None;
 
-    egui::Window::new("Choose Avatar Image")
-        .id(id)
-        .open(&mut open)
-        .collapsible(false)
-        .resizable(true)
-        .default_size([480.0, 420.0])
-        .min_width(280.0)
-        .min_height(220.0)
-        .show(ctx, |ui| {
+    crate::ui::window_resize::show_resizable_window(
+        ctx,
+        id,
+        "Choose Avatar Image",
+        &mut open,
+        false,
+        [480.0, 400.0],
+        [280.0, 220.0],
+        |ui| {
             ui.horizontal(|ui| {
                 if ui.button("Home").clicked() {
                     picker.current_dir = home_dir();
@@ -320,7 +320,8 @@ pub fn show_image_picker(
                     ctx.request_repaint();
                 }
             }
-        });
+        },
+    );
 
     if imported.is_some() {
         return imported;

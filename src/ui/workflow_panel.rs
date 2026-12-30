@@ -76,14 +76,16 @@ pub fn show_workflow_panel(
     let mut actions = Vec::new();
     let mut open = true;
 
-    egui::Window::new("Workflows & Automation")
-        .id(egui::Id::new("workflow_panel_win"))
-        .open(&mut open)
-        .default_size([840.0, 560.0])
-        .min_width(640.0)
-        .min_height(420.0)
-        .resizable(true)
-        .show(ctx, |ui| {
+    let win_id = egui::Id::new("workflow_panel_win");
+    crate::ui::window_resize::show_resizable_window(
+        ctx,
+        win_id,
+        "Workflows & Automation",
+        &mut open,
+        true,
+        [740.0, 440.0],
+        [560.0, 340.0],
+        |ui| {
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut state.tab, WorkflowPanelTab::Editor, "Workflow Builder");
                 ui.selectable_value(
@@ -116,7 +118,8 @@ pub fn show_workflow_panel(
                     show_history_view(ui, runs, agents, labs, &mut actions);
                 }
             }
-        });
+        },
+    );
 
     if !open {
         actions.push(WorkflowPanelAction::Close);
@@ -134,18 +137,27 @@ fn show_editor_view(
     actions: &mut Vec<WorkflowPanelAction>,
 ) {
     let pal = theme::palette();
-    ui.columns(2, |cols| {
-        // Left column: workflow list
-        cols[0].label(
-            RichText::new("SAVED WORKFLOWS")
-                .size(11.0)
-                .strong()
-                .color(pal.text_muted),
-        );
-        cols[0].add_space(4.0);
-        egui::ScrollArea::vertical()
-            .id_salt("wf_list_scroll")
-            .show(&mut cols[0], |ui| {
+    let left_w = ((ui.available_width() - 16.0) * 0.44).clamp(220.0, 380.0);
+    egui::SidePanel::left("wf_list_side")
+        .resizable(false)
+        .exact_width(left_w)
+        .frame(egui::Frame::NONE.inner_margin(egui::Margin {
+            right: 8,
+            ..Default::default()
+        }))
+        .show_inside(ui, |ui| {
+            ui.label(
+                RichText::new("SAVED WORKFLOWS")
+                    .size(11.0)
+                    .strong()
+                    .color(pal.text_muted),
+            );
+            ui.add_space(4.0);
+            egui::ScrollArea::vertical()
+                .id_salt("wf_list_scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.set_max_width(ui.available_width());
                 if workflows.is_empty() {
                     ui.label(
                         RichText::new("No workflows saved yet. Click '+ New Workflow' to build a task, schedule, or cross-Lab handoff.")
@@ -227,11 +239,19 @@ fn show_editor_view(
                     ui.add_space(5.0);
                 }
             });
+        });
 
-        // Right column: editor
-        egui::ScrollArea::vertical()
-            .id_salt("wf_editor_scroll")
-            .show(&mut cols[1], |ui| {
+    egui::CentralPanel::default()
+        .frame(egui::Frame::NONE.inner_margin(egui::Margin {
+            left: 8,
+            ..Default::default()
+        }))
+        .show_inside(ui, |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt("wf_editor_scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.set_max_width(ui.available_width());
                 let Some(draft) = state.draft.as_mut() else {
                     ui.label(
                         RichText::new("Select a workflow on the left or click '+ New Workflow'.")
@@ -544,7 +564,7 @@ fn show_editor_view(
                     state.selected_id = None;
                 }
             });
-    });
+        });
 }
 
 fn show_history_view(
@@ -555,80 +575,86 @@ fn show_history_view(
     actions: &mut Vec<WorkflowPanelAction>,
 ) {
     let pal = theme::palette();
-    egui::ScrollArea::vertical().show(ui, |ui| {
-        if runs.is_empty() {
-            ui.label(
-                RichText::new(
-                    "No workflow runs yet. Trigger a workflow from the Builder or Sidebar.",
-                )
-                .color(pal.text_muted),
-            );
-            return;
-        }
-        for run in runs {
-            egui::Frame::NONE
-                .fill(pal.bg_lab)
-                .stroke(Stroke::new(1.0_f32, pal.border_subtle))
-                .corner_radius(CornerRadius::same(6))
-                .inner_margin(egui::Margin::same(8))
-                .show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        theme::pill(ui, run.status.label(), theme::run_status_color(run.status));
-                        ui.strong(&run.workflow_name);
-                        ui.label(
-                            RichText::new(format!(
-                                "({}) · {}",
-                                run.trigger_source,
-                                run.started_at
-                                    .with_timezone(&Local)
-                                    .format("%Y-%m-%d %H:%M:%S")
-                            ))
-                            .size(11.0)
-                            .color(pal.text_muted),
-                        );
-                    });
-                    ui.add_space(4.0);
-                    for sr in &run.step_runs {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.add_space(10.0);
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            if runs.is_empty() {
+                ui.label(
+                    RichText::new(
+                        "No workflow runs yet. Trigger a workflow from the Builder or Sidebar.",
+                    )
+                    .color(pal.text_muted),
+                );
+                return;
+            }
+            for run in runs {
+                egui::Frame::NONE
+                    .fill(pal.bg_lab)
+                    .stroke(Stroke::new(1.0_f32, pal.border_subtle))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(egui::Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.horizontal(|ui| {
                             theme::pill(
                                 ui,
-                                &format!("Step {} · {}", sr.order, sr.status.label()),
-                                theme::run_status_color(sr.status),
+                                run.status.label(),
+                                theme::run_status_color(run.status),
                             );
-                            if ui.link(agent_label(sr.agent_id, agents, labs)).clicked() {
-                                actions.push(WorkflowPanelAction::OpenAgent(sr.agent_id));
-                            }
-                            if sr.tokens_used > 0 {
-                                ui.label(
-                                    RichText::new(format!("{} tok", sr.tokens_used))
-                                        .size(10.5)
-                                        .color(pal.text_muted),
-                                );
-                            }
-                        });
-                        if let Some(ref err) = sr.error {
-                            ui.label(
-                                RichText::new(format!("    Error: {}", err))
-                                    .size(11.0)
-                                    .color(pal.color_error),
-                            );
-                        } else if !sr.output.is_empty() {
+                            ui.strong(&run.workflow_name);
                             ui.label(
                                 RichText::new(format!(
-                                    "    {}",
-                                    crate::runtime::protocol::truncate_str(&sr.output, 140)
+                                    "({}) · {}",
+                                    run.trigger_source,
+                                    run.started_at
+                                        .with_timezone(&Local)
+                                        .format("%Y-%m-%d %H:%M:%S")
                                 ))
                                 .size(11.0)
                                 .color(pal.text_muted),
                             );
+                        });
+                        ui.add_space(4.0);
+                        for sr in &run.step_runs {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.add_space(10.0);
+                                theme::pill(
+                                    ui,
+                                    &format!("Step {} · {}", sr.order, sr.status.label()),
+                                    theme::run_status_color(sr.status),
+                                );
+                                if ui.link(agent_label(sr.agent_id, agents, labs)).clicked() {
+                                    actions.push(WorkflowPanelAction::OpenAgent(sr.agent_id));
+                                }
+                                if sr.tokens_used > 0 {
+                                    ui.label(
+                                        RichText::new(format!("{} tok", sr.tokens_used))
+                                            .size(10.5)
+                                            .color(pal.text_muted),
+                                    );
+                                }
+                            });
+                            if let Some(ref err) = sr.error {
+                                ui.label(
+                                    RichText::new(format!("    Error: {}", err))
+                                        .size(11.0)
+                                        .color(pal.color_error),
+                                );
+                            } else if !sr.output.is_empty() {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "    {}",
+                                        crate::runtime::protocol::truncate_str(&sr.output, 140)
+                                    ))
+                                    .size(11.0)
+                                    .color(pal.text_muted),
+                                );
+                            }
                         }
-                    }
-                });
-            ui.add_space(6.0);
-        }
-    });
+                    });
+                ui.add_space(6.0);
+            }
+        });
 }
 
 /// Clones the draft for saving with its schedule recomputed. An enabled

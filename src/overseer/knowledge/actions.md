@@ -40,8 +40,8 @@ uses the idle-reset rule. Optional fields can be left out.
 | `LinkLabs` | `from`, `to`, `label`?, `share_workspace_dir`? | EO |
 | `UnlinkLabs` | `from`, `to` | EO, needs user approval |
 | `SendTask` | `target` (agent, or a Lab meaning its Lab Overseer), `prompt`, `session`? (`"fresh"` or `"continue"`; `"fresh"` is workers only; at most one task per agent per reply) | EO; LO to its own workers |
-| `CreateWorkflow` | `name`, `lab`?, `trigger`? (`{"type":"manual"}`, `{"type":"interval","minutes":30}`, `{"type":"cron","expression":"0 0 2 * * *"}`; cron is in the machine's local time, not UTC), `steps` (`[{"agent":..,"prompt":..}]`), `enabled`? | EO |
-| `TriggerWorkflow` | `workflow`, `input`? | EO |
+| `CreateWorkflow` | `name`, `lab`? (LO: optional, defaults to own Lab), `trigger`? (`{"type":"manual"}`, `{"type":"interval","minutes":30}`, `{"type":"cron","expression":"0 0 2 * * *"}`; cron is in the machine's local time, not UTC; LO schedules require >= 15 min between every time-of-day run including across midnight, and enabled crons must have a future run time), `steps` (`[{"agent":..,"prompt":..}]`), `enabled`? | EO; LO for its own Lab and workers (max 20 workflows/Lab, loop-guard depth & rate limited) |
+| `TriggerWorkflow` | `workflow`, `input`? | EO; LO for its own Lab's workflows whose steps are all its own workers |
 | `SetScheduler` | `enabled` | EO |
 | `SetTheme` | `preset` (`"Observatory Void"`, `"Phosphor CRT"`, `"Classic Blueprint"`) | EO |
 | `SetAutoWatch` | `lab`? (omit for the global default), `value` (`true`, `false`, or `null` = follow the global default) | EO |

@@ -183,11 +183,16 @@ impl AgentLabApp {
                         );
                     }
                 }
-                Effect::TriggerWorkflow { workflow_id, input } => {
+                Effect::TriggerWorkflow {
+                    workflow_id,
+                    input,
+                    origin_depth,
+                } => {
                     self.runtime.send(RuntimeCommand::TriggerWorkflow {
                         workflow_id,
                         initial_input: input,
                         trigger_source: "Overseer".to_string(),
+                        origin_depth,
                     });
                 }
                 Effect::SchedulerChanged(v) => {

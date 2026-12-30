@@ -106,7 +106,6 @@ pub(super) fn show_chat_tab(
         ui.add_space(5.0);
     }
 
-    // Transient scroll-to-bottom & dock height tracking per agent window
     let scrolled_up_id = ui.id().with(("chat_scrolled_up", agent.id));
     let jump_req_id = ui.id().with(("chat_jump_bottom", agent.id));
     let dock_h_id = ui.id().with(("chat_dock_h", agent.id));
@@ -128,7 +127,7 @@ pub(super) fn show_chat_tab(
     let spacing_y = ui.spacing().item_spacing.y;
     let show_jump_bar = is_scrolled_up && !messages.is_empty();
     let jump_bar_h = if show_jump_bar { 28.0 + spacing_y } else { 0.0 };
-    let reserve_h = measured_dock_h + jump_bar_h + spacing_y * 2.0 + 12.0;
+    let reserve_h = measured_dock_h + jump_bar_h + spacing_y * 2.0 + 6.0;
     let scroll_h = (ui.available_height() - reserve_h).max(100.0);
     let scroll_inner_w = (ui.available_width() - 16.0).max(180.0);
 
@@ -155,7 +154,6 @@ pub(super) fn show_chat_tab(
                 );
             }
 
-            // Invisible bottom anchor for one-click Jump to Latest
             let anchor_w = ui.available_width().clamp(0.0, scroll_inner_w);
             let (_, anchor_resp) =
                 ui.allocate_exact_size(egui::vec2(anchor_w, 1.0), egui::Sense::hover());
@@ -165,7 +163,6 @@ pub(super) fn show_chat_tab(
         });
     win_state.transcript.finish(ui.ctx(), &scroll_out);
 
-    // Detect if user scrolled meaningfully away from bottom
     let max_scroll = (scroll_out.content_size.y - scroll_out.inner_rect.height()).max(0.0);
     let dist_from_bottom = (max_scroll - scroll_out.state.offset.y).max(0.0);
     let now_scrolled_up = max_scroll > 40.0 && dist_from_bottom > 48.0;
@@ -199,7 +196,6 @@ pub(super) fn show_chat_tab(
 
     ui.add_space(4.0);
 
-    // Framed Command Dock (Composer)
     let dock_h = show_command_dock(
         ui,
         agent,

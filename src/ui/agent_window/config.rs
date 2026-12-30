@@ -31,19 +31,112 @@ pub(super) fn show_config_tab(
     }
     let mut open_avatar_picker = false;
     let capabilities = Arc::clone(&win_state.capabilities);
+    let baseline = win_state.config_baseline.as_ref().unwrap_or(agent).clone();
     let draft = win_state.config_draft.get_or_insert_with(|| agent.clone());
+    let is_dirty = is_config_dirty(&baseline, draft);
+    let draft_for_save = draft.clone();
 
-    let spacing_y = ui.spacing().item_spacing.y;
-    let footer_h = 44.0 + spacing_y * 2.0 + 10.0;
-    let scroll_h = (ui.available_height() - footer_h).max(120.0);
-    let scroll_inner_w = (ui.available_width() - 16.0).max(180.0);
+    // Sticky bottom action bar with dirty-state indicator
+    egui::TopBottomPanel::bottom(ui.id().with(("config_footer", agent.id)))
+        .frame(egui::Frame::NONE)
+        .show_separator_line(false)
+        .show_inside(ui, |ui| {
+            ui.add_space(4.0);
+            paint_hairline(ui, pal.border_subtle);
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                let save_btn = egui::Button::new(
+                    RichText::new("Save Changes")
+                        .monospace()
+                        .size(typo.scaled_mono(10.5))
+                        .strong()
+                        .color(if is_dirty {
+                            pal.accent_brand
+                        } else {
+                            pal.text_primary
+                        }),
+                )
+                .fill(if is_dirty {
+                    Color32::from_rgba_unmultiplied(
+                        pal.accent_brand.r(),
+                        pal.accent_brand.g(),
+                        pal.accent_brand.b(),
+                        32,
+                    )
+                } else {
+                    pal.bg_widget_inactive
+                })
+                .stroke(Stroke::new(
+                    1.0_f32,
+                    if is_dirty {
+                        pal.accent_brand
+                    } else {
+                        pal.border_subtle
+                    },
+                ));
+                if ui.add(save_btn).clicked() {
+                    actions.push(AgentWindowAction::SaveConfig(Box::new(
+                        draft_for_save.clone(),
+                    )));
+                }
 
-    egui::ScrollArea::vertical()
-        .id_salt(("config_scroll", agent.id))
-        .max_height(scroll_h)
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            ui.set_max_width(scroll_inner_w);
+                if is_dirty {
+                    paint_status_dot(ui, pal.color_warn, false, 2.8);
+                    ui.label(
+                        RichText::new("Unsaved changes")
+                            .monospace()
+                            .size(typo.scaled_mono(10.0))
+                            .color(pal.color_warn),
+                    );
+                }
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    match agent.kind {
+                        // The Environment Overseer cannot be deleted.
+                        AgentKind::EnvOverseer => {}
+                        AgentKind::LabOverseer => {
+                            if ui
+                                .button(
+                                    RichText::new("Delete Overseer")
+                                        .monospace()
+                                        .size(typo.scaled_mono(10.0))
+                                        .color(pal.color_error),
+                                )
+                                .on_hover_text(
+                                    "This Lab will have no overseer. It is not re-created on restart.",
+                                )
+                                .clicked()
+                            {
+                                actions.push(AgentWindowAction::DeleteAgent(agent.id));
+                            }
+                        }
+                        AgentKind::Worker => {
+                            if ui
+                                .button(
+                                    RichText::new("Delete Agent")
+                                        .monospace()
+                                        .size(typo.scaled_mono(10.0))
+                                        .color(pal.color_error),
+                                )
+                                .clicked()
+                            {
+                                actions.push(AgentWindowAction::DeleteAgent(agent.id));
+                            }
+                        }
+                    }
+                });
+            });
+        });
+
+    egui::CentralPanel::default()
+        .frame(egui::Frame::NONE)
+        .show_inside(ui, |ui| {
+            let scroll_inner_w = (ui.available_width() - 16.0).max(180.0);
+            egui::ScrollArea::vertical()
+                .id_salt(("config_scroll", agent.id))
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.set_max_width(scroll_inner_w);
             // Section 1: Identity
             config_section(ui, "IDENTITY", |ui| {
                 egui::Grid::new(("agent_cfg_identity", agent.id))
@@ -370,100 +463,10 @@ pub(super) fn show_config_tab(
                 });
             });
         });
-
-    // Sticky bottom action bar with dirty-state indicator
-    ui.add_space(4.0);
-    paint_hairline(ui, pal.border_subtle);
-    ui.add_space(6.0);
-
-    let baseline = win_state.config_baseline.as_ref().unwrap_or(agent);
-    let is_dirty = is_config_dirty(baseline, draft);
-    let draft_for_save = draft.clone();
+        });
     if open_avatar_picker {
         win_state.avatar_picker = Some(ImagePickerState::new());
     }
-    ui.horizontal(|ui| {
-        let save_btn = egui::Button::new(
-            RichText::new("Save Changes")
-                .monospace()
-                .size(typo.scaled_mono(10.5))
-                .strong()
-                .color(if is_dirty {
-                    pal.accent_brand
-                } else {
-                    pal.text_primary
-                }),
-        )
-        .fill(if is_dirty {
-            Color32::from_rgba_unmultiplied(
-                pal.accent_brand.r(),
-                pal.accent_brand.g(),
-                pal.accent_brand.b(),
-                32,
-            )
-        } else {
-            pal.bg_widget_inactive
-        })
-        .stroke(Stroke::new(
-            1.0_f32,
-            if is_dirty {
-                pal.accent_brand
-            } else {
-                pal.border_subtle
-            },
-        ));
-        if ui.add(save_btn).clicked() {
-            actions.push(AgentWindowAction::SaveConfig(Box::new(
-                draft_for_save.clone(),
-            )));
-        }
-
-        if is_dirty {
-            paint_status_dot(ui, pal.color_warn, false, 2.8);
-            ui.label(
-                RichText::new("Unsaved changes")
-                    .monospace()
-                    .size(typo.scaled_mono(10.0))
-                    .color(pal.color_warn),
-            );
-        }
-
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            match agent.kind {
-                // The Environment Overseer cannot be deleted.
-                AgentKind::EnvOverseer => {}
-                AgentKind::LabOverseer => {
-                    if ui
-                        .button(
-                            RichText::new("Delete Overseer")
-                                .monospace()
-                                .size(typo.scaled_mono(10.0))
-                                .color(pal.color_error),
-                        )
-                        .on_hover_text(
-                            "This Lab will have no overseer. It is not re-created on restart.",
-                        )
-                        .clicked()
-                    {
-                        actions.push(AgentWindowAction::DeleteAgent(agent.id));
-                    }
-                }
-                AgentKind::Worker => {
-                    if ui
-                        .button(
-                            RichText::new("Delete Agent")
-                                .monospace()
-                                .size(typo.scaled_mono(10.0))
-                                .color(pal.color_error),
-                        )
-                        .clicked()
-                    {
-                        actions.push(AgentWindowAction::DeleteAgent(agent.id));
-                    }
-                }
-            }
-        });
-    });
 }
 
 fn show_profile_notes(

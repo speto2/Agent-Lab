@@ -331,15 +331,95 @@ pub fn show_browser_tab(
 
     ui.add_space(6.0);
 
-    let viewport_height = (ui.available_height() - 155.0).max(150.0);
-    egui::Frame::NONE
-        .fill(pal.bg_canvas)
-        .stroke(Stroke::new(1.0_f32, pal.border_subtle))
-        .corner_radius(CornerRadius::same(4))
-        .inner_margin(egui::Margin::same(6))
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.set_min_height(viewport_height);
+    let browser_actions = filter_browser_action_log(activities);
+    egui::TopBottomPanel::bottom(ui.id().with(("browser_log_panel", agent_id)))
+        .frame(egui::Frame::NONE)
+        .show_separator_line(false)
+        .show_inside(ui, |ui| {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("BROWSER ACTION LOG")
+                        .monospace()
+                        .size(typo.scaled_mono(9.5))
+                        .strong()
+                        .color(pal.text_muted),
+                );
+                ui.label(
+                    RichText::new(format!("({})", browser_actions.len()))
+                        .monospace()
+                        .size(typo.scaled_mono(9.5))
+                        .color(pal.text_muted),
+                );
+            });
+            ui.add_space(3.0);
+
+            egui::Frame::NONE
+                .fill(pal.bg_panel)
+                .stroke(Stroke::new(1.0_f32, pal.border_subtle))
+                .corner_radius(CornerRadius::same(4))
+                .inner_margin(egui::Margin::symmetric(8, 5))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    egui::ScrollArea::vertical()
+                        .id_salt(("browser_action_log", agent_id))
+                        .max_height(115.0)
+                        .show(ui, |ui| {
+                            if browser_actions.is_empty() {
+                                ui.label(
+                                    RichText::new(
+                                        "No browser tool calls recorded for this agent yet.",
+                                    )
+                                    .monospace()
+                                    .size(typo.scaled_mono(10.0))
+                                    .color(pal.text_muted),
+                                );
+                            } else {
+                                for entry in browser_actions.iter().rev() {
+                                    let ts =
+                                        entry.timestamp.with_timezone(&Local).format("%H:%M:%S");
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(format!("{ts}"))
+                                                .monospace()
+                                                .size(typo.scaled_mono(9.5))
+                                                .color(pal.text_muted),
+                                        );
+                                        ui.label(
+                                            RichText::new(&entry.kind)
+                                                .monospace()
+                                                .size(typo.scaled_mono(9.5))
+                                                .strong()
+                                                .color(pal.color_agy),
+                                        );
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&entry.detail)
+                                                    .monospace()
+                                                    .size(typo.scaled_mono(9.5))
+                                                    .color(pal.text_secondary),
+                                            )
+                                            .truncate(),
+                                        );
+                                    });
+                                }
+                            }
+                        });
+                });
+        });
+
+    egui::CentralPanel::default()
+        .frame(egui::Frame::NONE)
+        .show_inside(ui, |ui| {
+            let viewport_height = ui.available_height().max(80.0);
+            egui::Frame::NONE
+                .fill(pal.bg_canvas)
+                .stroke(Stroke::new(1.0_f32, pal.border_subtle))
+                .corner_radius(CornerRadius::same(4))
+                .inner_margin(egui::Margin::same(6))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.set_min_height((viewport_height - 12.0).max(60.0));
 
             if let Some(ref owner_name) = view.active_watcher_owner {
                 ui.vertical(|ui| {
@@ -483,75 +563,6 @@ pub fn show_browser_tab(
                     }
                 }
             }
-        });
-
-    ui.add_space(6.0);
-
-    let browser_actions = filter_browser_action_log(activities);
-    ui.horizontal(|ui| {
-        ui.label(
-            RichText::new("BROWSER ACTION LOG")
-                .monospace()
-                .size(typo.scaled_mono(9.5))
-                .strong()
-                .color(pal.text_muted),
-        );
-        ui.label(
-            RichText::new(format!("({})", browser_actions.len()))
-                .monospace()
-                .size(typo.scaled_mono(9.5))
-                .color(pal.text_muted),
-        );
-    });
-    ui.add_space(3.0);
-
-    egui::Frame::NONE
-        .fill(pal.bg_panel)
-        .stroke(Stroke::new(1.0_f32, pal.border_subtle))
-        .corner_radius(CornerRadius::same(4))
-        .inner_margin(egui::Margin::symmetric(8, 5))
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            egui::ScrollArea::vertical()
-                .id_salt(("browser_action_log", agent_id))
-                .max_height(115.0)
-                .show(ui, |ui| {
-                    if browser_actions.is_empty() {
-                        ui.label(
-                            RichText::new("No browser tool calls recorded for this agent yet.")
-                                .monospace()
-                                .size(typo.scaled_mono(10.0))
-                                .color(pal.text_muted),
-                        );
-                    } else {
-                        for entry in browser_actions.iter().rev() {
-                            let ts = entry.timestamp.with_timezone(&Local).format("%H:%M:%S");
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new(format!("{ts}"))
-                                        .monospace()
-                                        .size(typo.scaled_mono(9.5))
-                                        .color(pal.text_muted),
-                                );
-                                ui.label(
-                                    RichText::new(&entry.kind)
-                                        .monospace()
-                                        .size(typo.scaled_mono(9.5))
-                                        .strong()
-                                        .color(pal.color_agy),
-                                );
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(&entry.detail)
-                                            .monospace()
-                                            .size(typo.scaled_mono(9.5))
-                                            .color(pal.text_secondary),
-                                    )
-                                    .truncate(),
-                                );
-                            });
-                        }
-                    }
                 });
         });
 }

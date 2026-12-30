@@ -143,14 +143,16 @@ pub fn show_profile_dialog(
     let mut action = None;
     let mut open = true;
 
-    egui::Window::new("Capability Profiles")
-        .id(egui::Id::new("capability_profile_dialog"))
-        .open(&mut open)
-        .collapsible(false)
-        .resizable(true)
-        .default_size([720.0, 640.0])
-        .min_size([560.0, 420.0])
-        .show(ctx, |ui| {
+    let win_id = egui::Id::new("capability_profile_dialog");
+    crate::ui::window_resize::show_resizable_window(
+        ctx,
+        win_id,
+        "Capability Profiles",
+        &mut open,
+        false,
+        [720.0, 640.0],
+        [520.0, 340.0],
+        |ui| {
             if state.editing.is_none() {
                 if let Some(first) = capabilities.profiles.first() {
                     state.edit(first.clone(), false);
@@ -160,7 +162,7 @@ pub fn show_profile_dialog(
             for problem in problems.chain(&capabilities.save_problem) {
                 ui.label(RichText::new(problem).color(theme::palette().color_warn));
             }
-            let available_h = (ui.available_height() - 6.0).max(320.0);
+            let available_h = (ui.available_height() - 6.0).max(240.0);
             ui.horizontal_top(|ui| {
                 ui.allocate_ui_with_layout(
                     egui::vec2(180.0, available_h),
@@ -173,7 +175,8 @@ pub fn show_profile_dialog(
                     action = show_profile_editor(ui, state, capabilities, agents);
                 });
             });
-        });
+        },
+    );
 
     if !open && action.is_none() {
         action = Some(ProfileDialogAction::Close);

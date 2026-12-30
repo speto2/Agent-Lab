@@ -232,6 +232,27 @@ pub async fn execute_workflow<E: StepExecutor>(
     executor: Arc<E>,
     event_tx: mpsc::UnboundedSender<RuntimeEvent>,
 ) -> WorkflowRun {
+    execute_workflow_with_depth(
+        workflow,
+        initial_input,
+        trigger_source,
+        0,
+        store,
+        executor,
+        event_tx,
+    )
+    .await
+}
+
+pub async fn execute_workflow_with_depth<E: StepExecutor>(
+    workflow: Workflow,
+    initial_input: String,
+    trigger_source: String,
+    origin_depth: u8,
+    store: Store,
+    executor: Arc<E>,
+    event_tx: mpsc::UnboundedSender<RuntimeEvent>,
+) -> WorkflowRun {
     let mut run = WorkflowRun {
         id: Uuid::new_v4(),
         workflow_id: workflow.id,
@@ -336,6 +357,7 @@ pub async fn execute_workflow<E: StepExecutor>(
             turn_id,
             prompt: rendered_prompt.clone(),
             workflow_name: workflow.name.clone(),
+            origin_depth,
         });
 
         let linked_dirs = resolve_linked_dirs(lab.id, &labs_map, &links);

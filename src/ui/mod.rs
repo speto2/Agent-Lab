@@ -15,4 +15,5 @@ pub mod sub_agents;
 pub mod terminal_view;
 pub mod theme;
 pub mod top_bar;
+pub mod window_resize;
 pub mod workflow_panel;

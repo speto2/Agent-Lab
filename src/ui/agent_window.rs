@@ -210,14 +210,16 @@ pub fn show_agent_window(
         lab_name
     );
 
-    egui::Window::new(title)
-        .id(egui::Id::new(("agent_win", agent.id)))
-        .open(&mut is_open)
-        .default_size([560.0, 620.0])
-        .min_width(420.0)
-        .min_height(400.0)
-        .resizable(true)
-        .show(ctx, |ui| {
+    let win_id = egui::Id::new(("agent_win", agent.id));
+    crate::ui::window_resize::show_resizable_window(
+        ctx,
+        win_id,
+        title,
+        &mut is_open,
+        true,
+        [560.0, 620.0],
+        [400.0, 340.0],
+        |ui| {
             // 1. Dossier Header Strip
             show_dossier_header(ui, agent, lab_name, &role_name, status, &mut actions);
 
@@ -307,7 +309,8 @@ pub fn show_agent_window(
                     show_memory_tab(ui, agent, memories, win_state, &mut actions);
                 }
             }
-        });
+        },
+    );
 
     if let Some(imported) = image_picker::show_image_picker(
         ctx,

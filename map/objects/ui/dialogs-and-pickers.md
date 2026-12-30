@@ -26,6 +26,7 @@ Follows the UI action rule in [app-shell.md](app-shell.md): dialogs edit local d
 - `src/ui/avatar_editor.rs`: shared avatar color row (`show_avatar_color_row`: 8 `AVATAR_COLOR_PALETTE` swatches + **Custom** popup button opening the color wheel), avatar image row (`show_avatar_image_row`: circular preview, **Upload Image**, **Remove Image**, decode-error warning), texture cache (`avatar_texture`, calling `load_texture` outside `data_mut`), circular image painting (`paint_circular_avatar_image`), and `avatar_eye_color` luminance contrast helper.
 - `src/ui/color_wheel.rs`: sRGB HSV color wheel widget (`show_color_wheel`, `rgb_to_hsv`, `hsv_to_rgb`, `offset_to_hs`, `hs_to_offset`) with brightness slider, preview swatch, hex readout, and egui temp memory so hue survives zero saturation/brightness.
 - `src/ui/image_picker.rs`: in-app modal file browser (`ImagePickerState`, `show_image_picker`, `list_image_dir`, `load_avatar_image_file`) for PNG/JPEG files with Home/Up navigation, path input, `is_file()` and 20 MiB guards, and inline error reporting.
+- `src/ui/window_resize.rs`: shared resizable floating-window wrapper (`show_resizable_window`, `fit_default_size`) used by all floating resizable windows (`agent_window.rs`, `workflow_panel.rs`, `lab_dialog.rs`, `persona_dialog.rs`, `profile_dialog.rs`, `image_picker.rs`). Replaces egui's built-in `.resizable(true)` with `.resizable(false)` + custom 8-way edge/corner handles and `allocate_exact_size` + `new_child` so clamped left/top drags keep the opposite edge anchored in the same frame and inner content never pushes the window beyond its explicit size.
 
 ## Connected to
 
@@ -48,5 +49,5 @@ Follows the UI action rule in [app-shell.md](app-shell.md): dialogs edit local d
 
 ## See
 
-- Source: [src/ui/lab_dialog.rs](../../../src/ui/lab_dialog.rs), [src/ui/persona_dialog.rs](../../../src/ui/persona_dialog.rs), [src/ui/profile_dialog.rs](../../../src/ui/profile_dialog.rs), [src/ui/avatar_editor.rs](../../../src/ui/avatar_editor.rs), [src/ui/color_wheel.rs](../../../src/ui/color_wheel.rs), [src/ui/image_picker.rs](../../../src/ui/image_picker.rs)
+- Source: [src/ui/lab_dialog.rs](../../../src/ui/lab_dialog.rs), [src/ui/persona_dialog.rs](../../../src/ui/persona_dialog.rs), [src/ui/profile_dialog.rs](../../../src/ui/profile_dialog.rs), [src/ui/avatar_editor.rs](../../../src/ui/avatar_editor.rs), [src/ui/color_wheel.rs](../../../src/ui/color_wheel.rs), [src/ui/image_picker.rs](../../../src/ui/image_picker.rs), [src/ui/window_resize.rs](../../../src/ui/window_resize.rs)
 - Tests: [tests/ui_rendering.rs](../../../tests/ui_rendering.rs)

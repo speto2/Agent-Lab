@@ -19,7 +19,9 @@ use crate::runtime::protocol::{
     parse_git_status_porcelain, run_discovery_command, RuntimeEvent, SessionPolicy,
     SessionResetReason, TurnId, TurnOutcome, TurnRequest, TURN_CANCELLED,
 };
-use crate::runtime::scheduler::{claim_due_workflows, execute_workflow, StepExecutor};
+#[cfg(test)]
+use crate::runtime::scheduler::execute_workflow;
+use crate::runtime::scheduler::{claim_due_workflows, execute_workflow_with_depth, StepExecutor};
 use crate::runtime::turn_slots::TurnSlots;
 
 /// Returns `true` when an existing session has been idle at least
@@ -61,6 +63,7 @@ pub enum RuntimeCommand {
         workflow_id: Uuid,
         initial_input: String,
         trigger_source: String,
+        origin_depth: u8,
     },
     SetSchedulerEnabled(bool),
     SetSessionPolicy(SessionPolicy),
@@ -739,10 +742,12 @@ pub fn spawn_runtime_with_profile_root(
                             let tx_clone = sched_tx.clone();
                             tokio::spawn(async move {
                                 let _guard = guard;
-                                execute_workflow(
+                                let wf_depth = wf.origin_depth;
+                                execute_workflow_with_depth(
                                     wf,
                                     String::new(),
                                     "Schedule".to_string(),
+                                    wf_depth,
                                     s_clone,
                                     r_clone,
                                     tx_clone,
@@ -787,6 +792,7 @@ pub fn spawn_runtime_with_profile_root(
                             workflow_id,
                             initial_input,
                             trigger_source,
+                            origin_depth,
                         } => {
                             let workflows = store.load_all_workflows().unwrap_or_default();
                             if let Some(wf) = workflows.into_iter().find(|w| w.id == workflow_id) {
@@ -800,10 +806,11 @@ pub fn spawn_runtime_with_profile_root(
                                 let tx_clone = event_tx.clone();
                                 tokio::spawn(async move {
                                     let _guard = guard;
-                                    execute_workflow(
+                                    crate::runtime::scheduler::execute_workflow_with_depth(
                                         wf,
                                         initial_input,
                                         trigger_source,
+                                        origin_depth,
                                         s_clone,
                                         r_clone,
                                         tx_clone,

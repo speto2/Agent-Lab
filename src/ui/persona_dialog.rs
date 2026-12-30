@@ -1,8 +1,6 @@
 use eframe::egui::{self, RichText, Stroke};
 
-use crate::model::{
-    find_preset_by_id, presets_for_kind, AgentConfig, BehaviorPreset, PresetKind,
-};
+use crate::model::{find_preset_by_id, presets_for_kind, AgentConfig, BehaviorPreset, PresetKind};
 use crate::ui::theme;
 
 #[derive(Debug, Clone)]
@@ -228,14 +226,16 @@ pub fn show_persona_dialog(
     let mut open = true;
     let pal = theme::palette();
 
-    egui::Window::new("Roles & Personalities")
-        .id(egui::Id::new("persona_manager_dialog"))
-        .open(&mut open)
-        .collapsible(false)
-        .resizable(true)
-        .default_size([660.0, 470.0])
-        .min_size([520.0, 380.0])
-        .show(ctx, |ui| {
+    let win_id = egui::Id::new("persona_manager_dialog");
+    crate::ui::window_resize::show_resizable_window(
+        ctx,
+        win_id,
+        "Roles & Personalities",
+        &mut open,
+        false,
+        [660.0, 440.0],
+        [480.0, 340.0],
+        |ui| {
             // Top tab strip + New button
             ui.horizontal(|ui| {
                 if ui
@@ -522,7 +522,8 @@ pub fn show_persona_dialog(
                     }
                 });
             });
-        });
+        },
+    );
 
     if !open && action.is_none() {
         action = Some(PersonaDialogAction::Close);
