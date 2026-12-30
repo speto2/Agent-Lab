@@ -27,6 +27,11 @@ The dedicated background Tokio thread (`spawn_runtime`), its UI-facing handle (`
   - Different launch options start a fresh session, also under `TaskSession::Continue`. A session without a completed turn gets the full instructions again.
   - Hermes reports totals for the whole session, so the usage of a turn is `TurnUsage::since(recorded totals)`. The totals live in the Hermes gateway process: a lower total means it restarted, and is used as is. Tokens of a stopped or failed turn are counted with the next completed one.
   - The context size is unknown (`last_context_tokens` stays 0), so the idle reset fires for Hermes only when its minimum context is 0.
+- One Hermes turn at a time (`src/runtime/hermes_queue.rs`, `src/runtime/manager/hermes_run.rs`): the model server has one slot, so all Hermes turns of all Labs share one `HermesQueue`. `claude` and `agy` never enter it.
+  - `TurnRunner::wait_for_hermes` runs in `run_alone` after the refusals and before `start_hermes_turn`, so a queued turn that is stopped starts no `hermes` and keeps its session. It shows `AgentStatus::Waiting` with the queue place.
+  - Order: first come, first served, but turns for the last used model may go first. The front turn is overtaken at most 3 times, and not at all after it waited 10 minutes.
+  - The `HermesSlot` is a guard: dropping it frees the slot or the queue place. It is held until the CLI has exited. After `RuntimeEvent::HermesTurnLost` the turn may still run in the gateway, so the slot stays taken for 30 more minutes (`HermesLimits::lost_turn`), and the waiting agents say why.
+  - Loading: `hermes_server::model_state` asks `GET /health` before the CLI starts; an unreachable server fails the turn at once. While the model is not loaded, `wait_for_model` shows `AgentStatus::Loading` and applies its own limit of 300 s. The step limit starts when the server reports `ready` or the first work arrives. When the state is unknown (no address set, or no usable answer), it starts at the first work or after 300 s.
 - `TurnSlots` (`src/runtime/turn_slots.rs`): one slot per agent, so only one CLI runs for it at a time.
   - `register` refuses a turn that is older than the newest one or that a cancel already covers, and signals the running turn. `TurnTicket::wait_for_cli` then waits until the old process has exited and its events are sent.
   - `cancel(through)` and `reset_session(through)` apply to every turn up to that `TurnId`, also one that has not registered yet.
@@ -57,5 +62,5 @@ The dedicated background Tokio thread (`spawn_runtime`), its UI-facing handle (`
 
 ## See
 
-- Source: [src/runtime/manager.rs](../../../src/runtime/manager.rs), [src/runtime/manager/hermes_sessions.rs](../../../src/runtime/manager/hermes_sessions.rs)
+- Source: [src/runtime/manager.rs](../../../src/runtime/manager.rs), [src/runtime/manager/hermes_sessions.rs](../../../src/runtime/manager/hermes_sessions.rs), [src/runtime/manager/hermes_run.rs](../../../src/runtime/manager/hermes_run.rs), [src/runtime/hermes_queue.rs](../../../src/runtime/hermes_queue.rs)
 - Process: [run-agent-turn.md](../../processes/run-agent-turn.md), [discover-and-poll-usage.md](../../processes/discover-and-poll-usage.md)
