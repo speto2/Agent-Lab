@@ -115,9 +115,11 @@ impl AgentLabApp {
             AgentStatus::Error(message) => StallReason::AgentError {
                 message: message.clone(),
             },
-            AgentStatus::Idle | AgentStatus::Thinking | AgentStatus::RunningTool { .. } => {
-                return None
-            }
+            AgentStatus::Idle
+            | AgentStatus::Thinking
+            | AgentStatus::Waiting { .. }
+            | AgentStatus::Loading { .. }
+            | AgentStatus::RunningTool { .. } => return None,
         };
         Some(Stall {
             at: self.status_changed_at(agent.id),

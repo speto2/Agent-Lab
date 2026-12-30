@@ -288,7 +288,7 @@ async fn parallel_calls_to_the_same_tool_stay_separate() {
     let (result, events) = run("TWO_TOOLS").await;
     let outcome = result.unwrap();
     assert_eq!(outcome.usage.tool_calls, 2);
-    assert_eq!(outcome.final_text, "Looking. Done.");
+    assert_eq!(outcome.final_text, "Looking. \n\nDone.");
     let started: Vec<_> = events
         .iter()
         .filter_map(|ev| match ev {
@@ -326,6 +326,31 @@ async fn parallel_calls_to_the_same_tool_stay_separate() {
     );
 }
 
+fn streamed_text(events: &[RuntimeEvent]) -> String {
+    events
+        .iter()
+        .filter_map(|ev| match ev {
+            RuntimeEvent::TextDelta { delta, .. } => Some(delta.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_written_file_is_summed_up_and_the_reply_has_no_blank_lines_on_top() {
+    let (result, events) = run("WRITE_FILE").await;
+    let expected = "DONE\n\nAll set.";
+    assert_eq!(result.unwrap().final_text, expected);
+    assert_eq!(streamed_text(&events), expected);
+    let summary = events.iter().find_map(|ev| match ev {
+        RuntimeEvent::ToolFinished {
+            ok: true, summary, ..
+        } => Some(summary.as_str()),
+        _ => None,
+    });
+    assert_eq!(summary, Some("Wrote 13 bytes to /work/lab/note.txt"));
+}
+
 #[tokio::test]
 async fn a_denied_command_is_shown_with_its_reason_and_asks_for_nothing() {
     let (result, events) = run("DENIED").await;
@@ -344,14 +369,7 @@ async fn a_gap_in_the_stream_is_filled_from_the_result() {
     let (result, events) = run("REPLAY_GAP").await;
     let expected = "Checking first.\n\nThe answer is 42.";
     assert_eq!(result.unwrap().final_text, expected);
-    let streamed: String = events
-        .iter()
-        .filter_map(|ev| match ev {
-            RuntimeEvent::TextDelta { delta, .. } => Some(delta.as_str()),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(streamed, expected);
+    assert_eq!(streamed_text(&events), expected);
 }
 
 #[tokio::test]
@@ -651,10 +669,35 @@ impl Desk {
         self.store.load_all_agents().unwrap()[0].session_id.clone()
     }
 
+    fn save_settings(&self, change: impl FnOnce(&mut AppSettings)) {
+        let mut settings = AppSettings::stored_in(&self.store);
+        change(&mut settings);
+        let raw = serde_json::to_string(&settings).unwrap();
+        self.store.set_setting(APP_SETTINGS_KEY, &raw).unwrap();
+    }
+
+    fn worker_in_new_lab(&self, provider: Provider, model: &str) -> (Lab, AgentConfig) {
+        let lab = Lab::new("Other Lab", scratch_dir("other"), [900.0, 0.0]);
+        let mut agent = AgentConfig::new(lab.id, "Other", "Worker", provider);
+        agent.model = Some(model.to_string());
+        self.store.upsert_lab(&lab).unwrap();
+        self.store.upsert_agent(&agent).unwrap();
+        (lab, agent)
+    }
+
     fn send(&mut self, prompt: &str, change: impl FnOnce(&mut TurnRequest)) -> TurnId {
         let mut agent = self.agent.clone();
         agent.session_id = self.session();
-        let mut req = request(agent, self.lab.clone(), prompt);
+        self.send_to(&(self.lab.clone(), agent), prompt, change)
+    }
+
+    fn send_to(
+        &mut self,
+        (lab, agent): &(Lab, AgentConfig),
+        prompt: &str,
+        change: impl FnOnce(&mut TurnRequest),
+    ) -> TurnId {
+        let mut req = request(agent.clone(), lab.clone(), prompt);
         req.hermes = None;
         change(&mut req);
         let turn_id = req.turn_id;
@@ -663,28 +706,59 @@ impl Desk {
         turn_id
     }
 
+    fn stop(&self, agent: &AgentConfig, through: TurnId) {
+        self.runtime.send(RuntimeCommand::CancelAgent {
+            agent_id: agent.id,
+            through,
+        });
+    }
+
     async fn finish(&mut self, turn: TurnId) -> Vec<RuntimeEvent> {
+        self.finish_all(&[turn]).await
+    }
+
+    async fn finish_all(&mut self, turns: &[TurnId]) -> Vec<RuntimeEvent> {
+        let mut open = turns.to_vec();
+        self.collect_until(|ev| {
+            if let RuntimeEvent::StatusChanged {
+                turn_id,
+                status: AgentStatus::Idle | AgentStatus::Error(_),
+                ..
+            } = ev
+            {
+                open.retain(|t| t != turn_id);
+            }
+            open.is_empty()
+        })
+        .await
+    }
+
+    async fn status_of(&mut self, turn: TurnId, is_it: fn(&AgentStatus) -> bool) -> AgentStatus {
+        let events = self
+            .collect_until(|ev| {
+                matches!(ev, RuntimeEvent::StatusChanged { turn_id, status, .. }
+                    if *turn_id == turn && is_it(status))
+            })
+            .await;
+        statuses_of(&events, turn).pop().unwrap()
+    }
+
+    async fn collect_until(
+        &mut self,
+        mut is_last: impl FnMut(&RuntimeEvent) -> bool,
+    ) -> Vec<RuntimeEvent> {
         let mut seen = Vec::new();
         let all = async {
             loop {
                 let ev = self.runtime.event_rx.recv().await.unwrap();
-                let done = matches!(
-                    &ev,
-                    RuntimeEvent::StatusChanged {
-                        turn_id,
-                        status: AgentStatus::Idle | AgentStatus::Error(_),
-                        ..
-                    } if *turn_id == turn
-                );
                 seen.push(ev);
-                if done {
+                if is_last(&seen[seen.len() - 1]) {
                     return;
                 }
             }
         };
-        tokio::time::timeout(Duration::from_secs(10), all)
-            .await
-            .expect("the turn never ended");
+        let in_time = tokio::time::timeout(Duration::from_secs(12), all).await;
+        assert!(in_time.is_ok(), "the awaited event never came");
         seen
     }
 
@@ -932,4 +1006,309 @@ async fn browser_attach_and_the_key_never_reach_a_hermes_turn() {
     assert!(!format!("{events:?}").contains(FAKE_KEY));
     let db = std::fs::read(desk.lab.root_path.join("lab.db")).unwrap();
     assert!(!String::from_utf8_lossy(&db).contains(FAKE_KEY));
+}
+
+fn statuses_of(events: &[RuntimeEvent], turn: TurnId) -> Vec<AgentStatus> {
+    events
+        .iter()
+        .filter_map(|ev| match ev {
+            RuntimeEvent::StatusChanged {
+                turn_id, status, ..
+            } if *turn_id == turn => Some(status.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn waiting(model: &str, place: usize) -> AgentStatus {
+    AgentStatus::Waiting {
+        model: model.to_string(),
+        place,
+        after_lost_turn: false,
+    }
+}
+
+fn is_waiting(status: &AgentStatus) -> bool {
+    matches!(status, AgentStatus::Waiting { .. })
+}
+
+fn is_loading(status: &AgentStatus) -> bool {
+    matches!(status, AgentStatus::Loading { .. })
+}
+
+fn completed(events: &[RuntimeEvent]) -> Vec<TurnId> {
+    events
+        .iter()
+        .filter_map(|ev| match ev {
+            RuntimeEvent::TurnCompleted { turn_id, .. } => Some(*turn_id),
+            _ => None,
+        })
+        .collect()
+}
+
+fn run_times(labs: &[&Lab]) -> Vec<(u64, u64)> {
+    let time = |lab: &Lab, file: &str| recorded(&lab.root_path, file, 0).trim().parse().unwrap();
+    labs.iter()
+        .map(|lab| (time(lab, "started"), time(lab, "ended")))
+        .collect()
+}
+
+struct ModelServer {
+    address: String,
+    state: std::sync::Arc<std::sync::Mutex<&'static str>>,
+}
+
+impl ModelServer {
+    fn start(state: &'static str) -> Self {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}/v1", listener.local_addr().unwrap());
+        let state = std::sync::Arc::new(std::sync::Mutex::new(state));
+        let shown = state.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let _ = stream.read(&mut [0; 1024]);
+                let state = *shown.lock().unwrap();
+                let body = format!(r#"{{"status": "ok", "models": {{"qwen4": "{state}"}}}}"#);
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\nServer: x\r\n\r\n{body}");
+            }
+        });
+        Self { address, state }
+    }
+
+    fn finish_loading(&self, lab: &Lab) {
+        *self.state.lock().unwrap() = "ready";
+        std::fs::write(lab.root_path.join(".fake-hermes/loaded"), "").unwrap();
+    }
+}
+
+#[tokio::test]
+async fn hermes_turns_of_all_labs_run_one_at_a_time_grouped_by_model() {
+    let mut desk = Desk::new("home-server");
+    let first = (desk.lab.clone(), desk.agent.clone());
+    let glimmer = desk.worker_in_new_lab(Provider::Hermes, "glimmer");
+    let qwen = desk.worker_in_new_lab(Provider::Hermes, "qwen4");
+    let running = desk.send("TAKES_A_MOMENT", |_| {});
+    wait_for_file(&desk.lab.root_path.join(".fake-hermes/started.0")).await;
+    let other = desk.send_to(&glimmer, "TAKES_A_MOMENT", |_| {});
+    let step = desk.send_to(&qwen, "TAKES_A_MOMENT", |req| req.is_workflow = true);
+
+    let events = desk.finish_all(&[running, other, step]).await;
+    assert_eq!(completed(&events), [running, step, other]);
+    let times = run_times(&[&first.0, &qwen.0, &glimmer.0]);
+    assert!(times.windows(2).all(|w| w[0].1 <= w[1].0), "{times:?}");
+
+    assert!(!statuses_of(&events, running).iter().any(is_waiting));
+    let seen: Vec<_> = statuses_of(&events, other)
+        .into_iter()
+        .filter(is_waiting)
+        .collect();
+    assert_eq!(seen.last(), Some(&waiting("glimmer", 1)));
+    assert!(statuses_of(&events, step).contains(&waiting("qwen4", 1)));
+}
+
+#[tokio::test]
+async fn claude_and_agy_do_not_wait_for_hermes() {
+    let mut desk = Desk::new("home-server");
+    let claude = desk.worker_in_new_lab(Provider::Claude, "sonnet");
+    let agy = desk.worker_in_new_lab(Provider::Agy, "any");
+    let running = desk.send("HANG_IN_TOOL", |_| {});
+    wait_for_file(&desk.lab.root_path.join(".fake-hermes/pid")).await;
+    let others = [
+        desk.send_to(&claude, "go", |_| {}),
+        desk.send_to(&agy, "go", |_| {}),
+    ];
+    let events = desk.finish_all(&others).await;
+    for turn in others {
+        assert!(!statuses_of(&events, turn).iter().any(is_waiting));
+        assert!(completed(&events).contains(&turn));
+    }
+    desk.stop(&desk.agent, running);
+    desk.finish(running).await;
+}
+
+#[tokio::test]
+async fn a_queued_turn_that_is_stopped_never_starts_hermes_and_keeps_its_session() {
+    let mut desk = Desk::new("home-server");
+    let queued = desk.worker_in_new_lab(Provider::Hermes, "qwen4");
+    let last = desk.worker_in_new_lab(Provider::Hermes, "qwen4");
+    desk.store
+        .update_agent_session(queued.1.id, Some("keep-me"))
+        .unwrap();
+    let running = desk.send("HANG_IN_TOOL", |_| {});
+    wait_for_file(&desk.lab.root_path.join(".fake-hermes/pid")).await;
+    let stopped = desk.send_to(&queued, "go", |req| {
+        req.task_session = Some(TaskSession::Fresh)
+    });
+    desk.status_of(stopped, is_waiting).await;
+    let next = desk.send_to(&last, "go", |_| {});
+    assert_eq!(desk.status_of(next, is_waiting).await, waiting("qwen4", 2));
+
+    desk.stop(&queued.1, stopped);
+    let events = desk.finish(stopped).await;
+    assert!(events.iter().any(|ev| matches!(
+        ev,
+        RuntimeEvent::TurnFailed { error, cli_started: false, .. } if error == TURN_CANCELLED
+    )));
+    desk.stop(&desk.agent, running);
+    let events = desk.finish_all(&[running, next]).await;
+    assert_eq!(completed(&events), [next]);
+    let times = run_times(&[&desk.lab, &last.0]);
+    assert!(times[0].1 <= times[1].0, "{times:?}");
+    assert!(!was_started(&queued.0.root_path));
+    let agents = desk.store.load_all_agents().unwrap();
+    let session = |id| {
+        let agent = agents.iter().find(|a: &&AgentConfig| a.id == id).unwrap();
+        agent.session_id.clone()
+    };
+    assert_eq!(session(queued.1.id).as_deref(), Some("keep-me"));
+}
+
+#[tokio::test]
+async fn time_in_the_queue_does_not_count_toward_the_limit_of_a_step() {
+    let mut desk = Desk::new("home-server");
+    let queued = desk.worker_in_new_lab(Provider::Hermes, "qwen4");
+    let running = desk.send("COLD_LOAD", |_| {});
+    wait_for_file(&desk.lab.root_path.join(".fake-hermes/session_at")).await;
+    let step = desk.send_to(&queued, "go", |req| {
+        req.is_workflow = true;
+        req.timeout_secs = Some(1);
+    });
+    tokio::time::sleep(Duration::from_millis(1300)).await;
+    std::fs::write(desk.lab.root_path.join(".fake-hermes/loaded"), "").unwrap();
+    let events = desk.finish_all(&[running, step]).await;
+    assert_eq!(completed(&events), [running, step]);
+}
+
+#[tokio::test]
+async fn time_to_load_a_model_does_not_count_toward_the_limit_of_a_step() {
+    for is_server_known in [true, false] {
+        let server = ModelServer::start("unloaded");
+        let mut desk = Desk::new("home-server");
+        if is_server_known {
+            desk.save_settings(|s| s.hermes_server = server.address.clone());
+        }
+        let step = desk.send("COLD_LOAD", |req| {
+            req.is_workflow = true;
+            req.timeout_secs = Some(1);
+        });
+        wait_for_file(&desk.lab.root_path.join(".fake-hermes/session_at")).await;
+        tokio::time::sleep(Duration::from_millis(1300)).await;
+        server.finish_loading(&desk.lab);
+        let events = desk.finish(step).await;
+        assert_eq!(completed(&events), [step]);
+        let statuses = statuses_of(&events, step);
+        let loading = statuses.iter().position(is_loading);
+        assert_eq!(loading.is_some(), is_server_known, "{statuses:?}");
+        if let Some(loading) = loading {
+            assert_eq!(statuses[loading + 1], AgentStatus::Thinking);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_step_that_hangs_after_the_model_is_ready_still_runs_into_its_limit() {
+    let server = ModelServer::start("ready");
+    let mut desk = Desk::new("home-server");
+    desk.save_settings(|s| s.hermes_server = server.address.clone());
+    let step = desk.send("HANG_AFTER_SESSION", |req| req.timeout_secs = Some(1));
+    let events = desk.finish(step).await;
+    assert_eq!(failure(&events), "Agent turn timed out after 1s");
+    assert!(!statuses_of(&events, step).iter().any(is_loading));
+}
+
+#[tokio::test]
+async fn a_turn_can_be_stopped_while_the_model_loads() {
+    let server = ModelServer::start("loading");
+    let mut desk = Desk::new("home-server");
+    desk.save_settings(|s| s.hermes_server = server.address.clone());
+    let turn = desk.send("HANG_AFTER_SESSION", |_| {});
+    let shown = desk.status_of(turn, is_loading).await;
+    assert_eq!(shown.short_text(), "Loading qwen4");
+    wait_for_file(&desk.lab.root_path.join(".fake-hermes/session_at")).await;
+    desk.stop(&desk.agent, turn);
+    let events = desk.finish(turn).await;
+    assert_eq!(failure(&events), TURN_CANCELLED);
+    assert_eq!(desk.session().as_deref(), Some("local-0"));
+    assert!(warnings(&events).is_empty());
+}
+
+#[tokio::test]
+async fn a_server_that_is_off_fails_the_turn_at_once_and_keeps_the_session() {
+    let unused = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = unused.local_addr().unwrap().to_string();
+    drop(unused);
+    let mut desk = Desk::new("home-server");
+    desk.save_settings(|s| s.hermes_server = address.clone());
+    desk.store
+        .update_agent_session(desk.agent.id, Some("keep-me"))
+        .unwrap();
+    let asked = Instant::now();
+    let events = desk
+        .turn_with("go", |req| req.task_session = Some(TaskSession::Fresh))
+        .await;
+    assert!(asked.elapsed() < Duration::from_secs(5));
+    assert!(failure(&events).contains(&address), "{events:?}");
+    assert!(!was_started(&desk.lab.root_path));
+    assert_eq!(desk.session().as_deref(), Some("keep-me"));
+}
+
+#[tokio::test]
+async fn a_turn_that_may_still_run_keeps_the_others_waiting_and_says_why() {
+    let mut desk = Desk::new("home-server");
+    let queued = desk.worker_in_new_lab(Provider::Hermes, "qwen4");
+    let lost = desk.send("CRASH_AFTER_SESSION", |_| {});
+    let events = desk.finish(lost).await;
+    assert!(events
+        .iter()
+        .any(|ev| matches!(ev, RuntimeEvent::HermesTurnLost { turn_id, .. } if *turn_id == lost)));
+
+    let next = desk.send_to(&queued, "go", |_| {});
+    let shown = desk.status_of(next, is_waiting).await;
+    let note = shown.wait_note().unwrap();
+    assert!(note.contains("may still be running"), "{note}");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!was_started(&queued.0.root_path));
+    desk.stop(&queued.1, next);
+    assert_eq!(failure(&desk.finish(next).await), TURN_CANCELLED);
+}
+
+#[tokio::test]
+async fn a_hermes_that_never_announced_a_session_does_not_block_the_queue() {
+    let mut desk = Desk::new("home-server");
+    desk.turn("FAIL_BEFORE_SESSION").await;
+    assert_eq!(input_tokens(&desk.turn("go").await), 1000);
+}
+
+#[tokio::test]
+async fn a_workflow_step_waits_for_a_chat_turn_in_another_lab() {
+    use agent_lab::model::{RunStatus, Workflow, WorkflowStep};
+
+    let mut desk = Desk::new("home-server");
+    let (lab, worker) = desk.worker_in_new_lab(Provider::Hermes, "qwen4");
+    let mut workflow = Workflow::new("Nightly");
+    workflow.steps.push(WorkflowStep::new(0, worker.id, "go"));
+    desk.store.upsert_workflow(&workflow).unwrap();
+    let chat = desk.send("TAKES_A_MOMENT", |_| {});
+    wait_for_file(&desk.lab.root_path.join(".fake-hermes/started.0")).await;
+    desk.runtime.send(RuntimeCommand::TriggerWorkflow {
+        workflow_id: workflow.id,
+        initial_input: String::new(),
+        trigger_source: "test".to_string(),
+        origin_depth: 0,
+    });
+    let events = desk
+        .collect_until(
+            |ev| matches!(ev, RuntimeEvent::WorkflowRunUpdated(run) if run.status.is_terminal()),
+        )
+        .await;
+    assert!(completed(&events).contains(&chat));
+    let status = events.iter().rev().find_map(|ev| match ev {
+        RuntimeEvent::WorkflowRunUpdated(run) => Some(run.status),
+        _ => None,
+    });
+    assert_eq!(status, Some(RunStatus::Succeeded));
+    let times = run_times(&[&desk.lab, &lab]);
+    assert!(times[0].1 <= times[1].0, "{times:?}");
 }

@@ -19,6 +19,7 @@ pub enum Provider {
 pub const HERMES_DEFAULT_MODEL: &str = "qwen4";
 pub const HERMES_DEFAULT_EFFORT: EffortLevel = EffortLevel::Low;
 pub const UNSUPPORTED_PROVIDER: &str = "This agent's provider is not supported by this version of Agent Lab, so the agent cannot run. Choose another backend in its Config tab or update Agent Lab.";
+pub const HERMES_LOST_TURN_WAIT: &str = "An earlier Hermes turn may still be running, so the next one waits until it must have ended, at most 30 minutes.";
 pub const HERMES_NO_TERMINAL: &str = "The Terminal tab is not available for Hermes agents.";
 
 impl Provider {
@@ -484,6 +485,14 @@ impl AgentAttention {
 pub enum AgentStatus {
     Idle,
     Thinking,
+    Waiting {
+        model: String,
+        place: usize,
+        after_lost_turn: bool,
+    },
+    Loading {
+        model: String,
+    },
     RunningTool {
         tool_name: String,
         summary: String,
@@ -500,7 +509,10 @@ impl AgentStatus {
     pub fn is_busy(&self) -> bool {
         matches!(
             self,
-            AgentStatus::Thinking | AgentStatus::RunningTool { .. }
+            AgentStatus::Thinking
+                | AgentStatus::Waiting { .. }
+                | AgentStatus::Loading { .. }
+                | AgentStatus::RunningTool { .. }
         )
     }
 
@@ -511,7 +523,32 @@ impl AgentStatus {
             AgentStatus::Idle if pending_actions > 0 => {
                 Some(AgentAttention::PendingActions(pending_actions))
             }
-            AgentStatus::Idle | AgentStatus::Thinking | AgentStatus::RunningTool { .. } => None,
+            AgentStatus::Idle
+            | AgentStatus::Thinking
+            | AgentStatus::Waiting { .. }
+            | AgentStatus::Loading { .. }
+            | AgentStatus::RunningTool { .. } => None,
+        }
+    }
+
+    pub fn wait_note(&self) -> Option<String> {
+        match self {
+            AgentStatus::Waiting {
+                model,
+                place,
+                after_lost_turn,
+            } => {
+                let place = format!("Waiting for {model}, number {place} in the queue.");
+                Some(if *after_lost_turn {
+                    format!("{place} {HERMES_LOST_TURN_WAIT}")
+                } else {
+                    place
+                })
+            }
+            AgentStatus::Loading { model } => {
+                Some(format!("Loading {model}, can take up to 3 minutes."))
+            }
+            _ => None,
         }
     }
 
@@ -519,6 +556,8 @@ impl AgentStatus {
         match self {
             AgentStatus::Idle => "Idle".to_string(),
             AgentStatus::Thinking => "Thinking...".to_string(),
+            AgentStatus::Waiting { model, place, .. } => format!("Waiting for {model} #{place}"),
+            AgentStatus::Loading { model } => format!("Loading {model}"),
             AgentStatus::RunningTool {
                 tool_name, summary, ..
             } => {
@@ -535,8 +574,8 @@ impl AgentStatus {
 
     pub fn target_station(&self) -> StationKind {
         match self {
-            AgentStatus::Idle => StationKind::IdleLounge,
-            AgentStatus::Thinking => StationKind::ThinkingDesk,
+            AgentStatus::Idle | AgentStatus::Waiting { .. } => StationKind::IdleLounge,
+            AgentStatus::Thinking | AgentStatus::Loading { .. } => StationKind::ThinkingDesk,
             AgentStatus::RunningTool { target_station, .. } => target_station.clone(),
             AgentStatus::NeedsApproval { .. } => StationKind::ThinkingDesk,
             AgentStatus::Error(_) => StationKind::ThinkingDesk,
@@ -568,6 +607,35 @@ impl Default for AgentSimState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn waiting_and_loading_are_busy_need_no_attention_and_say_what_goes_on() {
+        let waiting = |after_lost_turn| AgentStatus::Waiting {
+            model: "qwen4".to_string(),
+            place: 2,
+            after_lost_turn,
+        };
+        let loading = AgentStatus::Loading {
+            model: "qwen4".to_string(),
+        };
+        for status in [waiting(false), waiting(true), loading.clone()] {
+            assert!(status.is_busy());
+            assert_eq!(status.attention(0), None);
+        }
+        assert_eq!(waiting(false).short_text(), "Waiting for qwen4 #2");
+        assert_eq!(
+            waiting(false).wait_note().unwrap(),
+            "Waiting for qwen4, number 2 in the queue."
+        );
+        let after_lost = waiting(true).wait_note().unwrap();
+        assert!(after_lost.ends_with(HERMES_LOST_TURN_WAIT));
+        assert_eq!(loading.short_text(), "Loading qwen4");
+        assert_eq!(
+            loading.wait_note().unwrap(),
+            "Loading qwen4, can take up to 3 minutes."
+        );
+        assert_eq!(AgentStatus::Thinking.wait_note(), None);
+    }
 
     #[test]
     fn attention_covers_all_statuses_and_pending_counts() {

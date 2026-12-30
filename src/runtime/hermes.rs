@@ -6,6 +6,7 @@ use std::process::ExitStatus;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::process::Command;
+use tokio::sync::oneshot::error::TryRecvError;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::model::{
@@ -23,6 +24,8 @@ pub const HERMES_TESTED_VERSION: &str = "1.1.2";
 pub const HERMES_PROVIDER_MISSING: &str = "Hermes needs a provider name before it can run. Enter the name of your model server from the Hermes settings under Settings > Workspace > Hermes.";
 pub const HERMES_READ_ONLY_UNAVAILABLE: &str = "Hermes cannot enforce Plan or Sandbox, so this turn was not started. Choose Accept Edits, Auto or Bypass All, or use a claude agent for read-only work.";
 pub const HERMES_STOP_UNCERTAIN: &str = "Hermes may have missed this stop, because it had not reported any work yet. It may still finish the message in the background and change files. Check the folder before you send it again.";
+
+pub const HERMES_TURN_LOST: &str = "Hermes ended before it could confirm this turn. The turn may still be running, so other Hermes agents wait up to 30 minutes before they start.";
 
 const VERSION_CHECK_LIMIT: Duration = Duration::from_secs(5);
 const RESULT_SUMMARY_CHARS: usize = 200;
@@ -130,11 +133,13 @@ fn parse_tool_result(event: &Value, id: String) -> ParsedStreamItem {
     let output = serde_json::from_str::<Value>(raw).unwrap_or_default();
     let summary = text_of(&output, "error")
         .or_else(|| text_of(&output, "output"))
-        .unwrap_or(raw);
+        .map(str::to_string)
+        .or_else(|| written_file(&output))
+        .unwrap_or_else(|| raw.to_string());
     if text_of(&output, "status") == Some("blocked") {
         return ParsedStreamItem::ToolDenied {
             id,
-            reason: summary.to_string(),
+            reason: summary,
         };
     }
     ParsedStreamItem::ToolResult {
@@ -142,6 +147,15 @@ fn parse_tool_result(event: &Value, id: String) -> ParsedStreamItem {
         ok: event.get("is_error").and_then(Value::as_bool) != Some(true),
         summary: truncate_str(summary.trim(), RESULT_SUMMARY_CHARS),
     }
+}
+
+fn written_file(output: &Value) -> Option<String> {
+    let bytes = output.get("bytes_written")?.as_u64()?;
+    let unit = if bytes == 1 { "byte" } else { "bytes" };
+    Some(match text_of(output, "resolved_path") {
+        Some(path) => format!("Wrote {bytes} {unit} to {path}"),
+        None => format!("Wrote {bytes} {unit}"),
+    })
 }
 
 fn parse_result(event: &Value) -> Vec<ParsedStreamItem> {
@@ -292,6 +306,9 @@ pub async fn run_hermes_turn(
         }
     }
 
+    if !matches!(cancel_rx.try_recv(), Err(TryRecvError::Empty)) {
+        return Err(TURN_CANCELLED.to_string());
+    }
     let mut cmd = Command::new(program);
     for name in APPROVAL_ENV {
         cmd.env_remove(name);

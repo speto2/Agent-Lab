@@ -8,6 +8,8 @@ mkdir -p "$state"
 n=0
 while [ -e "$state/args.$n" ]; do n=$((n + 1)); done
 printf '%s\0' "$@" > "$state/args.$n"
+date +%s%N > "$state/started.$n"
+trap 'date +%s%N > "$state/ended.$n"' EXIT
 if [ -e "$state/pid" ] && kill -0 "$(cat "$state/pid")" 2> /dev/null; then
   echo yes > "$state/overlap"
 fi
@@ -106,6 +108,11 @@ output=$((calls * 10))
 cached=$((calls * 7))
 
 case "$prompt" in
+  *TAKES_A_MOMENT*) sleep 0.4 ;;
+  *COLD_LOAD*) while [ ! -e "$state/loaded" ]; do sleep 0.02; done ;;
+esac
+
+case "$prompt" in
   *TWO_TOOLS*)
     cat <<'JSON'
 {"type":"text","text":"Looking. ","timestamp":1}
@@ -113,16 +120,24 @@ case "$prompt" in
 {"type":"tool_use","name":"terminal","tool_call_id":"c2","input":{"command":"ls two"},"timestamp":1}
 {"type":"tool_result","name":"terminal","tool_call_id":"c2","output":"{\"output\": \"two files\", \"exit_code\": 0, \"error\": null}","duration_ms":4,"is_error":false,"timestamp":1}
 {"type":"tool_result","name":"terminal","tool_call_id":"c1","output":"{\"output\": \"one file\", \"exit_code\": 0, \"error\": null}","duration_ms":5,"is_error":false,"timestamp":1}
-{"type":"text","text":"Done.","timestamp":1}
+{"type":"text","text":"\n\nDone.","timestamp":1}
 JSON
     result "$sid" 0 "Done." "$input" "$output" "$cached" "" ;;
   *DENIED*)
     cat <<'JSON'
 {"type":"tool_use","name":"terminal","tool_call_id":"d1","input":{"command":"rm -rf /tmp/x"},"timestamp":1}
-{"type":"tool_result","name":"terminal","tool_call_id":"d1","output":"{\"output\": \"\", \"exit_code\": -1, \"error\": \"BLOCKED: Command flagged as dangerous (delete in root path). Permission denied.\", \"status\": \"blocked\"}","duration_ms":94,"is_error":true,"timestamp":1}
-{"type":"text","text":"It was denied.","timestamp":1}
+{"type":"tool_result","name":"terminal","tool_call_id":"d1","output":"{\"output\": \"\", \"exit_code\": -1, \"error\": \"BLOCKED: Command flagged as dangerous (delete in root path) but single-query mode (-q) runs without a user present to approve it. Find an alternative approach that avoids this command.\", \"status\": \"blocked\"}","duration_ms":94,"is_error":true,"timestamp":1}
+{"type":"text","text":"\n\nIt was denied.","timestamp":1}
 JSON
     result "$sid" 0 "It was denied." "$input" "$output" "$cached" "" ;;
+  *WRITE_FILE*)
+    cat <<'JSON'
+{"type":"tool_use","name":"write_file","tool_call_id":"call_6b34d8453","input":{"path":"/work/lab/note.txt","content":"SCENARIO_B_OK"},"timestamp":1}
+{"type":"tool_result","name":"write_file","tool_call_id":"call_6b34d8453","output":"{\"bytes_written\": 13, \"dirs_created\": true, \"verified\": true, \"lint\": {\"status\": \"skipped\", \"message\": \"No linter for .txt files\"}, \"resolved_path\": \"/work/lab/note.txt\", \"files_modified\": [\"/work/lab/note.txt\"]}","duration_ms":4,"is_error":false,"timestamp":1}
+{"type":"text","text":"\n\n","timestamp":1}
+{"type":"text","text":"\nDONE\n\nAll set.","timestamp":1}
+JSON
+    result "$sid" 0 "DONE" "$input" "$output" "$cached" "" ;;
   *REPLAY_GAP*)
     cat <<'JSON'
 {"type":"text","text":"Checking first.","timestamp":1}

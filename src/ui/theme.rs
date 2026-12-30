@@ -160,6 +160,7 @@ pub struct AppSettings {
     pub remote_enabled: bool,
     pub remote_port: u16,
     pub hermes_provider: String,
+    pub hermes_server: String,
 }
 
 impl Default for AppSettings {
@@ -184,6 +185,7 @@ impl Default for AppSettings {
             remote_enabled: false,
             remote_port: crate::remote::DEFAULT_REMOTE_PORT,
             hermes_provider: String::new(),
+            hermes_server: String::new(),
         }
     }
 }
@@ -679,8 +681,8 @@ pub fn provider_color(p: Provider) -> Color32 {
 pub fn status_color(s: &AgentStatus) -> Color32 {
     let pal = palette();
     match s {
-        AgentStatus::Idle => pal.color_idle,
-        AgentStatus::Thinking => pal.color_thinking,
+        AgentStatus::Idle | AgentStatus::Waiting { .. } => pal.color_idle,
+        AgentStatus::Thinking | AgentStatus::Loading { .. } => pal.color_thinking,
         AgentStatus::RunningTool { .. } => pal.color_running,
         AgentStatus::NeedsApproval { .. } => pal.color_warn,
         AgentStatus::Error(_) => pal.color_error,

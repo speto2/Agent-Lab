@@ -94,7 +94,18 @@ impl<'a> TurnStream<'a> {
                 }
             }
             ParsedStreamItem::TextDelta(delta) => {
-                self.has_worked = true;
+                let is_first_work = !std::mem::replace(&mut self.has_worked, true);
+                if is_first_work && self.provider == Provider::Hermes {
+                    self.emit(RuntimeEvent::StatusChanged {
+                        agent_id,
+                        turn_id,
+                        status: AgentStatus::Thinking,
+                    });
+                }
+                let delta = self.without_leading_blank_lines(delta);
+                if delta.is_empty() {
+                    return;
+                }
                 self.accumulated_text.push_str(&delta);
                 self.emit(RuntimeEvent::TextDelta {
                     agent_id,
@@ -194,6 +205,7 @@ impl<'a> TurnStream<'a> {
                 if duration_secs > 0.0 {
                     self.reported_duration = duration_secs;
                 }
+                let text = text.map(|t| self.without_leading_blank_lines(t));
                 if let Some(t) = text.filter(|t| !t.is_empty()) {
                     self.final_text_override = Some(t);
                 }
@@ -202,6 +214,13 @@ impl<'a> TurnStream<'a> {
                 }
             }
         }
+    }
+
+    fn without_leading_blank_lines(&self, text: String) -> String {
+        if self.provider != Provider::Hermes || !self.accumulated_text.is_empty() {
+            return text;
+        }
+        text.trim_start_matches(['\r', '\n']).to_string()
     }
 
     fn bind_session(&mut self, sid: String) {
@@ -218,6 +237,20 @@ impl<'a> TurnStream<'a> {
         if !self.has_result {
             self.apply(ParsedStreamItem::SessionId(sid));
         }
+    }
+
+    fn report_lost_turn(&self) {
+        self.emit(RuntimeEvent::HermesTurnLost {
+            agent_id: self.req.agent.id,
+            turn_id: self.req.turn_id,
+        });
+    }
+
+    fn may_be_running_after_exit(&self) -> bool {
+        let could_start = |at: TokioInstant| at.elapsed() >= HERMES_SETTLE_TIME;
+        !self.has_result
+            && !self.has_worked
+            && self.session_announced.is_some_and(|at| !could_start(at))
     }
 
     fn apply_while_stopping(&mut self, item: ParsedStreamItem) {
@@ -485,6 +518,9 @@ async fn stop_turn(
             agent_id: stream.req.agent.id,
             message: HERMES_STOP_UNCERTAIN.to_string(),
         });
+        if stream.session_announced.is_some() {
+            stream.report_lost_turn();
+        }
     }
 }
 
@@ -621,6 +657,9 @@ pub(crate) async fn run_cli_turn(
     };
     while let Ok((sid, at)) = sessions.try_recv() {
         stream.announce_session(sid, at);
+    }
+    if stream.may_be_running_after_exit() {
+        stream.report_lost_turn();
     }
     stream.finish(exit_status, &stderr_text, started.elapsed().as_secs_f64())
 }

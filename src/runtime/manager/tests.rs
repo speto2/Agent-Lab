@@ -57,6 +57,8 @@ fn bench() -> Bench {
         event_tx,
         repaint_ctx: Arc::new(Mutex::new(None)),
         slots: Arc::new(TurnSlots::default()),
+        hermes_queue: Arc::default(),
+        hermes_limits: HermesLimits::default(),
         terminal_agents: Mutex::new(HashSet::new()),
         session_policy: Mutex::new(SessionPolicy {
             idle_reset_secs: 300,
@@ -226,6 +228,8 @@ fn bench_with_launcher(
         event_tx,
         repaint_ctx: Arc::new(Mutex::new(None)),
         slots: Arc::new(TurnSlots::default()),
+        hermes_queue: Arc::default(),
+        hermes_limits: HermesLimits::default(),
         terminal_agents: Mutex::new(HashSet::new()),
         session_policy: Mutex::new(SessionPolicy {
             idle_reset_secs: 300,
@@ -602,6 +606,8 @@ fn touch_usage_stats_skips_save_when_load_fails() {
         event_tx,
         repaint_ctx: Arc::new(Mutex::new(None)),
         slots: Arc::new(TurnSlots::default()),
+        hermes_queue: Arc::default(),
+        hermes_limits: HermesLimits::default(),
         terminal_agents: Mutex::new(HashSet::new()),
         session_policy: Mutex::new(SessionPolicy::default()),
         compact_cooldowns: Mutex::new(HashMap::new()),
@@ -657,6 +663,8 @@ async fn completed_turn_skips_usage_save_on_load_failure_and_still_completes() {
         event_tx,
         repaint_ctx: Arc::new(Mutex::new(None)),
         slots: Arc::new(TurnSlots::default()),
+        hermes_queue: Arc::default(),
+        hermes_limits: HermesLimits::default(),
         terminal_agents: Mutex::new(HashSet::new()),
         session_policy: Mutex::new(SessionPolicy {
             idle_reset_secs: 300,
@@ -776,6 +784,8 @@ async fn mid_turn_switch_to_full_keeps_profile_dir_during_auto_compact_and_clean
         event_tx,
         repaint_ctx: Arc::new(Mutex::new(None)),
         slots: Arc::new(TurnSlots::default()),
+        hermes_queue: Arc::default(),
+        hermes_limits: HermesLimits::default(),
         terminal_agents: Mutex::new(HashSet::new()),
         session_policy: Mutex::new(SessionPolicy {
             idle_reset_secs: 0,
@@ -909,6 +919,8 @@ async fn consecutive_workflow_steps_on_one_agent_keep_step_twos_profile_dir() {
         event_tx: event_tx.clone(),
         repaint_ctx: Arc::new(Mutex::new(None)),
         slots: Arc::new(TurnSlots::default()),
+        hermes_queue: Arc::default(),
+        hermes_limits: HermesLimits::default(),
         terminal_agents: Mutex::new(HashSet::new()),
         session_policy: Mutex::new(SessionPolicy::default()),
         compact_cooldowns: Mutex::new(HashMap::new()),
@@ -1111,4 +1123,177 @@ async fn a_workflow_step_of_a_provider_that_cannot_run_fails_with_the_reason() {
         Provider::Unsupported.run_blocker()
     );
     assert!(bench.clis.try_recv().is_err(), "a CLI was started");
+}
+
+fn hermes_bench(launcher: Option<CliLauncher>, limits: HermesLimits) -> Bench {
+    let mut b = bench();
+    b.request.agent.provider = Provider::Hermes;
+    b.runner.store.upsert_agent(&b.request.agent).unwrap();
+    let runner = Arc::get_mut(&mut b.runner).unwrap();
+    runner.hermes_limits = limits;
+    if let Some(launcher) = launcher {
+        runner.launch_cli = launcher;
+    }
+    b.save_hermes_settings("");
+    b
+}
+
+impl Bench {
+    fn save_hermes_settings(&self, server: &str) {
+        use crate::ui::theme::{AppSettings, APP_SETTINGS_KEY};
+        let settings = AppSettings {
+            hermes_provider: "home-server".to_string(),
+            hermes_server: server.to_string(),
+            ..AppSettings::default()
+        };
+        let raw = serde_json::to_string(&settings).unwrap();
+        self.runner
+            .store
+            .set_setting(APP_SETTINGS_KEY, &raw)
+            .unwrap();
+    }
+
+    fn other_agent(&self) -> AgentConfig {
+        let agent = AgentConfig::new(self.request.lab.id, "Other", "Eng", Provider::Hermes);
+        self.runner.store.upsert_agent(&agent).unwrap();
+        agent
+    }
+
+    async fn wait_for_status(&mut self, is_it: impl Fn(&AgentStatus) -> bool) {
+        let shown = async {
+            while let Some(ev) = self.events.recv().await {
+                if matches!(ev, RuntimeEvent::StatusChanged { status, .. } if is_it(&status)) {
+                    return;
+                }
+            }
+        };
+        timeout(Duration::from_secs(5), shown)
+            .await
+            .expect("the status was never shown");
+    }
+}
+
+fn hermes_limits(loading: Duration, lost_turn: Duration) -> HermesLimits {
+    HermesLimits {
+        loading,
+        poll: Duration::from_millis(20),
+        lost_turn,
+    }
+}
+
+async fn model_server(state: Arc<Mutex<&'static str>>) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let _ = stream.read(&mut [0; 1024]).await;
+            let state = *state.lock().unwrap();
+            let answer = format!("HTTP/1.1 200 OK\r\n\r\n{{\"models\":{{\"qwen4\":\"{state}\"}}}}");
+            let _ = stream.write_all(answer.as_bytes()).await;
+        }
+    });
+    address
+}
+
+#[tokio::test]
+async fn a_model_that_never_loads_stops_the_turn_and_frees_the_queue_after_its_cli_exited() {
+    let limits = hermes_limits(Duration::from_secs(1), Duration::from_secs(60));
+    let mut b = hermes_bench(None, limits);
+    let server = model_server(Arc::new(Mutex::new("loading"))).await;
+    b.save_hermes_settings(&server);
+    let stuck = b.start(|_| {});
+    let cli = b.next_cli().await;
+    let other = b.other_agent();
+    let next = b.start(|req| req.agent = other);
+
+    timeout(Duration::from_secs(5), cli.cancelled)
+        .await
+        .expect("the loading limit never fired")
+        .unwrap();
+    let_other_tasks_run().await;
+    assert!(
+        b.clis.try_recv().is_err(),
+        "the next turn started too early"
+    );
+
+    cli.exit.send(()).unwrap();
+    assert_eq!(b.next_cli().await.turn_id, next);
+    let events = b.seen_events();
+    let [(turn, error)] = failures(&events)[..] else {
+        panic!("{events:?}");
+    };
+    assert_eq!(turn, stuck);
+    assert!(error.starts_with("qwen4 did not finish loading within 1s"));
+}
+
+#[tokio::test]
+async fn the_limit_of_a_step_starts_when_the_server_reports_the_model_ready() {
+    let limits = hermes_limits(Duration::from_secs(60), Duration::from_secs(60));
+    let mut b = hermes_bench(None, limits);
+    let state = Arc::new(Mutex::new("loading"));
+    let server = model_server(state.clone()).await;
+    b.save_hermes_settings(&server);
+    let turn = b.start(|req| req.timeout_secs = Some(1));
+    let mut cli = b.next_cli().await;
+    b.wait_for_status(|s| matches!(s, AgentStatus::Loading { .. }))
+        .await;
+    let too_early = timeout(Duration::from_millis(1300), &mut cli.cancelled).await;
+    assert!(too_early.is_err(), "loading counted toward the step limit");
+
+    *state.lock().unwrap() = "ready";
+    b.wait_for_status(|s| *s == AgentStatus::Thinking).await;
+    timeout(Duration::from_secs(5), cli.cancelled)
+        .await
+        .expect("the step limit never started")
+        .unwrap();
+    cli.exit.send(()).unwrap();
+    let_other_tasks_run().await;
+    assert_eq!(
+        failures(&b.seen_events()),
+        [(turn, "Agent turn timed out after 1s")]
+    );
+}
+
+#[tokio::test]
+async fn a_silent_step_without_a_known_model_state_still_runs_into_its_limit() {
+    let limits = hermes_limits(Duration::from_millis(100), Duration::from_secs(60));
+    let mut b = hermes_bench(None, limits);
+    let turn = b.start(|req| req.timeout_secs = Some(1));
+    let cli = b.next_cli().await;
+    timeout(Duration::from_secs(5), cli.cancelled)
+        .await
+        .expect("the step limit never started")
+        .unwrap();
+    cli.exit.send(()).unwrap();
+    let_other_tasks_run().await;
+    assert_eq!(
+        failures(&b.seen_events()),
+        [(turn, "Agent turn timed out after 1s")]
+    );
+}
+
+#[tokio::test]
+async fn a_lost_turn_holds_the_queue_only_for_its_limit() {
+    let hold = Duration::from_millis(300);
+    let (started, mut starts) = mpsc::unbounded_channel();
+    let launcher: CliLauncher = Box::new(move |req, events, _cancel_rx, _cli_started| {
+        let _ = started.send((req.turn_id, std::time::Instant::now()));
+        let _ = events.send(RuntimeEvent::HermesTurnLost {
+            agent_id: req.agent.id,
+            turn_id: req.turn_id,
+        });
+        Box::pin(async { Err(CRASHED.to_string()) })
+    });
+    let b = hermes_bench(Some(launcher), hermes_limits(Duration::from_secs(60), hold));
+    let lost = b.start(|_| {});
+    let first = timeout(Duration::from_secs(5), starts.recv()).await;
+    let (first, lost_at) = first.unwrap().unwrap();
+    assert_eq!(first, lost);
+    let other = b.other_agent();
+    let next = b.start(|req| req.agent = other);
+    let second = timeout(Duration::from_secs(5), starts.recv()).await;
+    let (second, started_at) = second.unwrap().unwrap();
+    assert_eq!(second, next);
+    assert!(started_at - lost_at >= hold);
 }

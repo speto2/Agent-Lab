@@ -109,6 +109,7 @@ pub fn runtime_event_turn(ev: &RuntimeEvent) -> Option<TurnId> {
         | RuntimeEvent::ToolStarted { turn_id, .. }
         | RuntimeEvent::ToolFinished { turn_id, .. }
         | RuntimeEvent::ToolDenied { turn_id, .. }
+        | RuntimeEvent::HermesTurnLost { turn_id, .. }
         | RuntimeEvent::SubAgentSpawned { turn_id, .. }
         | RuntimeEvent::PermissionBlocked { turn_id, .. }
         | RuntimeEvent::TurnCompleted { turn_id, .. }
@@ -146,6 +147,7 @@ pub fn runtime_event_agent(ev: &RuntimeEvent) -> Option<Uuid> {
         | RuntimeEvent::TurnFailed { agent_id, .. }
         | RuntimeEvent::WorkflowTriggeredMessage { agent_id, .. }
         | RuntimeEvent::SlashCommandsDiscovered { agent_id, .. }
+        | RuntimeEvent::HermesTurnLost { agent_id, .. }
         | RuntimeEvent::TurnWarning { agent_id, .. } => Some(*agent_id),
         RuntimeEvent::DiscoveryUpdated { .. }
         | RuntimeEvent::CapabilitiesDiscovered { .. }

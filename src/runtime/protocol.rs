@@ -249,6 +249,10 @@ pub enum RuntimeEvent {
         agy_found: AgyCapabilityCatalog,
         rule_mentions: Option<BTreeSet<String>>,
     },
+    HermesTurnLost {
+        agent_id: Uuid,
+        turn_id: TurnId,
+    },
     TurnWarning {
         agent_id: Uuid,
         message: String,

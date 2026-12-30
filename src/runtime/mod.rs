@@ -4,6 +4,8 @@ pub mod capabilities;
 pub mod cdp;
 pub mod claude;
 pub mod hermes;
+mod hermes_queue;
+pub mod hermes_server;
 pub mod manager;
 pub mod protocol;
 pub mod scheduler;

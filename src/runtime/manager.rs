@@ -18,6 +18,7 @@ use crate::runtime::agy::{
 use crate::runtime::capabilities::{default_agy_profile_root, remove_agy_profile_dir};
 use crate::runtime::claude::{fetch_claude_mcps, read_claude_local_stats, run_claude_turn_with};
 use crate::runtime::hermes::run_hermes_turn;
+use crate::runtime::hermes_queue::HermesQueue;
 use crate::runtime::protocol::{
     parse_git_status_porcelain, run_discovery_command, RuntimeEvent, SessionPolicy,
     SessionResetReason, TurnId, TurnOutcome, TurnRequest, TURN_CANCELLED,
@@ -27,7 +28,9 @@ use crate::runtime::scheduler::execute_workflow;
 use crate::runtime::scheduler::{claim_due_workflows, execute_workflow_with_depth, StepExecutor};
 use crate::runtime::turn_slots::TurnSlots;
 
+mod hermes_run;
 mod hermes_sessions;
+use hermes_run::{HermesLimits, HermesPass};
 use hermes_sessions::{hermes_launch, save_hermes_session};
 
 /// Returns `true` when an existing session has been idle at least
@@ -252,6 +255,8 @@ struct TurnRunner {
     event_tx: mpsc::UnboundedSender<RuntimeEvent>,
     repaint_ctx: Arc<Mutex<Option<eframe::egui::Context>>>,
     slots: Arc<TurnSlots>,
+    hermes_queue: Arc<HermesQueue>,
+    hermes_limits: HermesLimits,
     terminal_agents: Mutex<HashSet<Uuid>>,
     session_policy: Mutex<SessionPolicy>,
     /// Earliest time another auto-compact attempt may run after a failure/timeout.
@@ -400,9 +405,16 @@ impl TurnRunner {
         cancel_rx: oneshot::Receiver<()>,
         limit: Option<Duration>,
         cli_started: Arc<AtomicBool>,
+        hermes: Option<&HermesPass>,
     ) -> Result<TurnOutcome, String> {
         let (agent_id, turn_id) = (req.agent.id, req.turn_id);
         let mut turn = (self.launch_cli)(req, events, cancel_rx, cli_started);
+        if let Some(pass) = hermes {
+            let ended = self.wait_for_model(&mut turn, pass, (agent_id, turn_id));
+            if let Some(result) = ended.await {
+                return result;
+            }
+        }
         let Some(limit) = limit else {
             return turn.await;
         };
@@ -493,7 +505,7 @@ impl TurnRunner {
     async fn run_alone(
         &self,
         mut req: TurnRequest,
-        cancel_rx: oneshot::Receiver<()>,
+        mut cancel_rx: oneshot::Receiver<()>,
         replaces_running: bool,
         cli_started: Arc<AtomicBool>,
     ) -> Result<TurnOutcome, String> {
@@ -515,8 +527,11 @@ impl TurnRunner {
         }
 
         let policy = self.session_policy();
+        let mut hermes_pass = None;
         let hermes = if req.agent.provider == Provider::Hermes {
             let launch = hermes_launch(&self.store, &req)?;
+            let pass = self.wait_for_hermes(&req, &launch.model, &mut cancel_rx);
+            hermes_pass = Some(pass.await?);
             Some(self.start_hermes_turn(&mut req, launch, policy, replaces_running)?)
         } else {
             self.apply_session_policy(&mut req, policy, replaces_running);
@@ -531,8 +546,14 @@ impl TurnRunner {
         let store_clone = self.store.clone();
         let slots = self.slots.clone();
         let hermes_turn = hermes.clone();
+        let first_work = hermes_pass.as_ref().map(|p| p.first_work.clone());
         let forwarder = tokio::spawn(async move {
+            let mut is_turn_lost = false;
             while let Some(ev) = inner_rx.recv().await {
+                is_turn_lost |= matches!(ev, RuntimeEvent::HermesTurnLost { .. });
+                if let (Some(work), RuntimeEvent::StatusChanged { .. }) = (&first_work, &ev) {
+                    work.notify_one();
+                }
                 if let RuntimeEvent::SessionBound { ref session_id, .. } = ev {
                     if !keeps_session {
                         continue;
@@ -549,6 +570,7 @@ impl TurnRunner {
                     }
                 }
             }
+            is_turn_lost
         });
 
         let timeout_limit = req.timeout_secs.map(Duration::from_secs);
@@ -563,10 +585,20 @@ impl TurnRunner {
                 .then(|| req.clone());
 
         let result = self
-            .run_cli(req, inner_tx, cancel_rx, timeout_limit, cli_started.clone())
+            .run_cli(
+                req,
+                inner_tx,
+                cancel_rx,
+                timeout_limit,
+                cli_started.clone(),
+                hermes_pass.as_ref(),
+            )
             .await;
 
-        let _ = forwarder.await;
+        let is_turn_lost = forwarder.await.unwrap_or(false);
+        if let Some(pass) = hermes_pass {
+            pass.end(is_turn_lost, &self.hermes_limits);
+        }
 
         let mut outcome = match result {
             Ok(outcome) => outcome,
@@ -653,7 +685,7 @@ impl TurnRunner {
         let limit = Some(COMPACT_TIMEOUT);
         let compact_started = Arc::new(AtomicBool::new(false));
         if let Err(e) = self
-            .run_cli(req, throwaway_tx, cancel_rx, limit, compact_started)
+            .run_cli(req, throwaway_tx, cancel_rx, limit, compact_started, None)
             .await
         {
             self.note_compact_failure(agent_id);
@@ -720,6 +752,8 @@ pub fn spawn_runtime_with_profile_root(
                     event_tx: event_tx.clone(),
                     repaint_ctx: repaint_for_thread.clone(),
                     slots: Arc::new(TurnSlots::default()),
+                    hermes_queue: Arc::default(),
+                    hermes_limits: HermesLimits::default(),
                     terminal_agents: Mutex::new(HashSet::new()),
                     session_policy: Mutex::new(SessionPolicy::default()),
                     compact_cooldowns: Mutex::new(HashMap::new()),

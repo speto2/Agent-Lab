@@ -8,6 +8,7 @@ use crate::model::{
 };
 use crate::overseer::watch::WatchKind;
 use crate::runtime::cdp;
+use crate::runtime::hermes::HERMES_TURN_LOST;
 use crate::runtime::{RuntimeCommand, RuntimeEvent};
 use crate::ui::agent_window::AgentTab;
 
@@ -518,6 +519,10 @@ impl AgentLabApp {
                     agy_found,
                     rule_mentions,
                 } => self.merge_capabilities(&found, &agy_found, rule_mentions.as_ref()),
+                RuntimeEvent::HermesTurnLost { agent_id, .. } => {
+                    self.push_system_message(agent_id, HERMES_TURN_LOST.to_string());
+                    self.push_activity(agent_id, "WARN", HERMES_TURN_LOST.to_string(), None);
+                }
                 RuntimeEvent::TurnWarning { agent_id, message } => {
                     self.push_system_message(agent_id, message.clone());
                     self.push_activity(agent_id, "WARN", message, None);

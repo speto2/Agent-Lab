@@ -50,6 +50,9 @@ fn status_text(input: &SnapshotInput<'_>, id: Uuid) -> String {
     match input.statuses.get(&id) {
         None | Some(AgentStatus::Idle) => "Idle".to_string(),
         Some(AgentStatus::Thinking) => "Thinking".to_string(),
+        Some(status @ (AgentStatus::Waiting { .. } | AgentStatus::Loading { .. })) => {
+            status.short_text()
+        }
         Some(AgentStatus::RunningTool { tool_name, .. }) => format!("RunningTool({tool_name})"),
         Some(AgentStatus::NeedsApproval { reason, .. }) => {
             format!("NeedsApproval({})", one_line(reason, 80))
