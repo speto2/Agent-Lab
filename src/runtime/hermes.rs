@@ -27,6 +27,7 @@ pub const HERMES_STOP_UNCERTAIN: &str = "Hermes may have missed this stop, becau
 
 pub const HERMES_TURN_LOST: &str = "Hermes ended before it could confirm this turn. The turn may still be running, so other Hermes agents wait up to 30 minutes before they start. To go on sooner, choose \"Start now anyway\" in the chat of a waiting agent.";
 
+pub const HERMES_SETTLE_TIME: Duration = Duration::from_secs(1);
 const VERSION_CHECK_LIMIT: Duration = Duration::from_secs(5);
 const RESULT_SUMMARY_CHARS: usize = 200;
 const FRESH_SESSION_HINT: &str = "Use \"Start fresh session\" in the agent's Config tab.";
@@ -39,6 +40,12 @@ pub struct HermesLaunch {
     pub effort: EffortLevel,
     pub approvals_off: bool,
     pub folder: PathBuf,
+    #[serde(skip, default = "default_settle_time")]
+    pub settle_time: Duration,
+}
+
+fn default_settle_time() -> Duration {
+    HERMES_SETTLE_TIME
 }
 
 impl HermesLaunch {
@@ -53,6 +60,7 @@ impl HermesLaunch {
             effort: agent.effort.unwrap_or(HERMES_DEFAULT_EFFORT),
             approvals_off: mode == PermissionMode::Bypass,
             folder: lab.root_path.clone(),
+            settle_time: HERMES_SETTLE_TIME,
         }
     }
 }

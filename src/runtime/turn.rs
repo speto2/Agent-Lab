@@ -16,7 +16,8 @@ use crate::model::{
 };
 use crate::runtime::browser::preflight_browser;
 use crate::runtime::hermes::{
-    announced_session, missing_text, parse_hermes_stream_line, turn_failure, HERMES_STOP_UNCERTAIN,
+    announced_session, missing_text, parse_hermes_stream_line, turn_failure, HERMES_SETTLE_TIME,
+    HERMES_STOP_UNCERTAIN,
 };
 use crate::runtime::protocol::{
     apply_cli_env_overrides, classify_tool_station, extract_subagent_spawns,
@@ -25,7 +26,6 @@ use crate::runtime::protocol::{
     TurnOutcome, TurnRequest, TURN_CANCELLED,
 };
 
-const HERMES_SETTLE_TIME: Duration = Duration::from_secs(1);
 const HERMES_SESSION_LIMIT: Duration = Duration::from_secs(10);
 const HERMES_INTERRUPT_GRACE: Duration = Duration::from_secs(2);
 const HERMES_STDERR_LIMIT: Duration = Duration::from_secs(1);
@@ -246,8 +246,13 @@ impl<'a> TurnStream<'a> {
         });
     }
 
+    fn settle_time(&self) -> Duration {
+        let launch = self.req.hermes.as_ref();
+        launch.map_or(HERMES_SETTLE_TIME, |launch| launch.settle_time)
+    }
+
     fn may_be_running_after_exit(&self) -> bool {
-        let could_start = |at: TokioInstant| at.elapsed() >= HERMES_SETTLE_TIME;
+        let could_start = |at: TokioInstant| at.elapsed() >= self.settle_time();
         !self.has_result
             && !self.has_worked
             && self.session_announced.is_some_and(|at| !could_start(at))
@@ -442,11 +447,12 @@ async fn wait_until_hermes_can_stop(
     sessions: &mut mpsc::UnboundedReceiver<(String, TokioInstant)>,
 ) -> bool {
     let give_up_at = TokioInstant::now() + HERMES_SESSION_LIMIT;
+    let settle_time = stream.settle_time();
     loop {
         if stream.has_worked || stream.has_result {
             return true;
         }
-        let settled_at = stream.session_announced.map(|at| at + HERMES_SETTLE_TIME);
+        let settled_at = stream.session_announced.map(|at| at + settle_time);
         tokio::select! {
             biased;
             _ = sleep_until(settled_at.unwrap_or(give_up_at)) => return settled_at.is_some(),
@@ -466,7 +472,7 @@ async fn wait_until_hermes_can_stop(
                     .await;
                     return stream
                         .session_announced
-                        .is_none_or(|at| at.elapsed() >= HERMES_SETTLE_TIME);
+                        .is_none_or(|at| at.elapsed() >= settle_time);
                 }
             },
         }

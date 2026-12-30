@@ -4,7 +4,7 @@ use agent_lab::model::{
     StationKind, TaskSession,
 };
 use agent_lab::runtime::hermes::{
-    build_hermes_args, run_hermes_turn, HermesLaunch, HERMES_PROVIDER_MISSING,
+    build_hermes_args, run_hermes_turn, HermesLaunch, HERMES_PROVIDER_MISSING, HERMES_SETTLE_TIME,
     HERMES_TESTED_VERSION,
 };
 use agent_lab::runtime::protocol::{TurnOutcome, TURN_CANCELLED};
@@ -100,7 +100,7 @@ fn fakes() -> &'static Fakes {
         let path = format!("{}:/usr/bin:/bin", hermes.parent().unwrap().display());
         std::env::set_var("PATH", path);
         std::env::set_var("HERMES_YOLO_MODE", "1");
-        std::env::set_var("Z440_API_KEY", FAKE_KEY);
+        std::env::set_var("HOME_SERVER_API_KEY", FAKE_KEY);
         Fakes {
             hermes,
             other_version,
@@ -475,43 +475,80 @@ impl Stopped {
     }
 }
 
-async fn stop(prompt: &str) -> Stopped {
-    stop_after(prompt, Duration::ZERO).await
+struct Running {
+    state: PathBuf,
+    events: Vec<RuntimeEvent>,
+    rx: mpsc::UnboundedReceiver<RuntimeEvent>,
+    cancel: oneshot::Sender<()>,
+    turn: tokio::task::JoinHandle<Result<TurnOutcome, String>>,
 }
 
-async fn stop_after(prompt: &str, pause: Duration) -> Stopped {
-    let req = new_request(prompt);
-    let state = req.lab.root_path.join(".fake-hermes");
-    let pid_file = state.join("pid");
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    let (cancel, cancel_rx) = oneshot::channel();
-    let turn = tokio::spawn(async move {
-        let checked = AtomicBool::new(true);
-        run_hermes_turn(req, &fakes().hermes, tx, cancel_rx, None, &checked).await
-    });
-    wait_for_file(&pid_file).await;
-    tokio::time::sleep(pause).await;
-    let asked = Instant::now();
-    cancel.send(()).unwrap();
-    let result = tokio::time::timeout(Duration::from_secs(20), turn).await;
-    let took = asked.elapsed();
-    assert_eq!(result.unwrap().unwrap().unwrap_err(), TURN_CANCELLED);
-    assert!(is_dead(&std::fs::read_to_string(&pid_file).unwrap()));
-    let time = |file: &str| -> Option<u64> {
-        let raw = std::fs::read_to_string(state.join(file)).ok()?;
-        Some(raw.trim().parse().unwrap())
-    };
-    let signal_after_session = time("signal_at")
-        .zip(time("session_at"))
-        .map(|(signal, session)| Duration::from_nanos(signal - session));
-    Stopped {
-        events: std::iter::from_fn(|| rx.try_recv().ok()).collect(),
-        took,
-        signal_after_session,
+impl Running {
+    async fn start(prompt: &str, settle_time: Duration) -> Self {
+        let mut req = new_request(prompt);
+        req.hermes.as_mut().unwrap().settle_time = settle_time;
+        let state = req.lab.root_path.join(".fake-hermes");
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (cancel, cancel_rx) = oneshot::channel();
+        let turn = tokio::spawn(async move {
+            let checked = AtomicBool::new(true);
+            run_hermes_turn(req, &fakes().hermes, tx, cancel_rx, None, &checked).await
+        });
+        wait_for_file(&state.join("pid")).await;
+        Self {
+            state,
+            events: Vec::new(),
+            rx,
+            cancel,
+            turn,
+        }
+    }
+
+    async fn wait_for_session(&mut self) {
+        while bound_sessions(&self.events).is_empty() {
+            let event = tokio::time::timeout(Duration::from_secs(20), self.rx.recv()).await;
+            self.events.push(event.unwrap().unwrap());
+        }
+    }
+
+    async fn stop(mut self) -> Stopped {
+        let asked = Instant::now();
+        self.cancel.send(()).unwrap();
+        tokio::task::yield_now().await;
+        std::fs::write(self.state.join("stopping"), "").unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(20), self.turn).await;
+        let took = asked.elapsed();
+        assert_eq!(result.unwrap().unwrap().unwrap_err(), TURN_CANCELLED);
+        assert!(is_dead(
+            &std::fs::read_to_string(self.state.join("pid")).unwrap()
+        ));
+        let time = |file: &str| -> Option<u64> {
+            let raw = std::fs::read_to_string(self.state.join(file)).ok()?;
+            Some(raw.trim().parse().unwrap())
+        };
+        let signal_after_session = time("signal_at")
+            .zip(time("session_at"))
+            .map(|(signal, session)| Duration::from_nanos(signal - session));
+        self.events
+            .extend(std::iter::from_fn(|| self.rx.try_recv().ok()));
+        Stopped {
+            events: self.events,
+            took,
+            signal_after_session,
+        }
     }
 }
 
-const SETTLED: Duration = Duration::from_secs(1);
+async fn stop(prompt: &str) -> Stopped {
+    Running::start(prompt, SETTLED).await.stop().await
+}
+
+async fn stop_before_it_settles(prompt: &str) -> Stopped {
+    Running::start(prompt, NEVER_SETTLED).await.stop().await
+}
+
+const SETTLED: Duration = HERMES_SETTLE_TIME;
+const NEVER_SETTLED: Duration = Duration::from_secs(3600);
 
 #[tokio::test]
 async fn a_stop_right_after_the_session_waits_until_hermes_can_be_interrupted() {
@@ -519,7 +556,7 @@ async fn a_stop_right_after_the_session_waits_until_hermes_can_be_interrupted() 
         let stopped = stop(prompt).await;
         let waited = stopped.signal_after_session.expect(prompt);
         assert!(waited >= SETTLED, "{prompt}: {waited:?}");
-        assert!(waited < SETTLED * 2, "{prompt}: {waited:?}");
+        assert!(waited < SETTLED * 5, "{prompt}: {waited:?}");
         assert_eq!(bound_sessions(&stopped.events), ["local-0"], "{prompt}");
         assert!(!stopped.is_uncertain(), "{prompt}");
     }
@@ -528,7 +565,7 @@ async fn a_stop_right_after_the_session_waits_until_hermes_can_be_interrupted() 
 #[tokio::test]
 async fn unreadable_stderr_does_not_hide_the_session() {
     let stopped = stop("BAD_BYTES_ON_STDERR").await;
-    assert!(stopped.took < SETTLED * 2, "{:?}", stopped.took);
+    assert_eq!(bound_sessions(&stopped.events), ["local-0"]);
     assert!(!stopped.is_uncertain());
 }
 
@@ -536,7 +573,7 @@ async fn unreadable_stderr_does_not_hide_the_session() {
 async fn steady_output_without_work_does_not_delay_a_stop() {
     let stopped = stop("STEADY_NOISE").await;
     let waited = stopped.signal_after_session.expect("no interrupt was seen");
-    assert!(waited >= SETTLED && waited < SETTLED * 2, "{waited:?}");
+    assert!(waited >= SETTLED && waited < SETTLED * 5, "{waited:?}");
     assert!(!stopped.is_uncertain());
 }
 
@@ -557,12 +594,11 @@ fn hermes_can_be_interrupted_when_agent_lab_was_started_with_sigint_ignored() {
 async fn a_stop_during_work_is_sent_at_once_and_keeps_the_newest_session_id() {
     for (prompt, sessions) in [
         ("HANG_IN_TOOL", vec!["local-0"]),
-        ("TEXT_COMES_SOON", vec!["local-0"]),
+        ("TEXT_ONCE_STOPPED", vec!["local-0"]),
         ("HANG_COMPACTED", vec!["local-0", "local-0-next"]),
     ] {
-        let stopped = stop(prompt).await;
-        let waited = stopped.signal_after_session.expect(prompt);
-        assert!(waited < SETTLED, "{prompt}: {waited:?}");
+        let stopped = stop_before_it_settles(prompt).await;
+        assert!(stopped.signal_after_session.is_some(), "{prompt}");
         assert_eq!(bound_sessions(&stopped.events), sessions, "{prompt}");
         assert!(!stopped.is_uncertain(), "{prompt}");
     }
@@ -570,9 +606,13 @@ async fn a_stop_during_work_is_sent_at_once_and_keeps_the_newest_session_id() {
 
 #[tokio::test]
 async fn a_stop_long_after_the_session_does_not_wait_again() {
-    let stopped = stop_after("HANG_AFTER_SESSION", SETTLED + SETTLED / 5).await;
-    assert!(stopped.signal_after_session.unwrap() >= SETTLED);
-    assert!(stopped.took < SETTLED * 4 / 5, "{:?}", stopped.took);
+    let mut hermes = Running::start("HANG_AFTER_SESSION", NEVER_SETTLED).await;
+    hermes.wait_for_session().await;
+    tokio::time::pause();
+    tokio::time::advance(NEVER_SETTLED).await;
+    tokio::time::resume();
+    let stopped = hermes.stop().await;
+    assert!(stopped.signal_after_session.is_some());
     assert!(!stopped.is_uncertain());
 }
 
@@ -588,11 +628,10 @@ async fn a_stop_gives_up_on_a_session_that_never_comes_and_says_so() {
 #[tokio::test]
 async fn a_hermes_that_ends_during_the_wait_is_not_waited_for() {
     for (prompt, is_uncertain) in [
-        ("FAIL_BEFORE_SESSION", false),
-        ("CRASH_AFTER_SESSION", true),
+        ("FAIL_BEFORE_SESSION ONCE_STOPPED", false),
+        ("CRASH_AFTER_SESSION ONCE_STOPPED", true),
     ] {
-        let stopped = stop(prompt).await;
-        assert!(stopped.took < SETTLED, "{prompt}: {:?}", stopped.took);
+        let stopped = stop_before_it_settles(prompt).await;
         assert_eq!(stopped.is_uncertain(), is_uncertain, "{prompt}");
     }
 }

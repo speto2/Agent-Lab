@@ -9,7 +9,8 @@ n=0
 while [ -e "$state/args.$n" ]; do n=$((n + 1)); done
 printf '%s\0' "$@" > "$state/args.$n"
 date +%s%N > "$state/started.$n"
-trap 'date +%s%N > "$state/ended.$n"' EXIT
+sleeper=""
+trap 'date +%s%N > "$state/ended.$n"; [ -z "$sleeper" ] || kill "$sleeper"' EXIT
 if [ -e "$state/pid" ] && kill -0 "$(cat "$state/pid")" 2> /dev/null; then
   echo yes > "$state/overlap"
 fi
@@ -35,13 +36,17 @@ result() {
   exit "$2"
 }
 
+until_stopped() {
+  while [ ! -e "$state/stopping" ]; do sleep 0.02; done
+}
+
 echo '{"type":"system","subtype":"init","model":"qwen4","session_id":"","timestamp":1}'
 
 case "$prompt" in
   *HANG_BEFORE_SESSION*) echo $$ > "$state/pid"; exec sleep 30 ;;
   *FAIL_BEFORE_SESSION*)
     echo $$ > "$state/pid"
-    sleep 0.3
+    case "$prompt" in *ONCE_STOPPED*) until_stopped ;; esac
     result "" 1 "" 0 0 0 ',"error":"no server"' ;;
   *SESSION_COMES_LATE*) echo $$ > "$state/pid"; sleep 1.5 ;;
 esac
@@ -64,15 +69,17 @@ echo "Session: $sid" >&2
 
 hang() {
   echo $$ > "$state/pid"
-  while :; do sleep 0.02; done
+  sleep 30 > /dev/null 2>&1 &
+  sleeper=$!
+  wait "$sleeper"
 }
 
 case "$prompt" in
   *CRASH_AFTER_SESSION*)
     echo $$ > "$state/pid"
-    sleep 0.3
+    case "$prompt" in *ONCE_STOPPED*) until_stopped ;; esac
     exit 1 ;;
-  *HANG_AFTER_SESSION* | *HANG_IN_TOOL* | *HANG_COMPACTED* | *SESSION_COMES_LATE* | *TEXT_COMES_SOON* | \
+  *HANG_AFTER_SESSION* | *HANG_IN_TOOL* | *HANG_COMPACTED* | *SESSION_COMES_LATE* | *TEXT_ONCE_STOPPED* | \
     *BAD_BYTES_ON_STDERR* | *STEADY_NOISE*)
     noise=""
     trap 'date +%s%N > "$state/signal_at"; [ -z "$noise" ] || { kill "$noise"; echo; }; echo "Detached; accepted work continues at the gateway." >&2; result "$ending" 130 "" 0 0 0 ""' INT
@@ -80,9 +87,9 @@ case "$prompt" in
     case "$prompt" in
       *HANG_IN_TOOL*)
         echo '{"type":"tool_use","name":"terminal","tool_call_id":"h1","input":{"command":"sleep 15"},"timestamp":1}' ;;
-      *TEXT_COMES_SOON*)
+      *TEXT_ONCE_STOPPED*)
         echo $$ > "$state/pid"
-        sleep 0.3
+        until_stopped
         echo '{"type":"text","text":"Working.","timestamp":1}' ;;
       *STEADY_NOISE*)
         yes '{"type":"later_event"}' &
@@ -95,7 +102,8 @@ case "$prompt" in
     hang ;;
   *HANG_DEAF*)
     trap '' INT
-    hang ;;
+    echo $$ > "$state/pid"
+    exec sleep 30 ;;
 esac
 
 calls=1
