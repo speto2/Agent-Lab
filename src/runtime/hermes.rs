@@ -259,7 +259,6 @@ async fn check_version(program: &Path) -> Option<String> {
 }
 
 fn accept_interrupts(cmd: &mut Command) {
-    // SAFETY: the closure runs between fork and exec, and signal() is async-signal-safe.
     unsafe {
         cmd.pre_exec(|| match libc::signal(libc::SIGINT, libc::SIG_DFL) {
             libc::SIG_ERR => Err(std::io::Error::last_os_error()),

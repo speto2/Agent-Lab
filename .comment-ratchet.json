@@ -15,7 +15,6 @@
   "src/overseer/watch.rs": 37,
   "src/runtime/agy.rs": 14,
   "src/runtime/claude.rs": 16,
-  "src/runtime/hermes.rs": 1,
   "src/runtime/manager.rs": 35,
   "src/runtime/protocol.rs": 76,
   "src/runtime/scheduler.rs": 31,
