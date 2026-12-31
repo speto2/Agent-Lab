@@ -6578,6 +6578,39 @@ fn switching_a_saved_agent_to_hermes_proposes_bypass_and_says_so_before_saving()
 }
 
 #[test]
+fn both_hermes_model_pickers_offer_the_uncensored_qwen4() {
+    use agent_lab::ui::lab_dialog::{
+        apply_provider_switch, show_add_agent_dialog, AddAgentDialogState,
+    };
+
+    const NEW_MODEL: &str = "qwen4-uncensored";
+    let _theme = theme_guard();
+    let lab = Lab::new("Main", PathBuf::from("/tmp"), [0.0, 0.0]);
+
+    let agent = AgentConfig::new(lab.id, "Hera", "Engineer", Provider::Hermes);
+    let mut window = WindowBench::new(agent, lab.clone(), AgentStatus::Idle, AgentTab::Config);
+    window.frame(Vec::new());
+    window.win_state.custom_model_input.clear();
+    window.click("qwen4");
+    window.click(NEW_MODEL);
+    let draft = window.win_state.config_draft.clone().unwrap();
+    assert_eq!(draft.model.as_deref(), Some(NEW_MODEL));
+    assert_eq!(window.win_state.custom_model_input, NEW_MODEL);
+
+    let ctx = egui::Context::default();
+    let mut add = AddAgentDialogState::new(lab.id);
+    apply_provider_switch(&mut add.agent, Provider::Agy, Provider::Hermes);
+    assert_eq!(add.agent.model.as_deref(), Some("qwen4"));
+    for label in ["qwen4", NEW_MODEL] {
+        click_text(&ctx, label, |ctx| {
+            let labs = std::slice::from_ref(&lab);
+            let _ = show_add_agent_dialog(ctx, &mut add, labs, &[], &[], &[]);
+        });
+    }
+    assert_eq!(add.agent.model.as_deref(), Some(NEW_MODEL));
+}
+
+#[test]
 fn a_saved_hermes_agent_does_not_keep_its_bypass_when_it_is_switched_away() {
     let _theme = theme_guard();
     let lab = Lab::new("Main", PathBuf::from("/tmp"), [0.0, 0.0]);
