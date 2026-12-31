@@ -125,7 +125,7 @@ subscription. Give it small, clear tasks.
 
 - Only one Hermes turn runs at a time, across all Labs. The others wait.
 - Loading or switching a model takes up to 3 minutes. Keep one model per Lab:
-  `qwen4` (the default) or `glimmer`.
+  `qwen4` (the default), `glimmer` or `qwen4-uncensored`.
 - A worker with status `Waiting for ...` or `Loading ...` already has its task:
   do not send the task again. Nothing is wrong.
 - It has no read-only mode and no sandbox: `plan` and `sandbox` are refused. In

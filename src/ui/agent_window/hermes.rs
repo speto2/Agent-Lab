@@ -9,9 +9,10 @@ use crate::model::{
 use crate::runtime::hermes::HERMES_PROVIDER_MISSING;
 use crate::ui::theme;
 
-pub(in crate::ui) const HERMES_MODELS: [(&str, &str); 2] = [
+pub(in crate::ui) const HERMES_MODELS: [(&str, &str); 3] = [
     ("qwen4", "qwen4 (131,072 context)"),
     ("glimmer", "glimmer (196,608 context)"),
+    ("qwen4-uncensored", "qwen4-uncensored"),
 ];
 
 const EFFORT_NOTE: &str = "Only Low effort has been tested with Hermes.";
@@ -166,4 +167,17 @@ pub(in crate::ui) fn show_new_agent_notes(ui: &mut egui::Ui, is_ready: bool) {
 
 pub(super) fn show_folder_note(ui: &mut egui::Ui) {
     note(ui, FOLDER_NOTE, false);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::HERMES_MODELS;
+    use crate::overseer::knowledge::ACTIONS_SCHEMA;
+
+    #[test]
+    fn overseers_are_told_about_every_model_in_the_pickers() {
+        for (id, _) in HERMES_MODELS {
+            assert!(ACTIONS_SCHEMA.contains(&format!("`{id}`")), "{id}");
+        }
+    }
 }

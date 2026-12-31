@@ -1300,6 +1300,20 @@ async fn a_step_that_hangs_after_the_model_is_ready_still_runs_into_its_limit() 
 }
 
 #[tokio::test]
+async fn a_model_the_server_does_not_list_runs_without_a_loading_status() {
+    let server = ModelServer::start("loading");
+    let mut desk = Desk::new("home-server");
+    desk.save_settings(|s| s.hermes_server = server.address.clone());
+    let (lab, worker) = desk.worker_in_new_lab(Provider::Hermes, "qwen4-uncensored");
+    let turn = desk.send_to(&(lab.clone(), worker), "go", |_| {});
+    let events = desk.finish(turn).await;
+    assert_eq!(completed(&events), [turn]);
+    assert!(!statuses_of(&events, turn).iter().any(is_loading));
+    let args = recorded_args(&lab.root_path, 0);
+    assert!(args.windows(2).any(|w| w == ["-m", "qwen4-uncensored"]));
+}
+
+#[tokio::test]
 async fn a_turn_can_be_stopped_while_the_model_loads() {
     let server = ModelServer::start("loading");
     let mut desk = Desk::new("home-server");
