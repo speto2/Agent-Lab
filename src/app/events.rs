@@ -482,7 +482,9 @@ impl AgentLabApp {
                     self.git_statuses = map;
                 }
                 RuntimeEvent::FolderListed { .. } => {}
-                RuntimeEvent::RevealFailed { .. } => {}
+                RuntimeEvent::RevealFailed { path, message } => {
+                    self.reveal_error = Some((path, message));
+                }
                 RuntimeEvent::SlashCommandsDiscovered {
                     agent_id,
                     provider,
@@ -834,5 +836,26 @@ mod tests {
         assert!(calls[0].summary.contains("BLOCKED: dangerous"));
         assert_eq!(calls[1].status, ToolCallStatus::Running);
         assert!(!app.waits_for_approval(agent.id));
+    }
+
+    #[test]
+    fn reveal_failed_event_sets_reveal_error() {
+        let store = Store::open_in_memory().unwrap();
+        let lab = Lab::new("Local", PathBuf::from("/tmp/reveal"), [0.0, 0.0]);
+        store.upsert_lab(&lab).unwrap();
+        let (runtime, event_tx) = RuntimeHandle::for_test();
+        let mut app = AgentLabApp::new(store, runtime, false, PathBuf::from("/tmp/overseer-rv"));
+        let path = PathBuf::from("/tmp/missing folder");
+        event_tx
+            .send(RuntimeEvent::RevealFailed {
+                path: path.clone(),
+                message: "folder vanished".to_string(),
+            })
+            .unwrap();
+        app.drain_runtime_events();
+        assert_eq!(
+            app.reveal_error,
+            Some((path, "folder vanished".to_string()))
+        );
     }
 }

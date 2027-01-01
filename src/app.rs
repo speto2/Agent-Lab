@@ -38,6 +38,7 @@ use crate::ui::lab_dialog::{
 };
 use crate::ui::persona_dialog::{show_persona_dialog, PersonaDialogAction, PersonaDialogState};
 use crate::ui::profile_dialog::ProfileDialogState;
+use crate::ui::reveal_notice::show_reveal_notice;
 use crate::ui::settings_panel::{show_settings_panel, SettingsPanelAction, SettingsPanelState};
 use crate::ui::sidebar::{show_sidebar, SidebarAction, SidebarState, SIDEBAR_STATE_KEY};
 use crate::ui::theme::{self, AppSettings, ThemeConfig};
@@ -335,6 +336,7 @@ pub struct AgentLabApp {
     claude_stats: Option<ClaudeUsageSnapshot>,
     claude_rate_limits: Vec<ClaudeRateLimitWindow>,
     git_statuses: HashMap<Uuid, LabGitStatus>,
+    reveal_error: Option<(PathBuf, String)>,
 
     // Simulation & canvas state
     sim: WorldSim,
@@ -527,6 +529,7 @@ impl AgentLabApp {
             claude_stats: None,
             claude_rate_limits,
             git_statuses: HashMap::new(),
+            reveal_error: None,
             sim: WorldSim::default(),
             camera: CanvasCamera::default(),
             canvas_interaction: CanvasInteraction::default(),
@@ -1163,6 +1166,12 @@ impl eframe::App for AgentLabApp {
                     }
                 }
             });
+
+        if let Some((path, message)) = &self.reveal_error {
+            if show_reveal_notice(ctx, path, message) {
+                self.reveal_error = None;
+            }
+        }
 
         // 6. Floating Agent Inspector & Chat Windows
         let browser_endpoint_display = cdp::format_endpoint(
