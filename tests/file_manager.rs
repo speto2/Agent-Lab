@@ -1,5 +1,6 @@
 use agent_lab::runtime::file_manager::{file_uri, reveal_target, RevealError};
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 
 fn temp_dir() -> PathBuf {
@@ -70,6 +71,39 @@ fn reveal_target_missing_lab_root_is_not_found() {
     let err = reveal_target(&file, &[root]).unwrap_err();
     assert_eq!(err, RevealError::NotFound);
 
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn reveal_target_missing_path_with_file_parent_returns_root() {
+    let dir = temp_dir();
+    let root = dir.join("root");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("file.txt"), "").unwrap();
+
+    let (canonical, is_dir) = reveal_target(
+        &root.join("file.txt").join("child"),
+        std::slice::from_ref(&root),
+    )
+    .unwrap();
+    assert_eq!(canonical, fs::canonicalize(&root).unwrap());
+    assert!(is_dir);
+
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn reveal_target_permission_denied_returns_no_permission() {
+    let dir = temp_dir();
+    let root = dir.join("root");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("secret.txt"), "").unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o000)).unwrap();
+
+    let err = reveal_target(&root.join("secret.txt"), std::slice::from_ref(&root)).unwrap_err();
+    assert_eq!(err, RevealError::NoPermission);
+
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
     fs::remove_dir_all(&dir).unwrap();
 }
 

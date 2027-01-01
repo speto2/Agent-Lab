@@ -1,4 +1,6 @@
 use std::fmt;
+use std::fs;
+use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
@@ -42,16 +44,27 @@ pub fn file_uri(path: &Path) -> String {
 
 pub fn reveal_target(path: &Path, roots: &[PathBuf]) -> Result<(PathBuf, bool), RevealError> {
     let mut candidate = path.to_path_buf();
-    let mut is_dir = candidate.is_dir();
-    while !candidate.exists() {
-        if !candidate.pop() {
-            return Err(RevealError::NotFound);
+    let is_dir = loop {
+        match fs::metadata(&candidate) {
+            Ok(meta) if meta.is_dir() || candidate == path => break meta.is_dir(),
+            Ok(_) => {
+                if !candidate.pop() {
+                    return Err(RevealError::NotFound);
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                return Err(RevealError::NoPermission);
+            }
+            Err(_) => {
+                if !candidate.pop() {
+                    return Err(RevealError::NotFound);
+                }
+            }
         }
-        is_dir = true;
-    }
+    };
     match folders::path_inside(&candidate, roots) {
         Some(canonical) => Ok((canonical, is_dir)),
-        None if path.exists() => Err(RevealError::Outside),
+        None if candidate == path => Err(RevealError::Outside),
         None => Err(RevealError::NotFound),
     }
 }
