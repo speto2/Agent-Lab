@@ -21,7 +21,11 @@ pub(super) fn station_matches(a: &StationKind, b: &StationKind) -> bool {
 
 pub(super) fn station_tooltip(st: &StationLayout) -> String {
     match &st.kind {
-        StationKind::Folder(p) => format!("Connected Folder ({})\n{}", st.sublabel, p.display()),
+        StationKind::Folder(p) => format!(
+            "Connected Folder ({})\n{}\nClick to open in your file manager",
+            st.sublabel,
+            p.display()
+        ),
         StationKind::Mcp(name) => {
             let status_s = st.status_dot.map(|s| s.label()).unwrap_or("Configured");
             format!(
