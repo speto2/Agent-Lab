@@ -215,3 +215,74 @@ fn clicking_empty_spot_yields_no_reveal_folder() {
         .collect();
     assert_eq!(reveals.len(), 0);
 }
+
+#[test]
+fn clicking_folder_station_on_resize_edge_at_low_zoom_yields_no_reveal_folder() {
+    let ctx = egui::Context::default();
+    theme::apply_all(&ctx, &ThemeConfig::default(), &AppSettings::default());
+    let mut fx = new_fixture("/tmp/edge");
+    fx.camera.zoom = 0.5;
+
+    step_canvas(&ctx, &mut fx, vec![]);
+
+    let lab = &fx.labs[0];
+    let viewport = fx.interaction.last_viewport.expect("viewport");
+    let stations = compute_lab_stations(lab, &[], &[], &[], &[]);
+    let root = stations
+        .iter()
+        .find(|s| matches!(s.kind, StationKind::Folder(_)))
+        .expect("root folder station");
+    let center_world = egui::pos2(
+        lab.canvas_pos[0] + root.local_min[0] + root.local_size[0] / 2.0,
+        lab.canvas_pos[1] + root.local_min[1] + root.local_size[1] / 2.0,
+    );
+    let center_screen = fx.camera.world_to_screen(viewport, center_world);
+    let lab_min = fx
+        .camera
+        .world_to_screen(viewport, egui::pos2(lab.canvas_pos[0], lab.canvas_pos[1]));
+
+    let actions = click_sequence(&ctx, &mut fx, egui::pos2(lab_min.x + 7.0, center_screen.y));
+
+    let reveals: Vec<_> = actions
+        .iter()
+        .filter_map(|a| match a {
+            CanvasAction::RevealFolder { .. } => Some(()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(reveals.len(), 0);
+}
+
+#[test]
+fn clicking_folder_station_center_at_low_zoom_yields_reveal_folder() {
+    let ctx = egui::Context::default();
+    theme::apply_all(&ctx, &ThemeConfig::default(), &AppSettings::default());
+    let mut fx = new_fixture("/tmp/center-zoom");
+    fx.camera.zoom = 0.5;
+
+    step_canvas(&ctx, &mut fx, vec![]);
+
+    let lab = &fx.labs[0];
+    let viewport = fx.interaction.last_viewport.expect("viewport");
+    let stations = compute_lab_stations(lab, &[], &[], &[], &[]);
+    let root = stations
+        .iter()
+        .find(|s| matches!(s.kind, StationKind::Folder(_)))
+        .expect("root folder station");
+    let center_world = egui::pos2(
+        lab.canvas_pos[0] + root.local_min[0] + root.local_size[0] / 2.0,
+        lab.canvas_pos[1] + root.local_min[1] + root.local_size[1] / 2.0,
+    );
+    let center_screen = fx.camera.world_to_screen(viewport, center_world);
+
+    let actions = click_sequence(&ctx, &mut fx, center_screen);
+
+    let reveals: Vec<_> = actions
+        .iter()
+        .filter_map(|a| match a {
+            CanvasAction::RevealFolder { .. } => Some(()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(reveals.len(), 1);
+}

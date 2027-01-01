@@ -922,7 +922,7 @@ pub fn show_world_canvas(
                     }
                 }
                 if let (StationKind::Folder(path), Some(p)) = (&station.kind, lab_pointer) {
-                    if srect.contains(p) {
+                    if srect.contains(p) && hit_test_resize_edge(lab_rect, p, false).is_none() {
                         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                         if response.clicked() {
                             folder_click = Some(path.clone());
