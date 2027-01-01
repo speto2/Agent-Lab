@@ -3,8 +3,13 @@ use std::fs;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use tokio::sync::mpsc;
+use uuid::Uuid;
 
+use crate::db::Store;
 use crate::runtime::folders;
+use crate::runtime::protocol::RuntimeEvent;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RevealError {
@@ -102,4 +107,27 @@ pub async fn reveal(program: &str, path: &Path, roots: &[PathBuf]) -> Result<(),
         Some(out) if out.status.success() => Ok(()),
         _ => Err(RevealError::NoFileManager),
     }
+}
+
+pub fn spawn_reveal(
+    store: Store,
+    event_tx: mpsc::UnboundedSender<RuntimeEvent>,
+    repaint_ctx: Arc<Mutex<Option<eframe::egui::Context>>>,
+    lab_id: Uuid,
+    path: PathBuf,
+) {
+    tokio::spawn(async move {
+        let roots = folders::lab_roots(&store, lab_id);
+        if let Err(err) = reveal("dbus-send", &path, &roots).await {
+            let _ = event_tx.send(RuntimeEvent::RevealFailed {
+                path,
+                message: err.to_string(),
+            });
+        }
+        if let Ok(guard) = repaint_ctx.lock() {
+            if let Some(ref ctx) = *guard {
+                ctx.request_repaint();
+            }
+        }
+    });
 }

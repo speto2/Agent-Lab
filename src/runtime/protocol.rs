@@ -239,6 +239,10 @@ pub enum RuntimeEvent {
         path: PathBuf,
         result: Result<FolderListing, ListError>,
     },
+    RevealFailed {
+        path: PathBuf,
+        message: String,
+    },
     /// Slash commands and skills available to an agent, from its stream's
     /// init line (`from_cli`) or a folder scan.
     SlashCommandsDiscovered {
