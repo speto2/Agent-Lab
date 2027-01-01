@@ -3,6 +3,7 @@ pub mod avatar_editor;
 pub mod browser_view;
 pub mod canvas;
 pub mod color_wheel;
+pub mod folder_tree;
 pub mod image_picker;
 pub mod lab_dialog;
 pub mod markdown;
