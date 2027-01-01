@@ -1,4 +1,8 @@
-use agent_lab::runtime::folders::{list_folder, EntryKind, ListError, MAX_READ, MAX_SHOWN};
+use agent_lab::db::Store;
+use agent_lab::model::{Lab, LabLink, LinkKind};
+use agent_lab::runtime::folders::{
+    lab_roots, list_folder, path_inside, EntryKind, ListError, MAX_READ, MAX_SHOWN,
+};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
@@ -105,4 +109,102 @@ fn unreadable_folder_is_no_permission() {
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
     fs::remove_dir_all(&dir).unwrap();
     assert_eq!(err, ListError::NoPermission);
+}
+
+#[test]
+fn path_inside_accepts_file_under_root() {
+    let dir = temp_dir();
+    let file = dir.join("notes.txt");
+    fs::write(&file, "").unwrap();
+
+    let canonical = fs::canonicalize(&file).unwrap();
+    assert_eq!(
+        path_inside(&file, std::slice::from_ref(&dir)),
+        Some(canonical)
+    );
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn path_inside_rejects_parent_escape() {
+    let dir = temp_dir();
+    let root = dir.join("root");
+    let sibling = dir.join("sibling");
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(&sibling).unwrap();
+    fs::write(sibling.join("secret.txt"), "").unwrap();
+
+    let escape = root.join("..").join("sibling").join("secret.txt");
+    assert!(escape.exists());
+    assert_eq!(path_inside(&escape, &[root]), None);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn path_inside_rejects_symlink_pointing_outside_root() {
+    let dir = temp_dir();
+    let root = dir.join("root");
+    let outside = dir.join("outside");
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("secret.txt"), "").unwrap();
+    std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
+
+    let through_link = root.join("link").join("secret.txt");
+    assert!(through_link.exists());
+    assert_eq!(path_inside(&through_link, &[root]), None);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn path_inside_rejects_sibling_sharing_string_prefix() {
+    let dir = temp_dir();
+    let b = dir.join("b");
+    let bc = dir.join("bc");
+    fs::create_dir(&b).unwrap();
+    fs::create_dir(&bc).unwrap();
+    fs::write(bc.join("file.txt"), "").unwrap();
+
+    let target = bc.join("file.txt");
+    assert!(target.exists());
+    assert_eq!(path_inside(&target, &[b]), None);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn path_inside_missing_path_is_none() {
+    let dir = temp_dir();
+    let missing = dir.join("nope");
+    assert!(!missing.exists());
+    assert_eq!(path_inside(&missing, std::slice::from_ref(&dir)), None);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn lab_roots_returns_root_extra_and_shared_linked_dirs() {
+    let store = Store::open_in_memory().unwrap();
+    let dir = temp_dir();
+    let root = dir.join("root");
+    let extra = dir.join("extra");
+    let linked = dir.join("linked");
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(&extra).unwrap();
+    fs::create_dir(&linked).unwrap();
+
+    let mut lab = Lab::new("main", root.clone(), [0.0, 0.0]);
+    lab.extra_dirs.push(extra.clone());
+    store.upsert_lab(&lab).unwrap();
+
+    let other = Lab::new("other", linked.clone(), [100.0, 0.0]);
+    store.upsert_lab(&other).unwrap();
+
+    let link = LabLink::new(lab.id, other.id, LinkKind::SharedFolder, "shared", true);
+    store.upsert_link(&link).unwrap();
+
+    let mut roots = lab_roots(&store, lab.id);
+    roots.sort();
+    let mut expected = vec![root, extra, linked];
+    expected.sort();
+    assert_eq!(roots, expected);
+    fs::remove_dir_all(&dir).unwrap();
 }

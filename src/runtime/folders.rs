@@ -1,6 +1,12 @@
+use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use uuid::Uuid;
+
+use crate::db::Store;
+use crate::model::Lab;
+use crate::runtime::scheduler::resolve_linked_dirs;
 
 pub const MAX_READ: usize = 5_000;
 pub const MAX_SHOWN: usize = 500;
@@ -79,6 +85,35 @@ pub fn list_folder(dir: &Path) -> Result<FolderListing, ListError> {
         read,
         more_than_read,
     })
+}
+
+pub fn path_inside(path: &Path, roots: &[PathBuf]) -> Option<PathBuf> {
+    let canonical = fs::canonicalize(path).ok()?;
+    for root in roots {
+        let Ok(canonical_root) = fs::canonicalize(root) else {
+            continue;
+        };
+        if canonical.starts_with(canonical_root) {
+            return Some(canonical);
+        }
+    }
+    None
+}
+
+pub fn lab_roots(store: &Store, lab_id: Uuid) -> Vec<PathBuf> {
+    let Ok(labs) = store.load_all_labs() else {
+        return Vec::new();
+    };
+    let labs_by_id: HashMap<Uuid, Lab> = labs.into_iter().map(|lab| (lab.id, lab)).collect();
+    let Some(lab) = labs_by_id.get(&lab_id) else {
+        return Vec::new();
+    };
+    let Ok(links) = store.load_all_links() else {
+        return Vec::new();
+    };
+    let mut roots = lab.all_folders();
+    roots.extend(resolve_linked_dirs(lab_id, &labs_by_id, &links));
+    roots
 }
 
 fn sanitize_name(raw: &str) -> String {
