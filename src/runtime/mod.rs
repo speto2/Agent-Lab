@@ -3,6 +3,7 @@ pub mod browser;
 pub mod capabilities;
 pub mod cdp;
 pub mod claude;
+pub mod file_manager;
 pub mod folders;
 pub mod hermes;
 mod hermes_queue;
