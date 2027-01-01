@@ -68,3 +68,38 @@ pub fn reveal_target(path: &Path, roots: &[PathBuf]) -> Result<(PathBuf, bool), 
         None => Err(RevealError::NotFound),
     }
 }
+
+pub fn show_args(target: &Path, is_dir: bool) -> Vec<String> {
+    let method = if is_dir {
+        "org.freedesktop.FileManager1.ShowFolders"
+    } else {
+        "org.freedesktop.FileManager1.ShowItems"
+    };
+    vec![
+        "--session".to_string(),
+        "--print-reply".to_string(),
+        "--reply-timeout=5000".to_string(),
+        "--dest=org.freedesktop.FileManager1".to_string(),
+        "--type=method_call".to_string(),
+        "/org/freedesktop/FileManager1".to_string(),
+        method.to_string(),
+        format!("array:string:{}", file_uri(target)),
+        "string:".to_string(),
+    ]
+}
+
+pub async fn reveal(program: &str, path: &Path, roots: &[PathBuf]) -> Result<(), RevealError> {
+    let (target, is_dir) = reveal_target(path, roots)?;
+    let args = show_args(&target, is_dir);
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let output = crate::runtime::protocol::run_discovery_command(
+        program,
+        &refs,
+        std::time::Duration::from_secs(6),
+    )
+    .await;
+    match output {
+        Some(out) if out.status.success() => Ok(()),
+        _ => Err(RevealError::NoFileManager),
+    }
+}

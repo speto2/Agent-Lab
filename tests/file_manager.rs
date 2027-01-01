@@ -1,7 +1,7 @@
-use agent_lab::runtime::file_manager::{file_uri, reveal_target, RevealError};
+use agent_lab::runtime::file_manager::{file_uri, reveal, reveal_target, show_args, RevealError};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 fn temp_dir() -> PathBuf {
     let dir = std::env::temp_dir().join(format!("agent-lab-test-{}", uuid::Uuid::new_v4()));
@@ -121,6 +121,105 @@ fn reveal_target_symlink_escaping_root_is_outside() {
     assert!(through_link.exists());
 
     let err = reveal_target(&through_link, &[root]).unwrap_err();
+    assert_eq!(err, RevealError::Outside);
+
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn show_args_for_file_uses_show_items() {
+    let path = Path::new("/tmp/agent-lab-test/file.txt");
+    let args = show_args(path, false);
+    assert_eq!(
+        args,
+        vec![
+            "--session",
+            "--print-reply",
+            "--reply-timeout=5000",
+            "--dest=org.freedesktop.FileManager1",
+            "--type=method_call",
+            "/org/freedesktop/FileManager1",
+            "org.freedesktop.FileManager1.ShowItems",
+            "array:string:file:///tmp/agent-lab-test/file.txt",
+            "string:",
+        ]
+    );
+}
+
+#[test]
+fn show_args_for_folder_uses_show_folders() {
+    let path = Path::new("/tmp/agent-lab-test/sub");
+    let args = show_args(path, true);
+    assert_eq!(
+        args,
+        vec![
+            "--session",
+            "--print-reply",
+            "--reply-timeout=5000",
+            "--dest=org.freedesktop.FileManager1",
+            "--type=method_call",
+            "/org/freedesktop/FileManager1",
+            "org.freedesktop.FileManager1.ShowFolders",
+            "array:string:file:///tmp/agent-lab-test/sub",
+            "string:",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn reveal_with_true_program_is_ok() {
+    let dir = temp_dir();
+    let file = dir.join("test.txt");
+    fs::write(&file, "").unwrap();
+
+    reveal("true", &file, std::slice::from_ref(&dir))
+        .await
+        .unwrap();
+
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn reveal_with_false_program_is_no_file_manager() {
+    let dir = temp_dir();
+    let file = dir.join("test.txt");
+    fs::write(&file, "").unwrap();
+
+    let err = reveal("false", &file, std::slice::from_ref(&dir))
+        .await
+        .unwrap_err();
+    assert_eq!(err, RevealError::NoFileManager);
+
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn reveal_with_missing_program_is_no_file_manager() {
+    let dir = temp_dir();
+    let file = dir.join("test.txt");
+    fs::write(&file, "").unwrap();
+
+    let err = reveal("/nonexistent-agent-lab", &file, std::slice::from_ref(&dir))
+        .await
+        .unwrap_err();
+    assert_eq!(err, RevealError::NoFileManager);
+
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn reveal_outside_path_is_outside() {
+    let dir = temp_dir();
+    let root = dir.join("root");
+    let outside = dir.join("outside");
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(&outside).unwrap();
+    let file = outside.join("file.txt");
+    fs::write(&file, "").unwrap();
+
+    let err = reveal("true", &file, std::slice::from_ref(&root))
+        .await
+        .unwrap_err();
     assert_eq!(err, RevealError::Outside);
 
     fs::remove_dir_all(&dir).unwrap();
