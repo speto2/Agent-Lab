@@ -481,6 +481,7 @@ impl AgentLabApp {
                 RuntimeEvent::LabGitStatusesUpdated(map) => {
                     self.git_statuses = map;
                 }
+                RuntimeEvent::FolderListed { .. } => {}
                 RuntimeEvent::SlashCommandsDiscovered {
                     agent_id,
                     provider,

@@ -2,10 +2,13 @@ use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use crate::db::Store;
 use crate::model::Lab;
+use crate::runtime::protocol::RuntimeEvent;
 use crate::runtime::scheduler::resolve_linked_dirs;
 
 pub const MAX_READ: usize = 5_000;
@@ -114,6 +117,39 @@ pub fn lab_roots(store: &Store, lab_id: Uuid) -> Vec<PathBuf> {
     let mut roots = lab.all_folders();
     roots.extend(resolve_linked_dirs(lab_id, &labs_by_id, &links));
     roots
+}
+
+pub fn list_in_lab(store: &Store, lab_id: Uuid, path: &Path) -> Result<FolderListing, ListError> {
+    if path_inside(path, &lab_roots(store, lab_id)).is_none() {
+        return Err(if path.exists() {
+            ListError::Outside
+        } else {
+            ListError::NotFound
+        });
+    }
+    list_folder(path)
+}
+
+pub fn spawn_list_folder(
+    store: Store,
+    event_tx: mpsc::UnboundedSender<RuntimeEvent>,
+    repaint_ctx: Arc<Mutex<Option<eframe::egui::Context>>>,
+    lab_id: Uuid,
+    path: PathBuf,
+) {
+    tokio::task::spawn_blocking(move || {
+        let result = list_in_lab(&store, lab_id, &path);
+        let _ = event_tx.send(RuntimeEvent::FolderListed {
+            lab_id,
+            path,
+            result,
+        });
+        if let Ok(guard) = repaint_ctx.lock() {
+            if let Some(ref ctx) = *guard {
+                ctx.request_repaint();
+            }
+        }
+    });
 }
 
 fn sanitize_name(raw: &str) -> String {

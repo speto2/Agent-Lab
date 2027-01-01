@@ -14,6 +14,7 @@ use crate::model::{
 };
 use crate::runtime::browser::{is_browser_mcp_server, BrowserMcp};
 use crate::runtime::cdp::{BrowserConnectionStatus, BrowserTarget};
+use crate::runtime::folders::{FolderListing, ListError};
 use crate::runtime::hermes::HermesLaunch;
 
 /// Runtime-owned session lifecycle and auto-compaction policy.
@@ -233,6 +234,11 @@ pub enum RuntimeEvent {
         origin_depth: u8,
     },
     LabGitStatusesUpdated(HashMap<Uuid, LabGitStatus>),
+    FolderListed {
+        lab_id: Uuid,
+        path: PathBuf,
+        result: Result<FolderListing, ListError>,
+    },
     /// Slash commands and skills available to an agent, from its stream's
     /// init line (`from_cli`) or a folder scan.
     SlashCommandsDiscovered {

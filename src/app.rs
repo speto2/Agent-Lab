@@ -124,6 +124,7 @@ pub fn runtime_event_turn(ev: &RuntimeEvent) -> Option<TurnId> {
         | RuntimeEvent::WorkflowRunUpdated(_)
         | RuntimeEvent::HandoffPacketFired { .. }
         | RuntimeEvent::LabGitStatusesUpdated(_)
+        | RuntimeEvent::FolderListed { .. }
         | RuntimeEvent::AgyBrowserRegistered(_)
         | RuntimeEvent::BrowserTargets(_)
         | RuntimeEvent::BrowserStatus(_)
@@ -156,6 +157,7 @@ pub fn runtime_event_agent(ev: &RuntimeEvent) -> Option<Uuid> {
         | RuntimeEvent::WorkflowRunUpdated(_)
         | RuntimeEvent::HandoffPacketFired { .. }
         | RuntimeEvent::LabGitStatusesUpdated(_)
+        | RuntimeEvent::FolderListed { .. }
         | RuntimeEvent::AgyBrowserRegistered(_)
         | RuntimeEvent::BrowserTargets(_)
         | RuntimeEvent::BrowserStatus(_)

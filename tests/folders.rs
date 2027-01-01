@@ -1,7 +1,7 @@
 use agent_lab::db::Store;
 use agent_lab::model::{Lab, LabLink, LinkKind};
 use agent_lab::runtime::folders::{
-    lab_roots, list_folder, path_inside, EntryKind, ListError, MAX_READ, MAX_SHOWN,
+    lab_roots, list_folder, list_in_lab, path_inside, EntryKind, ListError, MAX_READ, MAX_SHOWN,
 };
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -206,5 +206,32 @@ fn lab_roots_returns_root_extra_and_shared_linked_dirs() {
     let mut expected = vec![root, extra, linked];
     expected.sort();
     assert_eq!(roots, expected);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn list_in_lab_lists_inside_and_rejects_outside() {
+    let store = Store::open_in_memory().unwrap();
+    let dir = temp_dir();
+    let root = dir.join("root");
+    let inside = root.join("inside");
+    let outside = dir.join("outside");
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(&inside).unwrap();
+    fs::create_dir(&outside).unwrap();
+    fs::write(inside.join("notes.txt"), "").unwrap();
+    fs::write(outside.join("secret.txt"), "").unwrap();
+
+    let lab = Lab::new("main", root, [0.0, 0.0]);
+    store.upsert_lab(&lab).unwrap();
+
+    let listing = list_in_lab(&store, lab.id, &inside).unwrap();
+    let names: Vec<&str> = listing.entries.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(names, ["notes.txt"]);
+
+    assert_eq!(
+        list_in_lab(&store, lab.id, &outside).unwrap_err(),
+        ListError::Outside
+    );
     fs::remove_dir_all(&dir).unwrap();
 }
