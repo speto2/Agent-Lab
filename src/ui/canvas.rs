@@ -125,6 +125,7 @@ pub enum CanvasAction {
     OpenEditLab(Uuid),
     LabMovedOrResized(Uuid),
     ToggleLabCollapsed(Uuid),
+    RevealFolder { lab_id: Uuid, path: std::path::PathBuf },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -882,6 +883,7 @@ pub fn show_world_canvas(
                 .collect();
 
             // Draw interior stations (with #7 Tool Call Heat / Afterglow)
+            let mut folder_click: Option<std::path::PathBuf> = None;
             for station in stations {
                 let smin = camera.world_to_screen(
                     rect,
@@ -917,6 +919,14 @@ pub fn show_world_canvas(
                 if let Some(p) = lab_pointer {
                     if srect.contains(p) {
                         hover_tooltip = Some(station_tooltip(station));
+                    }
+                }
+                if let (StationKind::Folder(path), Some(p)) = (&station.kind, lab_pointer) {
+                    if srect.contains(p) {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                        if response.clicked() {
+                            folder_click = Some(path.clone());
+                        }
                     }
                 }
             }
@@ -1133,6 +1143,12 @@ pub fn show_world_canvas(
             }
             if hover_tooltip.is_none() {
                 hover_tooltip = sat_tooltip;
+            }
+            if let Some(path) = folder_click {
+                if !consumed_click {
+                    actions.push(CanvasAction::RevealFolder { lab_id: lab.id, path });
+                    consumed_click = true;
+                }
             }
         }
 

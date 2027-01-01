@@ -1157,6 +1157,9 @@ impl eframe::App for AgentLabApp {
                                 log_db("save lab collapsed", self.store.upsert_lab(lab));
                             }
                         }
+                        CanvasAction::RevealFolder { lab_id, path } => {
+                            self.runtime.send(RuntimeCommand::RevealPath { lab_id, path });
+                        }
                     }
                 }
             });
