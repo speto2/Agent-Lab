@@ -1,0 +1,96 @@
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+pub const MAX_READ: usize = 5_000;
+pub const MAX_SHOWN: usize = 500;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EntryKind {
+    Dir,
+    File,
+    Symlink,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FolderEntry {
+    pub name: String,
+    pub path: PathBuf,
+    pub kind: EntryKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FolderListing {
+    pub entries: Vec<FolderEntry>,
+    pub read: usize,
+    pub more_than_read: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ListError {
+    NotFound,
+    NoPermission,
+    Outside,
+    Other(String),
+}
+
+pub fn list_folder(dir: &Path) -> Result<FolderListing, ListError> {
+    let read_dir = fs::read_dir(dir).map_err(map_io_error)?;
+    let mut entries: Vec<FolderEntry> = Vec::new();
+    let mut more_than_read = false;
+    for entry in read_dir {
+        if entries.len() >= MAX_READ {
+            more_than_read = true;
+            break;
+        }
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        let kind = if file_type.is_symlink() {
+            EntryKind::Symlink
+        } else if file_type.is_dir() {
+            EntryKind::Dir
+        } else {
+            EntryKind::File
+        };
+        entries.push(FolderEntry {
+            name: sanitize_name(&entry.file_name().to_string_lossy()),
+            path: entry.path(),
+            kind,
+        });
+    }
+    let read = entries.len();
+    entries.sort_by(|a, b| {
+        let rank = |entry: &FolderEntry| match entry.kind {
+            EntryKind::Dir => 0,
+            _ => 1,
+        };
+        rank(a)
+            .cmp(&rank(b))
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    entries.truncate(MAX_SHOWN);
+    Ok(FolderListing {
+        entries,
+        read,
+        more_than_read,
+    })
+}
+
+fn sanitize_name(raw: &str) -> String {
+    raw.chars()
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect()
+}
+
+fn map_io_error(err: io::Error) -> ListError {
+    match err.kind() {
+        io::ErrorKind::NotFound => ListError::NotFound,
+        io::ErrorKind::PermissionDenied => ListError::NoPermission,
+        _ => ListError::Other(err.to_string()),
+    }
+}
