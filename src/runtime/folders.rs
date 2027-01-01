@@ -121,10 +121,10 @@ pub fn lab_roots(store: &Store, lab_id: Uuid) -> Vec<PathBuf> {
 
 pub fn list_in_lab(store: &Store, lab_id: Uuid, path: &Path) -> Result<FolderListing, ListError> {
     if path_inside(path, &lab_roots(store, lab_id)).is_none() {
-        return Err(if path.exists() {
-            ListError::Outside
-        } else {
-            ListError::NotFound
+        return Err(match path.try_exists() {
+            Ok(true) => ListError::Outside,
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => ListError::NoPermission,
+            _ => ListError::NotFound,
         });
     }
     list_folder(path)

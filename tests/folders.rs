@@ -235,3 +235,22 @@ fn list_in_lab_lists_inside_and_rejects_outside() {
     );
     fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn list_in_lab_locked_parent_is_no_permission() {
+    let store = Store::open_in_memory().unwrap();
+    let dir = temp_dir();
+    let root = dir.join("root");
+    let locked = root.join("locked");
+    let sub = locked.join("sub");
+    fs::create_dir_all(&sub).unwrap();
+
+    let lab = Lab::new("main", root, [0.0, 0.0]);
+    store.upsert_lab(&lab).unwrap();
+
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    let err = list_in_lab(&store, lab.id, &sub).unwrap_err();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(err, ListError::NoPermission);
+}

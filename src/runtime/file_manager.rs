@@ -94,7 +94,11 @@ pub fn show_args(target: &Path, is_dir: bool) -> Vec<String> {
 }
 
 pub async fn reveal(program: &str, path: &Path, roots: &[PathBuf]) -> Result<(), RevealError> {
-    let (target, is_dir) = reveal_target(path, roots)?;
+    let (owned_path, owned_roots) = (path.to_path_buf(), roots.to_vec());
+    let (target, is_dir) =
+        tokio::task::spawn_blocking(move || reveal_target(&owned_path, &owned_roots))
+            .await
+            .unwrap_or(Err(RevealError::NotFound))?;
     let args = show_args(&target, is_dir);
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let output = crate::runtime::protocol::run_discovery_command(
@@ -117,7 +121,9 @@ pub fn spawn_reveal(
     path: PathBuf,
 ) {
     tokio::spawn(async move {
-        let roots = folders::lab_roots(&store, lab_id);
+        let roots = tokio::task::spawn_blocking(move || folders::lab_roots(&store, lab_id))
+            .await
+            .unwrap_or_default();
         if let Err(err) = reveal("dbus-send", &path, &roots).await {
             let _ = event_tx.send(RuntimeEvent::RevealFailed {
                 path,
