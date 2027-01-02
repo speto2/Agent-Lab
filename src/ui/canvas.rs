@@ -30,7 +30,7 @@ use lab_card::{
     draw_activity_strip, draw_collapsed_lab_body, draw_corner_brackets, draw_header_pill,
     draw_resize_highlight, format_agent_trait_summary, format_elapsed_mmss,
 };
-use station::{draw_station, station_matches, station_tooltip};
+use station::{chevron_rect, draw_station, station_matches, station_tooltip};
 
 #[derive(Debug, Clone)]
 pub struct CanvasCamera {
@@ -125,6 +125,12 @@ pub enum CanvasAction {
     OpenEditLab(Uuid),
     LabMovedOrResized(Uuid),
     ToggleLabCollapsed(Uuid),
+    RevealFolder { lab_id: Uuid, path: std::path::PathBuf },
+    ToggleFolderPanel {
+        lab_id: Uuid,
+        path: std::path::PathBuf,
+        at: Pos2,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -882,6 +888,7 @@ pub fn show_world_canvas(
                 .collect();
 
             // Draw interior stations (with #7 Tool Call Heat / Afterglow)
+            let mut folder_click: Option<(std::path::PathBuf, Option<Pos2>)> = None;
             for station in stations {
                 let smin = camera.world_to_screen(
                     rect,
@@ -917,6 +924,21 @@ pub fn show_world_canvas(
                 if let Some(p) = lab_pointer {
                     if srect.contains(p) {
                         hover_tooltip = Some(station_tooltip(station));
+                    }
+                }
+                if let (StationKind::Folder(path), Some(p)) = (&station.kind, lab_pointer) {
+                    if srect.contains(p) && hit_test_resize_edge(lab_rect, p, false).is_none() {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                        if response.clicked() {
+                            let at = if camera.zoom >= 0.48
+                                && chevron_rect(srect, camera.zoom).contains(p)
+                            {
+                                Some(Pos2::new(srect.max.x, srect.min.y))
+                            } else {
+                                None
+                            };
+                            folder_click = Some((path.clone(), at));
+                        }
                     }
                 }
             }
@@ -1133,6 +1155,21 @@ pub fn show_world_canvas(
             }
             if hover_tooltip.is_none() {
                 hover_tooltip = sat_tooltip;
+            }
+            if let Some((path, at)) = folder_click {
+                if !consumed_click {
+                    match at {
+                        Some(at) => actions.push(CanvasAction::ToggleFolderPanel {
+                            lab_id: lab.id,
+                            path,
+                            at,
+                        }),
+                        None => {
+                            actions.push(CanvasAction::RevealFolder { lab_id: lab.id, path });
+                        }
+                    }
+                    consumed_click = true;
+                }
             }
         }
 

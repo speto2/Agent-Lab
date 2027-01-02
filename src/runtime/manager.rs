@@ -69,6 +69,14 @@ pub enum RuntimeCommand {
     ReleaseHermesQueue,
     RefreshDiscovery,
     RefreshGitStatuses,
+    ListFolder {
+        lab_id: Uuid,
+        path: std::path::PathBuf,
+    },
+    RevealPath {
+        lab_id: Uuid,
+        path: std::path::PathBuf,
+    },
     TriggerWorkflow {
         workflow_id: Uuid,
         initial_input: String,
@@ -875,6 +883,24 @@ pub fn spawn_runtime_with_profile_root(
                                 store.clone(),
                                 event_tx.clone(),
                                 repaint_for_thread.clone(),
+                            );
+                        }
+                        RuntimeCommand::ListFolder { lab_id, path } => {
+                            crate::runtime::folders::spawn_list_folder(
+                                store.clone(),
+                                event_tx.clone(),
+                                repaint_for_thread.clone(),
+                                lab_id,
+                                path,
+                            );
+                        }
+                        RuntimeCommand::RevealPath { lab_id, path } => {
+                            crate::runtime::file_manager::spawn_reveal(
+                                store.clone(),
+                                event_tx.clone(),
+                                repaint_for_thread.clone(),
+                                lab_id,
+                                path,
                             );
                         }
                         RuntimeCommand::TriggerWorkflow {

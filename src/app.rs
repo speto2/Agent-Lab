@@ -1,4 +1,5 @@
 mod events;
+mod folder_panel;
 mod overseer;
 mod profiles;
 mod remote;
@@ -31,6 +32,7 @@ use crate::ui::agent_window::{show_agent_window, AgentTab, AgentWindowAction, Ag
 use crate::ui::canvas::{
     show_world_canvas, CanvasAction, CanvasCamera, CanvasInteraction, CanvasTelemetry,
 };
+use crate::ui::folder_tree::FolderTree;
 use crate::ui::lab_dialog::{
     show_add_agent_dialog, show_connect_labs_dialog, show_lab_dialog, AddAgentAction,
     AddAgentDialogState, ConnectLabsAction, ConnectLabsDialogState, LabDialogAction,
@@ -38,6 +40,7 @@ use crate::ui::lab_dialog::{
 };
 use crate::ui::persona_dialog::{show_persona_dialog, PersonaDialogAction, PersonaDialogState};
 use crate::ui::profile_dialog::ProfileDialogState;
+use crate::ui::reveal_notice::show_reveal_notice;
 use crate::ui::settings_panel::{show_settings_panel, SettingsPanelAction, SettingsPanelState};
 use crate::ui::sidebar::{show_sidebar, SidebarAction, SidebarState, SIDEBAR_STATE_KEY};
 use crate::ui::theme::{self, AppSettings, ThemeConfig};
@@ -124,6 +127,8 @@ pub fn runtime_event_turn(ev: &RuntimeEvent) -> Option<TurnId> {
         | RuntimeEvent::WorkflowRunUpdated(_)
         | RuntimeEvent::HandoffPacketFired { .. }
         | RuntimeEvent::LabGitStatusesUpdated(_)
+        | RuntimeEvent::FolderListed { .. }
+        | RuntimeEvent::RevealFailed { .. }
         | RuntimeEvent::AgyBrowserRegistered(_)
         | RuntimeEvent::BrowserTargets(_)
         | RuntimeEvent::BrowserStatus(_)
@@ -156,6 +161,8 @@ pub fn runtime_event_agent(ev: &RuntimeEvent) -> Option<Uuid> {
         | RuntimeEvent::WorkflowRunUpdated(_)
         | RuntimeEvent::HandoffPacketFired { .. }
         | RuntimeEvent::LabGitStatusesUpdated(_)
+        | RuntimeEvent::FolderListed { .. }
+        | RuntimeEvent::RevealFailed { .. }
         | RuntimeEvent::AgyBrowserRegistered(_)
         | RuntimeEvent::BrowserTargets(_)
         | RuntimeEvent::BrowserStatus(_)
@@ -331,6 +338,8 @@ pub struct AgentLabApp {
     claude_stats: Option<ClaudeUsageSnapshot>,
     claude_rate_limits: Vec<ClaudeRateLimitWindow>,
     git_statuses: HashMap<Uuid, LabGitStatus>,
+    reveal_error: Option<(PathBuf, String)>,
+    folder_panel: Option<(FolderTree, egui::Id, egui::Pos2)>,
 
     // Simulation & canvas state
     sim: WorldSim,
@@ -523,6 +532,8 @@ impl AgentLabApp {
             claude_stats: None,
             claude_rate_limits,
             git_statuses: HashMap::new(),
+            reveal_error: None,
+            folder_panel: None,
             sim: WorldSim::default(),
             camera: CanvasCamera::default(),
             canvas_interaction: CanvasInteraction::default(),
@@ -1153,9 +1164,23 @@ impl eframe::App for AgentLabApp {
                                 log_db("save lab collapsed", self.store.upsert_lab(lab));
                             }
                         }
+                        CanvasAction::RevealFolder { lab_id, path } => {
+                            self.runtime.send(RuntimeCommand::RevealPath { lab_id, path });
+                        }
+                        CanvasAction::ToggleFolderPanel { lab_id, path, at } => {
+                            self.toggle_folder_panel(lab_id, path, at);
+                        }
                     }
                 }
             });
+
+        self.draw_folder_panel(ctx);
+
+        if let Some((path, message)) = &self.reveal_error {
+            if show_reveal_notice(ctx, path, message) {
+                self.reveal_error = None;
+            }
+        }
 
         // 6. Floating Agent Inspector & Chat Windows
         let browser_endpoint_display = cdp::format_endpoint(
