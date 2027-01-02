@@ -175,13 +175,8 @@ fn click_on_panel_gives_no_canvas_action() {
 
     let actions = click_sequence(&ctx, &mut fx, click, panel);
 
-    let canvas_actions: Vec<_> = actions
-        .iter()
-        .filter(|a| !matches!(a, CanvasAction::RevealFolder { .. }))
-        .collect();
-    assert_eq!(
-        canvas_actions.len(),
-        0,
+    assert!(
+        actions.is_empty(),
         "panel click leaked canvas actions: {actions:?}"
     );
 }
