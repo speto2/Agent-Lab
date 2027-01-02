@@ -1163,6 +1163,7 @@ impl eframe::App for AgentLabApp {
                         CanvasAction::RevealFolder { lab_id, path } => {
                             self.runtime.send(RuntimeCommand::RevealPath { lab_id, path });
                         }
+                        CanvasAction::ToggleFolderPanel { .. } => {}
                     }
                 }
             });

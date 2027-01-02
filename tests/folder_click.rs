@@ -101,6 +101,32 @@ fn click_sequence(ctx: &egui::Context, fx: &mut Fixture, screen: egui::Pos2) -> 
     actions
 }
 
+fn root_folder_screen_rect(fx: &Fixture) -> (Uuid, PathBuf, egui::Rect) {
+    let lab = &fx.labs[0];
+    let viewport = fx.interaction.last_viewport.expect("viewport");
+    let stations = compute_lab_stations(lab, &[], &[], &[], &[]);
+    let root = stations
+        .iter()
+        .find(|s| matches!(s.kind, StationKind::Folder(_)))
+        .expect("root folder station");
+    let min = fx.camera.world_to_screen(
+        viewport,
+        egui::pos2(
+            lab.canvas_pos[0] + root.local_min[0],
+            lab.canvas_pos[1] + root.local_min[1],
+        ),
+    );
+    let max = fx.camera.world_to_screen(
+        viewport,
+        egui::pos2(
+            lab.canvas_pos[0] + root.local_min[0] + root.local_size[0],
+            lab.canvas_pos[1] + root.local_min[1] + root.local_size[1],
+        ),
+    );
+    let (lab_id, path) = (lab.id, lab.root_path.clone());
+    (lab_id, path, egui::Rect::from_min_max(min, max))
+}
+
 #[test]
 fn clicking_folder_station_yields_reveal_folder() {
     let ctx = egui::Context::default();
@@ -285,4 +311,96 @@ fn clicking_folder_station_center_at_low_zoom_yields_reveal_folder() {
         })
         .collect();
     assert_eq!(reveals.len(), 1);
+}
+
+#[test]
+fn clicking_folder_chevron_yields_toggle_folder_panel() {
+    let ctx = egui::Context::default();
+    theme::apply_all(&ctx, &ThemeConfig::default(), &AppSettings::default());
+    let mut fx = new_fixture("/tmp/chevron");
+
+    step_canvas(&ctx, &mut fx, vec![]);
+
+    let (lab_id, root_path, srect) = root_folder_screen_rect(&fx);
+    let click = egui::pos2(srect.max.x - 8.0, srect.center().y);
+
+    let actions = click_sequence(&ctx, &mut fx, click);
+
+    let toggles: Vec<_> = actions
+        .iter()
+        .filter_map(|a| match a {
+            CanvasAction::ToggleFolderPanel { lab_id, path, at } => {
+                Some((*lab_id, path.clone(), *at))
+            }
+            _ => None,
+        })
+        .collect();
+    let reveals: Vec<_> = actions
+        .iter()
+        .filter(|a| matches!(a, CanvasAction::RevealFolder { .. }))
+        .collect();
+    assert_eq!(toggles.len(), 1);
+    assert_eq!(toggles[0].0, lab_id);
+    assert_eq!(toggles[0].1, root_path);
+    assert_eq!(toggles[0].2, egui::pos2(srect.max.x, srect.min.y));
+    assert_eq!(reveals.len(), 0);
+}
+
+#[test]
+fn clicking_folder_name_yields_reveal_folder_not_toggle() {
+    let ctx = egui::Context::default();
+    theme::apply_all(&ctx, &ThemeConfig::default(), &AppSettings::default());
+    let mut fx = new_fixture("/tmp/name-click");
+
+    step_canvas(&ctx, &mut fx, vec![]);
+
+    let (lab_id, root_path, srect) = root_folder_screen_rect(&fx);
+    let click = egui::pos2(srect.min.x + 40.0, srect.center().y);
+
+    let actions = click_sequence(&ctx, &mut fx, click);
+
+    let reveals: Vec<_> = actions
+        .iter()
+        .filter_map(|a| match a {
+            CanvasAction::RevealFolder { lab_id, path } => Some((*lab_id, path.clone())),
+            _ => None,
+        })
+        .collect();
+    let toggles: Vec<_> = actions
+        .iter()
+        .filter(|a| matches!(a, CanvasAction::ToggleFolderPanel { .. }))
+        .collect();
+    assert_eq!(reveals.len(), 1);
+    assert_eq!(reveals[0].0, lab_id);
+    assert_eq!(reveals[0].1, root_path);
+    assert_eq!(toggles.len(), 0);
+}
+
+#[test]
+fn clicking_folder_chevron_at_low_zoom_yields_reveal_folder() {
+    let ctx = egui::Context::default();
+    theme::apply_all(&ctx, &ThemeConfig::default(), &AppSettings::default());
+    let mut fx = new_fixture("/tmp/low-zoom");
+    fx.camera.zoom = 0.35;
+
+    step_canvas(&ctx, &mut fx, vec![]);
+
+    let (_, _, srect) = root_folder_screen_rect(&fx);
+    let click = egui::pos2(srect.max.x - 2.0, srect.center().y);
+
+    let actions = click_sequence(&ctx, &mut fx, click);
+
+    let reveals: Vec<_> = actions
+        .iter()
+        .filter_map(|a| match a {
+            CanvasAction::RevealFolder { .. } => Some(()),
+            _ => None,
+        })
+        .collect();
+    let toggles: Vec<_> = actions
+        .iter()
+        .filter(|a| matches!(a, CanvasAction::ToggleFolderPanel { .. }))
+        .collect();
+    assert_eq!(reveals.len(), 1);
+    assert_eq!(toggles.len(), 0);
 }

@@ -46,6 +46,11 @@ pub(super) fn station_tooltip(st: &StationLayout) -> String {
     }
 }
 
+pub(super) fn chevron_rect(rect: Rect, zoom: f32) -> Rect {
+    let w = 16.0 * zoom;
+    Rect::from_min_max(Pos2::new(rect.max.x - w, rect.min.y), rect.max)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw_station(
     painter: &egui::Painter,
@@ -116,14 +121,19 @@ pub(super) fn draw_station(
     } else {
         None
     };
+    let content_right = if matches!(station.kind, StationKind::Folder(_)) {
+        chevron_rect(rect, zoom).min.x - 2.0 * zoom
+    } else {
+        rect.max.x
+    };
 
     let draw_label = |inset: f32, text_col: Color32| {
         let left = rect.min.x + inset * zoom;
-        let mut label_right = rect.max.x - 4.0 * zoom;
+        let mut label_right = (rect.max.x - 4.0 * zoom).min(content_right);
         if let Some(ref ht) = hits_text {
             let hits_col = glow_col.linear_multiply(0.85);
             let hg = painter.layout_no_wrap(ht.clone(), small_font.clone(), hits_col);
-            let hx = rect.max.x - 5.0 * zoom - hg.size().x;
+            let hx = (rect.max.x - 5.0 * zoom - hg.size().x).min(content_right - hg.size().x);
             let hy = rect.center().y - hg.size().y * 0.5;
             painter.galley(Pos2::new(hx, hy), hg, hits_col);
             label_right = (hx - 3.0 * zoom).max(left);
@@ -156,6 +166,14 @@ pub(super) fn draw_station(
                 lab_accent.linear_multiply(0.8),
             );
             draw_label(19.0, pal.text_primary);
+            let cr = chevron_rect(rect, zoom);
+            painter.text(
+                cr.center(),
+                Align2::CENTER_CENTER,
+                "›",
+                font.clone(),
+                pal.text_muted,
+            );
         }
         StationKind::Mcp(_) => {
             let dot_color = station
