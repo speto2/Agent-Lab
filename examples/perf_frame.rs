@@ -1,10 +1,12 @@
 use agent_lab::db::Store;
 use agent_lab::model::*;
 use agent_lab::remote::view::messages_version;
+use agent_lab::runtime::folders::{EntryKind, FolderEntry, FolderListing};
 use agent_lab::runtime::terminal::{GridSize, TerminalSession};
 use agent_lab::sim::WorldSim;
 use agent_lab::ui::agent_window::{show_agent_window, AgentTab, AgentWindowState};
 use agent_lab::ui::canvas::{show_world_canvas, CanvasCamera, CanvasInteraction, CanvasTelemetry};
+use agent_lab::ui::folder_tree::{show_folder_panel, FolderTree};
 use agent_lab::ui::markdown::{parse_blocks, parse_inline, MdBlock};
 use agent_lab::ui::terminal_view::show_terminal;
 use agent_lab::ui::theme::{self, AppSettings, ThemeConfig};
@@ -224,6 +226,81 @@ fn canvas(label: &str, nlabs: usize, per_lab: usize, busy: bool) {
             ));
         });
     });
+}
+
+fn canvas_panel(label: &str, nlabs: usize, per_lab: usize, entries: usize) {
+    let mut labs = Vec::new();
+    let mut agents = Vec::new();
+    let mut statuses = HashMap::new();
+    for l in 0..nlabs {
+        let lab = Lab::new(
+            format!("Lab {l}"),
+            PathBuf::from(format!("/tmp/p{l}")),
+            [(l % 3) as f32 * 640.0, (l / 3) as f32 * 480.0],
+        );
+        for a in 0..per_lab {
+            let ag = AgentConfig::new(
+                lab.id,
+                format!("Agent {l}-{a}"),
+                "Engineer",
+                Provider::Claude,
+            );
+            statuses.insert(ag.id, AgentStatus::Thinking);
+            agents.push(ag);
+        }
+        labs.push(lab);
+    }
+    let root = labs[0].root_path.clone();
+    let mut tree = FolderTree::new(labs[0].id, root.clone());
+    let listing = FolderListing {
+        entries: (0..entries)
+            .map(|i| FolderEntry {
+                name: format!("entry_{i}"),
+                path: root.join(format!("entry_{i}")),
+                kind: EntryKind::File,
+            })
+            .collect(),
+        read: entries,
+        more_than_read: false,
+    };
+    tree.apply_listing(labs[0].id, &root, Ok(listing));
+    let panel_id = egui::Id::new("perf-folder-panel");
+    let panel_pos = egui::pos2(40.0, 40.0);
+    for open in [false, true] {
+        let mut camera = CanvasCamera {
+            pan: egui::vec2(20.0, 20.0),
+            zoom: 0.7,
+        };
+        let mut inter = CanvasInteraction::default();
+        let mut sim = WorldSim::default();
+        let name = if open {
+            format!("{label} panel open")
+        } else {
+            format!("{label} panel closed")
+        };
+        time(&name, 300, |ctx, _| {
+            sim.step(1.0 / 60.0, &labs, &agents, &statuses);
+            egui::CentralPanel::default().show(ctx, |ui| {
+                black_box(show_world_canvas(
+                    ui,
+                    &mut camera,
+                    &mut inter,
+                    &mut labs,
+                    &agents,
+                    &statuses,
+                    &[],
+                    &[],
+                    &[],
+                    &sim,
+                    &[],
+                    CanvasTelemetry::default(),
+                ));
+            });
+            if open {
+                black_box(show_folder_panel(ctx, &tree, panel_id, panel_pos));
+            }
+        });
+    }
 }
 
 fn big(v: usize, lines: usize) -> String {
@@ -555,6 +632,7 @@ fn main() {
     canvas("canvas 3 labs x 3 agents idle", 3, 3, false);
     canvas("canvas 3 labs x 3 agents busy", 3, 3, true);
     canvas("canvas 9 labs x 6 agents busy", 9, 6, true);
+    canvas_panel("canvas 9 labs x 6 agents busy", 9, 6, 500);
 
     println!("\n== micro");
     let msgs = messages(agent.id, 100);
