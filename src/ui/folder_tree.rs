@@ -1,4 +1,5 @@
 use crate::runtime::folders::{EntryKind, FolderEntry, FolderListing, ListError};
+use eframe::egui;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
@@ -138,6 +139,104 @@ impl FolderTree {
                     rows.push(TreeRow::Message { depth, text });
                 }
             }
+        }
+    }
+}
+
+pub enum TreeAction {
+    Toggle(PathBuf),
+    Open(PathBuf),
+    Refresh,
+    Close,
+}
+
+const PANEL_SIZE: egui::Vec2 = egui::vec2(320.0, 420.0);
+const INDENT: f32 = 16.0;
+
+pub fn show_folder_panel(
+    ctx: &egui::Context,
+    tree: &FolderTree,
+    id: egui::Id,
+    default_pos: egui::Pos2,
+) -> Vec<TreeAction> {
+    let mut actions = Vec::new();
+    let mut open = true;
+    let rows = tree.rows();
+    egui::Window::new(panel_title(&tree.root))
+        .id(id)
+        .default_pos(default_pos)
+        .open(&mut open)
+        .resizable(true)
+        .default_size(PANEL_SIZE)
+        .show(ctx, |ui| {
+            if ui.button("Refresh").clicked() {
+                actions.push(TreeAction::Refresh);
+            }
+            let row_height = ui.spacing().interact_size.y;
+            egui::ScrollArea::vertical().show_rows(ui, row_height, rows.len(), |ui, row_range| {
+                for index in row_range {
+                    show_row(ui, &rows[index], &mut actions);
+                }
+            });
+        });
+    if !open {
+        actions.push(TreeAction::Close);
+    }
+    actions
+}
+
+fn panel_title(root: &Path) -> String {
+    let name = root
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| root.to_string_lossy().into_owned());
+    name.chars()
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect()
+}
+
+fn show_row(ui: &mut egui::Ui, row: &TreeRow<'_>, actions: &mut Vec<TreeAction>) {
+    match row {
+        TreeRow::Entry {
+            depth,
+            entry,
+            expanded,
+        } => {
+            ui.horizontal(|ui| {
+                ui.add_space(*depth as f32 * INDENT);
+                if entry.kind == EntryKind::Dir {
+                    let chevron = if *expanded { "▼" } else { "▶" };
+                    if ui.button(chevron).clicked() {
+                        actions.push(TreeAction::Toggle(entry.path.clone()));
+                    }
+                }
+                let label = match entry.kind {
+                    EntryKind::Symlink => format!("{} (link)", entry.name),
+                    _ => entry.name.clone(),
+                };
+                if ui
+                    .add(
+                        egui::Label::new(label)
+                            .sense(egui::Sense::click())
+                            .truncate(),
+                    )
+                    .clicked()
+                {
+                    actions.push(TreeAction::Open(entry.path.clone()));
+                }
+            });
+        }
+        TreeRow::Loading { depth } => {
+            ui.horizontal(|ui| {
+                ui.add_space(*depth as f32 * INDENT);
+                ui.label("Loading…");
+            });
+        }
+        TreeRow::Message { depth, text } => {
+            ui.horizontal(|ui| {
+                ui.add_space(*depth as f32 * INDENT);
+                ui.label(text);
+            });
         }
     }
 }

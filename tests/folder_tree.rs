@@ -1,5 +1,6 @@
 use agent_lab::runtime::folders::{EntryKind, FolderEntry, FolderListing, ListError};
-use agent_lab::ui::folder_tree::{FolderTree, TreeRow};
+use agent_lab::ui::folder_tree::{show_folder_panel, FolderTree, TreeAction, TreeRow};
+use eframe::egui;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
@@ -34,6 +35,76 @@ fn list_root_with_dir(tree: &mut FolderTree, name: &str, dir: &Path) {
             dir.to_path_buf(),
         )])),
     );
+}
+
+fn panel_id() -> egui::Id {
+    egui::Id::new("folder_panel")
+}
+
+fn panel_pos() -> egui::Pos2 {
+    egui::pos2(100.0, 100.0)
+}
+
+fn run_panel(
+    ctx: &egui::Context,
+    tree: &FolderTree,
+    events: Vec<egui::Event>,
+    actions: &mut Vec<TreeAction>,
+) -> Vec<egui::epaint::ClippedShape> {
+    let raw_input = |events| egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1280.0, 800.0),
+        )),
+        events,
+        ..Default::default()
+    };
+    let _ = ctx.run(raw_input(vec![]), |ctx| {
+        show_folder_panel(ctx, tree, panel_id(), panel_pos());
+    });
+    let out = ctx.run(raw_input(events), |ctx| {
+        actions.extend(show_folder_panel(ctx, tree, panel_id(), panel_pos()));
+    });
+    out.shapes
+}
+
+fn click_events(pos: egui::Pos2) -> Vec<Vec<egui::Event>> {
+    vec![
+        vec![egui::Event::PointerMoved(pos)],
+        vec![egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        }],
+        vec![egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    ]
+}
+
+fn text_shapes(shapes: &[egui::epaint::ClippedShape]) -> Vec<(String, egui::Pos2)> {
+    fn walk(shape: &egui::Shape, out: &mut Vec<(String, egui::Pos2)>) {
+        match shape {
+            egui::Shape::Text(t) => {
+                out.push((t.galley.text().to_string(), t.pos + t.galley.size() / 2.0));
+            }
+            egui::Shape::Vec(v) => {
+                for s in v {
+                    walk(s, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    for clipped in shapes {
+        walk(&clipped.shape, &mut out);
+    }
+    out
 }
 
 #[test]
@@ -293,4 +364,118 @@ fn nested_rows_have_correct_depth() {
     assert_eq!(depth_of("sub"), Some(0));
     assert_eq!(depth_of("deep"), Some(1));
     assert_eq!(depth_of("file.txt"), Some(2));
+}
+
+#[test]
+fn clicking_folder_chevron_yields_toggle() {
+    let ctx = egui::Context::default();
+    let mut tree = FolderTree::new(Uuid::new_v4(), root_path());
+    let dir = PathBuf::from("/root/docs");
+    tree.apply_listing(
+        tree.lab_id,
+        &root_path(),
+        Ok(listing(vec![entry_at("docs", EntryKind::Dir, dir.clone())])),
+    );
+    let mut actions = Vec::new();
+    let shapes = run_panel(&ctx, &tree, vec![], &mut actions);
+    let (_, pos) = text_shapes(&shapes)
+        .into_iter()
+        .find(|(text, _)| text == "▶")
+        .expect("collapsed folder chevron");
+    for events in click_events(pos) {
+        run_panel(&ctx, &tree, events, &mut actions);
+    }
+    assert!(actions
+        .iter()
+        .any(|a| matches!(a, TreeAction::Toggle(p) if p == &dir)));
+}
+
+#[test]
+fn clicking_file_name_yields_open_with_full_path() {
+    let ctx = egui::Context::default();
+    let mut tree = FolderTree::new(Uuid::new_v4(), root_path());
+    let file = PathBuf::from("/root/notes.txt");
+    tree.apply_listing(
+        tree.lab_id,
+        &root_path(),
+        Ok(listing(vec![entry_at(
+            "notes.txt",
+            EntryKind::File,
+            file.clone(),
+        )])),
+    );
+    let mut actions = Vec::new();
+    let shapes = run_panel(&ctx, &tree, vec![], &mut actions);
+    let (_, pos) = text_shapes(&shapes)
+        .into_iter()
+        .find(|(text, _)| text == "notes.txt")
+        .expect("file row");
+    for events in click_events(pos) {
+        run_panel(&ctx, &tree, events, &mut actions);
+    }
+    assert!(actions
+        .iter()
+        .any(|a| matches!(a, TreeAction::Open(p) if p == &file)));
+}
+
+#[test]
+fn symlink_row_has_no_chevron_and_opens() {
+    let ctx = egui::Context::default();
+    let mut tree = FolderTree::new(Uuid::new_v4(), root_path());
+    let dir = PathBuf::from("/root/docs");
+    let link = PathBuf::from("/root/alias");
+    tree.apply_listing(
+        tree.lab_id,
+        &root_path(),
+        Ok(listing(vec![
+            entry_at("docs", EntryKind::Dir, dir),
+            entry_at("alias", EntryKind::Symlink, link.clone()),
+        ])),
+    );
+    let mut actions = Vec::new();
+    let shapes = run_panel(&ctx, &tree, vec![], &mut actions);
+    let texts = text_shapes(&shapes);
+    assert!(texts.iter().any(|(t, _)| t == "alias (link)"));
+    let chevrons = texts.iter().filter(|(t, _)| t == "▶" || t == "▼").count();
+    assert_eq!(chevrons, 1, "only the directory row gets a chevron");
+    let (_, pos) = texts
+        .into_iter()
+        .find(|(t, _)| t == "alias (link)")
+        .expect("link row");
+    for events in click_events(pos) {
+        run_panel(&ctx, &tree, events, &mut actions);
+    }
+    assert!(actions
+        .iter()
+        .any(|a| matches!(a, TreeAction::Open(p) if p == &link)));
+}
+
+#[test]
+fn five_hundred_entries_draw_without_panicking() {
+    let ctx = egui::Context::default();
+    let mut tree = FolderTree::new(Uuid::new_v4(), root_path());
+    let entries: Vec<FolderEntry> = (0..500)
+        .map(|i| {
+            entry_at(
+                &format!("file_{i}.txt"),
+                EntryKind::File,
+                root_path().join(format!("file_{i}.txt")),
+            )
+        })
+        .collect();
+    tree.apply_listing(
+        tree.lab_id,
+        &root_path(),
+        Ok(FolderListing {
+            entries,
+            read: 500,
+            more_than_read: false,
+        }),
+    );
+    let mut actions = Vec::new();
+    let shapes = run_panel(&ctx, &tree, vec![], &mut actions);
+    assert!(actions.is_empty());
+    let drawn = text_shapes(&shapes).len();
+    assert!(drawn > 0);
+    assert!(drawn < 500, "only visible rows are drawn, got {drawn}");
 }
