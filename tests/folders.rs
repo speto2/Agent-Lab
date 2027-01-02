@@ -201,7 +201,7 @@ fn lab_roots_returns_root_extra_and_shared_linked_dirs() {
     let link = LabLink::new(lab.id, other.id, LinkKind::SharedFolder, "shared", true);
     store.upsert_link(&link).unwrap();
 
-    let mut roots = lab_roots(&store, lab.id);
+    let mut roots = lab_roots(&store, lab.id).unwrap();
     roots.sort();
     let mut expected = vec![root, extra, linked];
     expected.sort();
@@ -233,6 +233,29 @@ fn list_in_lab_lists_inside_and_rejects_outside() {
         list_in_lab(&store, lab.id, &outside).unwrap_err(),
         ListError::Outside
     );
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn list_in_lab_reports_db_failure_instead_of_outside() {
+    let dir = temp_dir();
+    let db_path = dir.join("store.db");
+    let store = Store::open(&db_path).unwrap();
+    let root = dir.join("root");
+    let inside = root.join("inside");
+    fs::create_dir_all(&inside).unwrap();
+
+    let lab = Lab::new("main", root, [0.0, 0.0]);
+    store.upsert_lab(&lab).unwrap();
+
+    let breaker = rusqlite::Connection::open(&db_path).unwrap();
+    breaker.execute_batch("DROP TABLE labs").unwrap();
+
+    let err = list_in_lab(&store, lab.id, &inside).unwrap_err();
+    match err {
+        ListError::Other(msg) => assert!(msg.starts_with("Could not read Lab folders"), "{msg}"),
+        other => panic!("expected ListError::Other, got {other:?}"),
+    }
     fs::remove_dir_all(&dir).unwrap();
 }
 

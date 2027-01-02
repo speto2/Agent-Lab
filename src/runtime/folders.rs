@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
-use crate::db::Store;
+use crate::db::{DbError, Store};
 use crate::model::Lab;
 use crate::runtime::protocol::RuntimeEvent;
 use crate::runtime::scheduler::resolve_linked_dirs;
@@ -103,24 +103,22 @@ pub fn path_inside(path: &Path, roots: &[PathBuf]) -> Option<PathBuf> {
     None
 }
 
-pub fn lab_roots(store: &Store, lab_id: Uuid) -> Vec<PathBuf> {
-    let Ok(labs) = store.load_all_labs() else {
-        return Vec::new();
-    };
+pub fn lab_roots(store: &Store, lab_id: Uuid) -> Result<Vec<PathBuf>, DbError> {
+    let labs = store.load_all_labs()?;
     let labs_by_id: HashMap<Uuid, Lab> = labs.into_iter().map(|lab| (lab.id, lab)).collect();
     let Some(lab) = labs_by_id.get(&lab_id) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
-    let Ok(links) = store.load_all_links() else {
-        return Vec::new();
-    };
+    let links = store.load_all_links()?;
     let mut roots = lab.all_folders();
     roots.extend(resolve_linked_dirs(lab_id, &labs_by_id, &links));
-    roots
+    Ok(roots)
 }
 
 pub fn list_in_lab(store: &Store, lab_id: Uuid, path: &Path) -> Result<FolderListing, ListError> {
-    if path_inside(path, &lab_roots(store, lab_id)).is_none() {
+    let roots = lab_roots(store, lab_id)
+        .map_err(|err| ListError::Other(format!("Could not read Lab folders: {err}")))?;
+    if path_inside(path, &roots).is_none() {
         return Err(match path.try_exists() {
             Ok(true) => ListError::Outside,
             Err(err) if err.kind() == io::ErrorKind::PermissionDenied => ListError::NoPermission,
