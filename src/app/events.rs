@@ -481,7 +481,11 @@ impl AgentLabApp {
                 RuntimeEvent::LabGitStatusesUpdated(map) => {
                     self.git_statuses = map;
                 }
-                RuntimeEvent::FolderListed { .. } => {}
+                RuntimeEvent::FolderListed { lab_id, path, result } => {
+                    if let Some((tree, _, _)) = &mut self.folder_panel {
+                        tree.apply_listing(lab_id, &path, result);
+                    }
+                }
                 RuntimeEvent::RevealFailed { path, message } => {
                     self.reveal_error = Some((path, message));
                 }

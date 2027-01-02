@@ -1,4 +1,5 @@
 mod events;
+mod folder_panel;
 mod overseer;
 mod profiles;
 mod remote;
@@ -31,6 +32,7 @@ use crate::ui::agent_window::{show_agent_window, AgentTab, AgentWindowAction, Ag
 use crate::ui::canvas::{
     show_world_canvas, CanvasAction, CanvasCamera, CanvasInteraction, CanvasTelemetry,
 };
+use crate::ui::folder_tree::FolderTree;
 use crate::ui::lab_dialog::{
     show_add_agent_dialog, show_connect_labs_dialog, show_lab_dialog, AddAgentAction,
     AddAgentDialogState, ConnectLabsAction, ConnectLabsDialogState, LabDialogAction,
@@ -337,6 +339,7 @@ pub struct AgentLabApp {
     claude_rate_limits: Vec<ClaudeRateLimitWindow>,
     git_statuses: HashMap<Uuid, LabGitStatus>,
     reveal_error: Option<(PathBuf, String)>,
+    folder_panel: Option<(FolderTree, egui::Id, egui::Pos2)>,
 
     // Simulation & canvas state
     sim: WorldSim,
@@ -530,6 +533,7 @@ impl AgentLabApp {
             claude_rate_limits,
             git_statuses: HashMap::new(),
             reveal_error: None,
+            folder_panel: None,
             sim: WorldSim::default(),
             camera: CanvasCamera::default(),
             canvas_interaction: CanvasInteraction::default(),
@@ -1163,10 +1167,14 @@ impl eframe::App for AgentLabApp {
                         CanvasAction::RevealFolder { lab_id, path } => {
                             self.runtime.send(RuntimeCommand::RevealPath { lab_id, path });
                         }
-                        CanvasAction::ToggleFolderPanel { .. } => {}
+                        CanvasAction::ToggleFolderPanel { lab_id, path, at } => {
+                            self.toggle_folder_panel(lab_id, path, at);
+                        }
                     }
                 }
             });
+
+        self.draw_folder_panel(ctx);
 
         if let Some((path, message)) = &self.reveal_error {
             if show_reveal_notice(ctx, path, message) {
