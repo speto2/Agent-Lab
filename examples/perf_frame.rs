@@ -228,7 +228,7 @@ fn canvas(label: &str, nlabs: usize, per_lab: usize, busy: bool) {
     });
 }
 
-fn canvas_panel(label: &str, nlabs: usize, per_lab: usize, entries: usize) {
+fn canvas_panel(label: &str, nlabs: usize, per_lab: usize, entries: usize, kind: EntryKind) {
     let mut labs = Vec::new();
     let mut agents = Vec::new();
     let mut statuses = HashMap::new();
@@ -257,7 +257,7 @@ fn canvas_panel(label: &str, nlabs: usize, per_lab: usize, entries: usize) {
             .map(|i| FolderEntry {
                 name: format!("entry_{i}"),
                 path: root.join(format!("entry_{i}")),
-                kind: EntryKind::File,
+                kind: kind.clone(),
             })
             .collect(),
         read: entries,
@@ -632,7 +632,20 @@ fn main() {
     canvas("canvas 3 labs x 3 agents idle", 3, 3, false);
     canvas("canvas 3 labs x 3 agents busy", 3, 3, true);
     canvas("canvas 9 labs x 6 agents busy", 9, 6, true);
-    canvas_panel("canvas 9 labs x 6 agents busy", 9, 6, 500);
+    canvas_panel(
+        "canvas 9 labs x 6 agents busy, 500 files",
+        9,
+        6,
+        500,
+        EntryKind::File,
+    );
+    canvas_panel(
+        "canvas 9 labs x 6 agents busy, 500 subfolders",
+        9,
+        6,
+        500,
+        EntryKind::Dir,
+    );
 
     println!("\n== micro");
     let msgs = messages(agent.id, 100);

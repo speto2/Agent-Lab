@@ -116,7 +116,9 @@ impl FolderTree {
                     });
                 }
                 for entry in &listing.entries {
-                    let expanded = self.levels.contains_key(&entry.path);
+                    let expanded = entry.kind == EntryKind::Dir
+                        && self.levels.len() > 1
+                        && self.levels.contains_key(&entry.path);
                     rows.push(TreeRow::Entry {
                         depth,
                         entry,
